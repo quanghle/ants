@@ -112,7 +112,10 @@ host crate implements it. Nothing in it names a subject, bucket, route or scope.
 - **`watch(&Wanted)`: reads.** After each change the UI says what is on screen: the open thread, ant pane, board,
   milestone, delegation tree, runs, images and the messages whose reactions show. Each call replaces the one before. The
   host decides how to keep that current: `BusHost` polls and watches as today, and `HttpHost` maps it to the stream's
-  scopes and to GETs, reopening the stream only when the set of scopes changed.
+  scopes and to GETs, reopening the stream only when the set of scopes changed. `Wanted` includes `Part::Views` with
+  the remaining view data (cards, the open thread, tree, steps, ant panes, milestones and images); a host never takes
+  the model itself. The native host maps this to its existing readers; an HTTP host can implement the same trait using
+  only the shared values.
 - **`start(Request)`: writes and exec.** A request is an `Action` that needs the colony: a send, answer, decision, mark,
   order, search, summary or slash command. It returns at once. Each request ends in exactly one `Update` carrying its
   outcome: the lines to show, warnings and what to read again. The host generates the idempotency key and keeps it
@@ -126,6 +129,7 @@ host crate implements it. Nothing in it names a subject, bucket, route or scope.
     showing that thread: pushing another page for it or popping one leaves its opening in force while any other page
     still shows it. Only closing the last such page, including through a nav reset, closes its opening. An accepted
     history success or failure reaches every matching page, even covered ones; only the shown page requests reactions.
+    A host warning carried as a read uses the same opening; the native held log uses `Part::Views`.
   - Messages come as `Stored`, which adds to a part, or `Snapshot`, which replaces one between two sequences: from the
     first of a bounded window, else from the start, as after `resync_required`; and up to the last it covers, which is
     the scope's `watermark`, or the last message read where there is none. Later messages, heard while it was being
@@ -134,8 +138,8 @@ host crate implements it. Nothing in it names a subject, bucket, route or scope.
   - `Gone(part)` says the human may no longer read the part. The model drops what only that part held, and its view
     says so. It is never sent as an empty `Snapshot`, so a thread with no messages and a lost right do not look alike.
     `HttpHost` sends it for `scope_revoked`.
-  - `Link` says connected, down since, or unreached since. While it is not connected the views stay and are marked
-    stale.
+  - `Link` says connected, down since, or unreached since. A lost connection keeps the earlier of its own and any
+    prior outage's start. While it is not connected the views stay and are marked stale.
   - `Ended` closes the session for good, naming why: revoked, or an upgrade needed (`426`).
   - A failed read is `Unanswered` (keep what shows, the host retries) or `Failed(text)`. No NATS or HTTP error type
     crosses the seam.

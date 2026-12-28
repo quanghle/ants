@@ -9,10 +9,10 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
 use super::exec::Finished;
-use super::host::{BusHost, BusRead};
+use super::host::{Event as HostEvent, Host};
 use super::model::{Action, Level, Model};
 use super::{REDRAW, TICK, acts, catchup, channel, clipboard, faces, frame, home, hyperlinks, mouse, terminal, thread};
-use crate::host::{Command, Read};
+use crate::host::{Command, Part, Read, Request, Update};
 use crate::live;
 
 /// The UI: what it shows, and what it reads it from.
@@ -42,7 +42,7 @@ pub enum Handover {
     Suspend,
 }
 
-impl<H: BusHost> Chat<H> {
+impl<H: Host> Chat<H> {
     /// Move the head of the ant shown to its next frame; whether the frame changed.
     fn animate(&mut self, started: Instant) -> bool {
         let now = Utc::now();
@@ -67,7 +67,6 @@ impl<H: BusHost> Chat<H> {
         terminal: &mut DefaultTerminal,
         dirty: &mut bool,
         drawn: &mut Instant,
-        logged: &mut Option<String>,
         started: Instant,
     ) -> Result<ControlFlow<()>> {
         if self.read_terminal(dirty)?.is_break() {
@@ -76,8 +75,6 @@ impl<H: BusHost> Chat<H> {
         if self.home.refresh(&self.model.data, Utc::now(), *dirty, Instant::now()) {
             self.attention.update(self.home.waiting(), &mut std::io::stdout()).context("announcing waiting items")?;
         }
-        *dirty |= self.held_log(logged);
-        self.host.cards(&self.model);
         *dirty |= self.animate(started);
         *dirty |= self.spin(*drawn);
         if *dirty || drawn.elapsed() >= REDRAW {
@@ -98,37 +95,33 @@ impl<H: BusHost> Chat<H> {
     }
 
     /// Show the UI until it quits, keeping the bar's history and drafts: the colony it ended for, if it did.
-    pub async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Option<String>> {
-        let ran = self.serve(terminal).await;
+    pub async fn run(mut self, terminal: &mut DefaultTerminal, typed_keys: Vec<KeyEvent>) -> Result<Option<String>> {
+        let ran = self.serve(terminal, typed_keys).await;
         self.model.keep_history(Utc::now());
         ran.map(|()| self.switching.take())
     }
 
-    async fn serve(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    async fn serve(&mut self, terminal: &mut DefaultTerminal, typed_keys: Vec<KeyEvent>) -> Result<()> {
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let (mut dirty, mut drawn, mut logged, started) = (true, Instant::now(), None, Instant::now());
+        let (mut dirty, mut drawn, started) = (true, Instant::now(), Instant::now());
         // Keys typed while the terminal was asked of its background.
-        for key in self.host.typed_keys() {
+        for key in typed_keys {
             if self.key(key).is_break() {
                 return Ok(());
             }
         }
+        self.host.watch(&self.model.wanted());
         loop {
-            if let Some(action) = self.model.link(self.host.connected() == crate::Link::Connected, Utc::now())
-                && self.act(action).is_break()
-            {
-                return Ok(());
-            }
             // Anything but a tick changes what shows.
             let actions = tokio::select! {
                 _ = ticks.tick() => {
-                    if self.tick(terminal, &mut dirty, &mut drawn, &mut logged, started)?.is_break() {
+                    if self.tick(terminal, &mut dirty, &mut drawn, started)?.is_break() {
                         return Ok(());
                     }
                     None
                 }
-                actions = self.changed() => Some(actions),
+                actions = self.changed() => Some(actions?),
             };
             dirty |= actions.is_some();
             for action in actions.into_iter().flatten().chain(self.model.mark_shown()) {
@@ -151,12 +144,11 @@ impl<H: BusHost> Chat<H> {
                 dirty = true;
             }
             self.host.watch(&self.model.wanted());
-            self.host.watch_views(&mut self.model);
         }
     }
 
     /// Wait for word from anything but the ticks, take it in, and return the actions it calls for.
-    async fn changed(&mut self) -> Vec<Action> {
+    async fn changed(&mut self) -> Result<Vec<Action>> {
         tokio::select! {
             copied = next_clipboard(self.clipboard.as_mut()) => {
                 self.clipboard = None;
@@ -166,67 +158,100 @@ impl<H: BusHost> Chat<H> {
                     Err(e) => (format!("copying: {e:#}"), Level::Error),
                 };
                 self.model.notify(text, level, Utc::now());
-                Vec::new()
+                Ok(Vec::new())
             }
             event = self.host.next() => match event {
-                crate::host::Update::Messages { part, opening, messages } => {
+                Update::Messages { part, opening, messages } => {
                     if self.model.openings.accepts(&part, opening) {
-                        self.model.part(part, messages, Utc::now())
+                        Ok(self.model.part(part, messages, Utc::now()))
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     }
                 }
-                crate::host::Update::Gone(part) => {
+                Update::Gone(part) => {
                     self.model.gone(&part);
-                    Vec::new()
+                    Ok(Vec::new())
                 }
-                crate::host::Update::Read { value: Read::Value(BusRead::History(thread, read, opening)), .. } => {
-                    self.model.history(thread, read, Some(opening), Utc::now())
+                Update::Link(link) => {
+                    Ok(self.model.host_link(link, Utc::now()).into_iter().collect())
                 }
-                crate::host::Update::Read { value: Read::Value(BusRead::Feed(event)), .. } => {
-                    self.model.take(event, Utc::now())
-                },
-                crate::host::Update::Read { value: Read::Value(BusRead::Read(read)), .. } => {
-                    self.model.read(read, Utc::now());
-                    Vec::new()
+                Update::Read { part, opening, value } => {
+                    if self.model.openings.accepts(&part, opening) {
+                        Ok(self.read(value))
+                    } else {
+                        Ok(Vec::new())
+                    }
                 }
-                crate::host::Update::Outcome { detail: Some(Read::Value(BusRead::Finished(Finished::Requested(_, outcome)))), result, .. } => {
-                    if let Ok(outcome) = result {
-                        for part in outcome.refresh {
-                            match part {
-                                crate::host::Part::Views => self.host.read_directory(),
-                                crate::host::Part::Boards => self.host.read_boards(),
-                                _ => {}
+                Update::Outcome { result, detail, .. } => {
+                    let has_detail = detail.is_some();
+                    let finished = matches!(&detail, Some(Read::Value(HostEvent::Finished(Finished::Requested(..)))));
+                    let mut actions = Vec::new();
+                    match result {
+                        Ok(outcome) => {
+                            for part in outcome.refresh {
+                                self.refresh(part);
+                            }
+                            if !finished && let Some(text) = outcome_text(outcome.lines, outcome.warnings) {
+                                self.model.notify(text, Level::Info, Utc::now());
                             }
                         }
+                        Err(text) if !has_detail => self.model.notify(text, Level::Error, Utc::now()),
+                        Err(_) => {}
                     }
-                    self.model.outcome(*outcome).into_iter().collect()
+                    if let Some(value) = detail {
+                        actions.extend(self.read(value));
+                    }
+                    Ok(actions)
                 }
-                crate::host::Update::Outcome { detail: Some(Read::Value(BusRead::Feed(event))), .. } => self.model.take(event, Utc::now()),
-                crate::host::Update::Outcome { detail: Some(Read::Value(BusRead::History(thread, read, opening))), .. } => self.model.history(thread, read, Some(opening), Utc::now()),
-                crate::host::Update::Outcome { detail: Some(Read::Value(BusRead::Read(read))), .. } => {
-                    self.model.read(read, Utc::now());
-                    Vec::new()
+                Update::Failed { part, opening, text } => {
+                    if self.model.openings.accepts(&part, opening) {
+                        self.model.notify(text, Level::Error, Utc::now());
+                    }
+                    Ok(Vec::new())
                 }
-                crate::host::Update::Outcome { detail: Some(Read::Value(BusRead::Viewed(event))), .. } => self.model.view_event(event, Utc::now()),
-                crate::host::Update::Outcome { result: Err(text), .. } => {
-                    self.model.notify(text, Level::Error, Utc::now());
-                    Vec::new()
-                }
-                crate::host::Update::Read { value: Read::Warnings { line, warnings }, .. } => {
-                    self.model.send_warnings(line, warnings, Utc::now());
-                    Vec::new()
-                }
-                crate::host::Update::Read { value: Read::Value(BusRead::Viewed(event)), .. } => self.model.view_event(event, Utc::now()),
-                crate::host::Update::Failed { text, .. } | crate::host::Update::Ended(text) => {
-                    self.model.notify(text, Level::Error, Utc::now());
-                    Vec::new()
-                }
-                _ => {
-                    tracing::debug!("chat host returned an update not yet supplied by the bus");
-                    Vec::new()
-                }
+                Update::Ended(text) => Err(anyhow::anyhow!(text)),
+                Update::Unanswered { .. } => Ok(Vec::new()),
             },
+        }
+    }
+
+    fn read(&mut self, value: Read) -> Vec<Action> {
+        match value {
+            Read::Value(HostEvent::History(thread, read, opening)) => {
+                self.model.history(thread, read, Some(opening), Utc::now())
+            }
+            Read::Value(HostEvent::Feed(event)) => self.model.take(*event, Utc::now()),
+            Read::Value(HostEvent::Read(read)) => {
+                self.model.read(read, Utc::now());
+                Vec::new()
+            }
+            Read::Value(HostEvent::Finished(Finished::Requested(_, outcome))) => {
+                self.model.outcome(*outcome).into_iter().collect()
+            }
+            Read::Value(HostEvent::Finished(Finished::Warnings { line, warnings }))
+            | Read::Warnings { line, warnings } => {
+                self.model.send_warnings(line, warnings, Utc::now());
+                Vec::new()
+            }
+            Read::Value(HostEvent::Viewed(event)) => self.model.view_event(*event, Utc::now()),
+            Read::Value(HostEvent::Log(line)) => {
+                if let Some(warning) = live::warning(&line) {
+                    self.model.notify(warning, Level::Error, Utc::now());
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn refresh(&mut self, part: Part) {
+        match part {
+            Part::Thread(thread) => {
+                if self.model.open() == Some(&thread) {
+                    self.start(Command::RefreshHistory(thread));
+                }
+            }
+            Part::Views | Part::Boards => self.start(Command::RefreshPart(part)),
+            _ => {}
         }
     }
 
@@ -249,20 +274,8 @@ impl<H: BusHost> Chat<H> {
 
     /// Have the images drawn again, after the terminal was handed over.
     fn redraw_images(&mut self) {
-        self.host.redraw_images(&mut self.model);
-    }
-
-    /// Tell of a warning the progress log held since it was `logged`, whether one shows.
-    fn held_log(&mut self, logged: &mut Option<String>) -> bool {
-        let log = self.host.held_log();
-        if log == *logged {
-            return false;
-        }
-        let warning = log.as_deref().and_then(live::warning);
-        *logged = log;
-        let Some(warning) = warning else { return false };
-        self.model.notify(warning, Level::Error, Utc::now());
-        true
+        self.model.data.images.clear();
+        self.start(Command::RedrawImages);
     }
 
     /// Act on the keys pressed, setting `dirty` when the screen is to be drawn again; breaks on quitting.
@@ -304,6 +317,10 @@ impl<H: BusHost> Chat<H> {
         }
     }
 
+    fn start(&mut self, command: Command) {
+        self.host.start(Request { id: ants_proto::Uuid::new_v4(), command });
+    }
+
     /// Keep `what` in the chat's state file as `change` sets it, a failure told in a notice.
     fn keep(&mut self, what: &str, change: impl FnOnce(&mut catchup::ChatState)) {
         if let Err(e) =
@@ -323,13 +340,13 @@ impl<H: BusHost> Chat<H> {
             Action::Suspend => self.handover = Some(Handover::Suspend),
             Action::Open(thread) => {
                 self.host.watch(&self.model.wanted());
-                self.host.start(Command::Open(thread));
+                self.start(Command::Open(thread));
             }
             Action::Change(thread, change, last) => {
                 if change == acts::Change::Done(true) {
-                    self.host.start(Command::MarkRead(thread.clone()));
+                    self.start(Command::MarkRead(thread.clone()));
                 }
-                self.host.action(Action::Change(thread, change, last));
+                self.start(Command::Other(Action::Change(thread, change, last)));
             }
             Action::Copy(text) => {
                 if self.clipboard.is_some() {
@@ -338,56 +355,61 @@ impl<H: BusHost> Chat<H> {
                     self.clipboard = Some(tokio::spawn(clipboard::copy(text)));
                 }
             }
-            Action::MarkRead(thread) => self.host.start(Command::MarkRead(thread)),
-            Action::MarkUnread(thread, seqs) => self.host.start(Command::MarkUnread(thread, seqs)),
+            Action::MarkRead(thread) => self.start(Command::MarkRead(thread)),
+            Action::MarkUnread(thread, seqs) => self.start(Command::MarkUnread(thread, seqs)),
             Action::Run(job, text) => {
                 self.model.data.answering.extend(job.answers());
-                self.host.start(Command::Run(job, text));
+                self.start(Command::Run(job, text));
             }
             Action::Decide(request, verdict) => {
                 self.model.data.settled.deciding(&request);
-                self.host.action(Action::Decide(request, verdict));
+                self.start(Command::Other(Action::Decide(request, verdict)));
             }
             Action::AllowAll(requests) => {
                 for request in &requests {
                     self.model.data.settled.deciding(request);
                 }
-                self.host.action(Action::AllowAll(requests));
+                self.start(Command::Other(Action::AllowAll(requests)));
             }
             Action::Edit(text) => self.handover = Some(Handover::Edit(text)),
             Action::Page(text) => self.handover = Some(Handover::Page(text)),
-            Action::MarkChannel(channel, marks) => self.host.start(Command::MarkChannel(channel, marks)),
+            Action::MarkChannel(channel, marks) => self.start(Command::MarkChannel(channel, marks)),
             Action::Reactions(_) => {} // The loop watches the model's current list once, including an empty view.
-            Action::React(message, reaction, remove) => self.host.start(Command::React(message, reaction, remove)),
-            Action::Settings(ask) => self.host.action(Action::Settings(ask)),
+            Action::React(message, reaction, remove) => self.start(Command::React(message, reaction, remove)),
+            Action::Settings(ask) => self.start(Command::Other(Action::Settings(ask))),
             Action::KeepTools(tools) => self.keep("how tool calls show", |kept| kept.tools = tools),
             Action::KeepChannelTab(channel, tab) => {
                 self.keep("the channel's tab", |kept| channel::keep_tab(&mut kept.channel_tabs, channel, tab));
             }
             Action::KeepFolds(folds) => self.keep("what folds", |kept| kept.folds = folds),
-            Action::Search(search) => self.host.action(Action::Search(search)),
-            Action::Summarise(ask) => self.host.action(Action::Summarise(ask)),
+            Action::Search(search) => self.start(Command::Other(Action::Search(search))),
+            Action::Summarise(ask) => self.start(Command::Other(Action::Summarise(ask))),
             Action::CancelSubtree(prompts) => {
                 let text = format!("asking {} ants to cancel their prompts…", prompts.len());
                 self.model.notify(text, Level::Info, Utc::now());
-                self.host.action(Action::CancelSubtree(prompts));
+                self.start(Command::Other(Action::CancelSubtree(prompts)));
             }
             Action::Credentials(order) => {
-                self.host.action(Action::Credentials(order));
+                self.start(Command::Other(Action::Credentials(order)));
             }
             Action::Answer(answer) => {
-                self.host.action(Action::Answer(answer));
+                self.start(Command::Other(Action::Answer(answer)));
             }
             Action::Refresh => {
-                self.host.refresh();
+                self.start(Command::Refresh);
                 if let Some(thread) = self.model.open_thread() {
                     self.host.watch(&self.model.wanted());
-                    self.host.refresh_history(thread);
+                    self.start(Command::RefreshHistory(thread));
                 }
             }
         }
         ControlFlow::Continue(())
     }
+}
+
+fn outcome_text(lines: Vec<String>, warnings: Vec<String>) -> Option<String> {
+    let text = lines.into_iter().chain(warnings).collect::<Vec<_>>().join(" · ");
+    (!text.is_empty()).then_some(text)
 }
 
 async fn next_clipboard(
@@ -415,4 +437,86 @@ async fn hand_over<T: Send + 'static>(
     live::keyboard(true);
     terminal.clear().context("drawing")?;
     ran.with_context(|| format!("running {what}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{Opening, Outcome, scripted};
+
+    fn chat() -> Chat<scripted::Host> {
+        Chat {
+            host: scripted::Host::default(),
+            model: crate::test_support::model(),
+            editor: |_| Ok(String::new()),
+            pager: |_| Ok(()),
+            state: Err(anyhow::anyhow!("unused")),
+            handover: None,
+            attention: terminal::Attention::new(terminal::Notify::Off),
+            home: home::Queue::default(),
+            clipboard: None,
+            mouse: mouse::Mouse::default(),
+            hyperlinks: false,
+            switching: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_uses_only_host_updates_and_fences_late_view_reads() {
+        let mut chat = chat();
+        let wanted = chat.model.wanted();
+        let views = wanted.iter().find(|wanted| wanted.part == Part::Views).unwrap();
+        chat.host.watch(&wanted);
+        let failed = |opening, text: &str| Update::Failed { part: Part::Views, opening, text: text.to_owned() };
+        chat.host.updates.push_back(failed(Opening(views.opening.0 + 1), "stale"));
+        chat.host.updates.push_back(failed(views.opening, "current"));
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(chat.model.notice_at(Utc::now()).is_none());
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert_eq!(chat.model.notice_at(Utc::now()).unwrap().text, "current");
+        chat.host.updates.push_back(Update::Ended("upgrade needed".to_owned()));
+        assert_eq!(chat.changed().await.unwrap_err().to_string(), "upgrade needed");
+    }
+
+    #[tokio::test]
+    async fn chat_shows_a_host_log_only_for_the_current_views_opening() {
+        let mut chat = chat();
+        let wanted = chat.model.wanted();
+        let views = wanted.iter().find(|wanted| wanted.part == Part::Views).unwrap();
+        let log = |opening, text: &str| Update::Read {
+            part: Part::Views,
+            opening,
+            value: Read::Value(HostEvent::Log(text.to_owned())),
+        };
+        chat.host.updates.push_back(log(Opening(0), "2026-11-14T22:08:00Z WARN ants: stale"));
+        chat.host.updates.push_back(log(views.opening, "2026-11-14T22:08:00Z WARN ants: current"));
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(chat.model.notice_at(Utc::now()).is_none());
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert_eq!(chat.model.notice_at(Utc::now()).unwrap().text, "2026-11-14T22:08:00Z WARN ants: current");
+    }
+
+    #[tokio::test]
+    async fn chat_sends_shared_commands_and_applies_outcome_refreshes_and_text() {
+        let mut chat = chat();
+        assert!(chat.act(Action::Refresh).is_continue());
+        assert!(matches!(chat.host.requests.last().unwrap().command, Command::Refresh));
+        assert!(chat.changed().await.unwrap().is_empty());
+        let id = ants_proto::Uuid::new_v4();
+        chat.host.updates.push_back(Update::Outcome {
+            id,
+            result: Ok(Outcome { lines: vec!["done".to_owned()], warnings: Vec::new(), refresh: vec![Part::Boards] }),
+            detail: None,
+        });
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(matches!(chat.host.requests.last().unwrap().command, Command::RefreshPart(Part::Boards)));
+        assert_eq!(chat.model.notice_at(Utc::now()).unwrap().text, "done");
+        assert!(chat.changed().await.unwrap().is_empty());
+        let since = Utc::now();
+        chat.host.updates.push_back(Update::Link(crate::Link::Down(since)));
+        chat.host.updates.push_back(Update::Link(crate::Link::Connected));
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert_eq!(chat.model.data.live.link, crate::Link::Down(since));
+        assert!(matches!(chat.changed().await.unwrap().as_slice(), [Action::Refresh]));
+    }
 }

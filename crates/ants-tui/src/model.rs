@@ -329,7 +329,7 @@ pub struct Model {
 
 impl Model {
     pub fn wanted(&mut self) -> Vec<crate::host::Wanted> {
-        let mut parts = vec![Part::Feed];
+        let mut parts = vec![Part::Feed, Part::Views, Part::Inbox, Part::Boards, Part::Commands];
         if let Some(action) = self.shown_reactions()
             && let Action::Reactions(messages) = action
         {
@@ -346,7 +346,24 @@ impl Model {
         if let Page::Channel(page) = self.page() {
             parts.push(Part::Channel(page.channel.clone()));
         }
-        self.openings.watch(parts)
+        let mut wanted = self.openings.watch(parts);
+        let views = crate::host::Views {
+            cards: self.data.live.order.clone(),
+            open: self.open().cloned(),
+            tree: self.tree_wanted(),
+            steps: self.steps_wanted(),
+            ant: self.ant_wanted(),
+            memories: self.memories_wanted(),
+            mcp: self.mcp_wanted(),
+            settings: self.settings_wanted(),
+            milestones: self.milestones_wanted(),
+            images: images::wanted(self),
+        };
+        self.data.images.retain(&views.images);
+        if let Some(wanted) = wanted.iter_mut().find(|wanted| wanted.part == Part::Views) {
+            wanted.views = Some(views);
+        }
+        wanted
     }
 
     pub fn new(live: State, server: String) -> Self {
@@ -1567,6 +1584,30 @@ mod tests {
         assert_eq!(m.link(true, at(3)), Some(Action::Refresh));
         assert_eq!(m.link(true, at(4)), None);
         assert!(m.notice_at(at(4)).is_some_and(|n| n.text.starts_with("reconnected")));
+    }
+
+    #[test]
+    fn host_link_keeps_the_first_outage_across_unreached_and_down_updates() {
+        let mut m = model();
+        m.take(live::Event::HubUnanswered, at(1));
+        assert_eq!(m.host_link(Link::Unreached(at(2)), at(2)), None);
+        assert_eq!(m.data.live.link, Link::Unreached(at(1)));
+        assert_eq!(m.host_link(Link::Down(at(3)), at(3)), None);
+        assert_eq!(m.data.live.link, Link::Down(at(1)));
+        assert_eq!(m.host_link(Link::Unreached(at(4)), at(4)), None);
+        assert_eq!(m.host_link(Link::Down(at(2)), at(4)), None);
+        assert_eq!(m.host_link(Link::Down(at(5)), at(5)), None);
+        assert_eq!(m.data.live.link, Link::Down(at(1)));
+        assert_eq!(m.host_link(Link::Connected, at(6)), Some(Action::Refresh));
+        assert!(m.notice_at(at(6)).is_some_and(|n| n.text.starts_with("reconnected")));
+        assert_eq!(m.host_link(Link::Down(at(8)), at(8)), None);
+        assert_eq!(m.host_link(Link::Down(at(7)), at(9)), None);
+        assert_eq!(m.data.live.link, Link::Down(at(7)));
+
+        let mut m = model();
+        assert_eq!(m.host_link(Link::Unreached(at(4)), at(4)), None);
+        assert_eq!(m.host_link(Link::Down(at(2)), at(5)), None);
+        assert_eq!(m.data.live.link, Link::Down(at(2)));
     }
 
     #[test]

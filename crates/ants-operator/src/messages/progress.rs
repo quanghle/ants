@@ -47,6 +47,9 @@ pub fn clear() {
 
 /// Log lines kept instead of written while `ants dash` holds the terminal ([`hold_logs`]).
 static HELD: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// Serializes tests that replace process-global held logs.
+#[cfg(test)]
+pub(crate) static TEST_HELD: Mutex<()> = Mutex::new(());
 /// How many of the latest log lines are kept.
 const HELD_MAX: usize = 100;
 
@@ -265,6 +268,7 @@ mod tests {
     #[test]
     fn log_lines_held_before_the_screen_opens_stay_held_with_those_after() {
         use std::io::Write as _;
+        let _guard = TEST_HELD.locked();
         hold_logs();
         log_writer().write_all(b"connected\n").unwrap();
         hold_logs();

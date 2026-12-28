@@ -358,7 +358,7 @@ async fn session(
             switching: None,
         };
         *started = true;
-        let ran = Box::pin(chat.run(&mut screen.terminal)).await;
+        let ran = Box::pin(chat.run(&mut screen.terminal, crate::tty::typed_keys())).await;
         // A switch ends no chat: the next colony catches up from where the last one left off.
         if !matches!(ran, Ok(Some(_)))
             && let Err(e) = chat_state.and_then(|path| catchup::keep(&path, |kept| kept.ended = Some(Utc::now())))

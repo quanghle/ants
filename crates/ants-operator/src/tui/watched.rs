@@ -1,10 +1,10 @@
 //! Native watched view reads.
 use super::acts::{self, Acts};
-use super::model::Model;
 use super::search::Searches;
 use super::{ant_io as ant_native, tree_io as tree_native};
 use super::{cards, catchup, credentials, faces, held, images, mcp, memories, milestones, people, settings, steps};
 use ants_proto::AttachmentHandle;
+use ants_tui::host::Views;
 pub use ants_tui::watched::ViewEvent;
 use ratatui_image::protocol::Protocol;
 async fn next_image(images: Option<&mut images::Io>) -> (AttachmentHandle, Option<Protocol>) {
@@ -44,22 +44,21 @@ pub struct Watched {
 }
 
 impl Watched {
-    /// Follow what the views of `model` show: the open thread's state and the steps of the runs reporting there, the
+    /// Follow what the views show: the open thread's state and the steps of the runs reporting there, the
     /// delegation tree's links and spend, the ant's queue, move, memories, MCP servers and settings, the images.
-    pub fn watch(&mut self, model: &mut Model) {
-        self.acts.watch(model.open().cloned());
-        self.trees.watch(model.tree_wanted());
-        self.steps.watch(model.steps_wanted());
-        self.ants.watch(model.ant_wanted());
-        self.memories.watch(model.memories_wanted());
-        self.mcp.watch(model.mcp_wanted());
-        let (shown, unread) = model.settings_wanted().unzip();
+    pub fn watch(&mut self, views: &Views) {
+        self.cards.threads(&views.cards);
+        self.acts.watch(views.open.clone());
+        self.trees.watch(views.tree.clone());
+        self.steps.watch(views.steps.clone());
+        self.ants.watch(views.ant.clone());
+        self.memories.watch(views.memories.clone());
+        self.mcp.watch(views.mcp.clone());
+        let (shown, unread) = views.settings.clone().unzip();
         self.settings.watch(shown, unread.unwrap_or(false));
-        self.milestones.watch(model.milestones_wanted());
+        self.milestones.watch(views.milestones.clone());
         if let Some(images) = &mut self.images {
-            let wanted = images::wanted(model);
-            images.want(&wanted);
-            model.data.images.retain(&wanted);
+            images.want(&views.images);
         }
     }
 
@@ -106,10 +105,9 @@ impl Watched {
     }
 
     /// Have the images drawn again, after the terminal was handed over.
-    pub fn redraw_images(&mut self, model: &mut Model) {
+    pub fn redraw_images(&mut self) {
         if let Some(images) = &mut self.images {
             images.reset();
-            model.data.images.clear();
         }
     }
 }

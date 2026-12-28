@@ -40,25 +40,52 @@ pub enum Part {
 pub struct Wanted {
     pub part: Part,
     pub opening: Opening,
+    /// The remaining view reads, supplied with `Part::Views` instead of exposing the model to a host.
+    pub views: Option<Views>,
+}
+
+impl Wanted {
+    pub fn new(part: Part, opening: Opening) -> Self {
+        Self { part, opening, views: None }
+    }
+}
+
+/// The reads of the current views that are not yet represented by individual parts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Views {
+    pub cards: Vec<ThreadId>,
+    pub open: Option<ThreadId>,
+    pub tree: Option<(ThreadId, Vec<ThreadId>)>,
+    pub steps: Option<crate::steps::Shown>,
+    pub ant: Option<UserId>,
+    pub memories: Option<(UserId, u32)>,
+    pub mcp: Option<crate::mcp::Wanted>,
+    pub settings: Option<(UserId, bool)>,
+    pub milestones: crate::milestones::io::Wanted,
+    pub images: Vec<ants_client::attachments::Listed>,
 }
 
 /// A write or exec, identified by the host across retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request<T> {
+pub struct Request {
     pub id: Uuid,
-    pub command: T,
+    pub command: Command,
 }
 
-/// The commands every host can perform; `T` is the host's command execution payload.
+/// The commands every host can perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command<T> {
-    Run(T, String),
-    Other(T),
+pub enum Command {
+    Run(crate::exec::Job, String),
+    Other(crate::model::Action),
     Open(ThreadId),
     MarkRead(ThreadId),
     MarkUnread(ThreadId, Vec<u64>),
     MarkChannel(ChannelId, Mark),
     React(Uuid, ants_proto::Reaction, bool),
+    Refresh,
+    RefreshHistory(ThreadId),
+    RefreshPart(Part),
+    RedrawImages,
 }
 
 /// Which posts of a channel to mark read.
@@ -70,9 +97,41 @@ pub enum Mark {
 
 /// A read supplied by a host, or an advisory warning not associated with another outcome.
 #[derive(Debug)]
-pub enum Read<T> {
-    Value(T),
+pub enum Read {
+    Value(Event),
     Warnings { line: String, warnings: Vec<String> },
+}
+
+/// Data read by a host; no transport errors or handles are part of this value.
+pub enum Event {
+    Feed(Box<crate::live::Event>),
+    History(ThreadId, anyhow::Result<Vec<Entry>>, Opening),
+    Read(crate::reads::Read),
+    Finished(crate::exec::Finished),
+    Viewed(Box<crate::watched::ViewEvent>),
+    Log(String),
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Feed(event) => f.debug_tuple("Feed").field(event).finish(),
+            Self::History(thread, read, opening) => {
+                f.debug_tuple("History").field(thread).field(read).field(opening).finish()
+            }
+            Self::Read(_) => f.write_str("Read"),
+            Self::Finished(finished) => match finished {
+                crate::exec::Finished::Requested(id, outcome) => {
+                    f.debug_tuple("Finished").field(id).field(outcome).finish()
+                }
+                crate::exec::Finished::Warnings { line, warnings } => {
+                    f.debug_struct("Warnings").field("line", line).field("warnings", warnings).finish()
+                }
+            },
+            Self::Viewed(_) => f.write_str("Viewed"),
+            Self::Log(line) => f.debug_tuple("Log").field(line).finish(),
+        }
+    }
 }
 
 /// The rows in one read, as stored messages or a snapshot bounded by the sequences it covers.
@@ -92,15 +151,15 @@ pub struct Outcome {
 
 /// A live change, a read, or one command's outcome.
 #[derive(Debug)]
-pub enum Update<T> {
+pub enum Update {
     Messages { part: Part, opening: Opening, messages: Messages },
-    Read { part: Part, opening: Opening, value: T },
+    Read { part: Part, opening: Opening, value: Read },
     Gone(Part),
     Link(Link),
     Ended(String),
     Unanswered { part: Part, opening: Opening },
     Failed { part: Part, opening: Opening, text: String },
-    Outcome { id: Uuid, result: Result<Outcome, String>, detail: Option<T> },
+    Outcome { id: Uuid, result: Result<Outcome, String>, detail: Option<Read> },
 }
 
 /// The openings currently watched, so a late answer cannot restore a closed or reopened part.
@@ -154,7 +213,7 @@ impl Openings {
                     return None;
                 }
                 let opening = if self.active.contains(&part) { self.current[&part] } else { self.open(part.clone()) };
-                Some(Wanted { part, opening })
+                Some(Wanted::new(part, opening))
             })
             .collect()
     }
@@ -162,17 +221,12 @@ impl Openings {
 
 /// A colony's reads, writes and live feed. A host is used by static dispatch on a single thread.
 pub trait Host {
-    /// Host-specific payloads of a shared read.
-    type Read;
-    /// Host-specific execution payload of a shared command.
-    type Command;
-
     /// Replace the parts currently watched. The host decides how to keep them current.
     fn watch(&mut self, wanted: &[Wanted]);
     /// Start a request at once. The host keeps its key across retries and reports exactly one outcome.
-    fn start(&mut self, request: Request<Command<Self::Command>>);
+    fn start(&mut self, request: Request);
     /// The next live or completed event. Cancelling and calling this again must lose nothing.
-    fn next(&mut self) -> impl Future<Output = Update<Read<Self::Read>>>;
+    fn next(&mut self) -> impl Future<Output = Update>;
 }
 
 /// A stored message held by each part that supplied it.
@@ -379,28 +433,20 @@ pub mod scripted {
 
     use super::*;
 
-    pub struct Host<T> {
+    #[derive(Default)]
+    pub struct Host {
         pub wanted: Vec<Wanted>,
-        pub requests: Vec<Request<Command<T>>>,
-        pub updates: VecDeque<Update<()>>,
+        pub requests: Vec<Request>,
+        pub updates: VecDeque<Update>,
         seen: HashSet<Uuid>,
     }
 
-    impl<T> Default for Host<T> {
-        fn default() -> Self {
-            Self { wanted: Vec::new(), requests: Vec::new(), updates: VecDeque::new(), seen: HashSet::new() }
-        }
-    }
-
-    impl<T> super::Host for Host<T> {
-        type Read = ();
-        type Command = T;
-
+    impl super::Host for Host {
         fn watch(&mut self, wanted: &[Wanted]) {
             self.wanted = wanted.to_vec();
         }
 
-        fn start(&mut self, request: Request<Command<T>>) {
+        fn start(&mut self, request: Request) {
             let id = request.id;
             if !self.seen.insert(id) {
                 return;
@@ -413,52 +459,9 @@ pub mod scripted {
             });
         }
 
-        async fn next(&mut self) -> Update<Read<()>> {
-            if let Some(update) = self.updates.pop_front() {
-                match update {
-                    Update::Read { part, opening, value } => Update::Read { part, opening, value: Read::Value(value) },
-                    Update::Outcome { id, result, detail } => {
-                        Update::Outcome { id, result, detail: detail.map(Read::Value) }
-                    }
-                    Update::Messages { part, opening, messages } => Update::Messages { part, opening, messages },
-                    Update::Gone(part) => Update::Gone(part),
-                    Update::Link(link) => Update::Link(link),
-                    Update::Ended(text) => Update::Ended(text),
-                    Update::Unanswered { part, opening } => Update::Unanswered { part, opening },
-                    Update::Failed { part, opening, text } => Update::Failed { part, opening, text },
-                }
-            } else {
-                std::future::pending().await
-            }
+        async fn next(&mut self) -> Update {
+            if let Some(update) = self.updates.pop_front() { update } else { std::future::pending().await }
         }
-    }
-}
-
-pub enum BusRead {
-    Feed(crate::live::Event),
-    History(ThreadId, anyhow::Result<Vec<Entry>>, Opening),
-    Read(crate::reads::Read),
-    Finished(crate::exec::Finished),
-    Viewed(crate::watched::ViewEvent),
-}
-pub trait BusHost {
-    fn connected(&self) -> crate::Link;
-    fn cards(&mut self, model: &crate::model::Model);
-    fn watch_views(&mut self, model: &mut crate::model::Model);
-    fn redraw_images(&mut self, model: &mut crate::model::Model);
-    fn refresh(&mut self);
-    fn refresh_history(&mut self, thread: ThreadId);
-    fn read_directory(&mut self);
-    fn read_boards(&mut self);
-    fn action(&mut self, action: crate::model::Action);
-    fn watch(&mut self, wanted: &[Wanted]);
-    fn start(&mut self, command: Command<crate::exec::Job>);
-    fn next(&mut self) -> impl Future<Output = Update<Read<BusRead>>>;
-    fn typed_keys(&self) -> Vec<ratatui::crossterm::event::KeyEvent> {
-        Vec::new()
-    }
-    fn held_log(&self) -> Option<String> {
-        None
     }
 }
 
@@ -682,7 +685,7 @@ mod tests {
     fn scripted_host_reports_one_outcome_and_cancelling_next_loses_nothing() {
         use std::task::{Context, Poll, Waker};
 
-        let mut host = scripted::Host::<&str>::default();
+        let mut host = scripted::Host::default();
         let id = Uuid::nil();
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
@@ -690,7 +693,7 @@ mod tests {
             let mut next = std::pin::pin!(Host::next(&mut host));
             assert!(next.as_mut().poll(&mut context).is_pending());
         }
-        Host::start(&mut host, Request { id, command: Command::Run("send", String::new()) });
+        Host::start(&mut host, Request { id, command: Command::Run(crate::exec::Job::Reminders, String::new()) });
         assert_eq!(host.requests.len(), 1);
         {
             let mut next = std::pin::pin!(Host::next(&mut host));
@@ -705,11 +708,11 @@ mod tests {
     fn every_shared_request_variant_has_one_outcome_even_on_retries() {
         use std::task::{Context, Poll, Waker};
 
-        let mut host = scripted::Host::<&str>::default();
+        let mut host = scripted::Host::default();
         let thread: ThreadId = "019a".parse().unwrap();
         let channel: ChannelId = "ops".parse().unwrap();
         let commands = [
-            Command::Run("job", String::new()),
+            Command::Run(crate::exec::Job::Reminders, String::new()),
             Command::Open(thread.clone()),
             Command::MarkRead(thread.clone()),
             Command::MarkUnread(thread, vec![1]),
@@ -731,5 +734,20 @@ mod tests {
             );
         }
         assert!(std::pin::pin!(Host::next(&mut host)).as_mut().poll(&mut context).is_pending());
+    }
+
+    #[test]
+    fn a_host_receives_view_data_without_the_model_and_never_a_transport_type() {
+        let mut host = scripted::Host::default();
+        let mut model = crate::test_support::model();
+        let ant = "dev-a".parse().unwrap();
+        model.select(crate::nav::Item::Ant(ant));
+        let wanted = model.wanted();
+        assert!(wanted.iter().any(|wanted| wanted.part == Part::Feed));
+        let views = wanted.iter().find(|wanted| wanted.part == Part::Views).unwrap().views.as_ref().unwrap();
+        assert_eq!(views.ant.as_ref().map(ToString::to_string).as_deref(), Some("dev-a"));
+        assert!(views.open.is_none());
+        Host::watch(&mut host, &wanted);
+        assert_eq!(host.wanted, wanted);
     }
 }

@@ -17,6 +17,28 @@ use crate::tools::Update;
 use crate::{approvals, held, react, thread};
 
 impl Model {
+    /// Apply a host link change, preserving its timestamp and refreshing when it is reachable again.
+    pub fn host_link(&mut self, link: crate::Link, now: DateTime<Utc>) -> Option<Action> {
+        match link {
+            crate::Link::Connected if matches!(self.data.live.link, crate::Link::Unreached(_)) => self.reached(now),
+            crate::Link::Connected => self.link(true, now),
+            crate::Link::Down(since) => {
+                let old = match self.data.live.link {
+                    crate::Link::Unreached(old) | crate::Link::Down(old) => old,
+                    crate::Link::Connected => since,
+                };
+                self.data.live.link = crate::Link::Down(old.min(since));
+                None
+            }
+            crate::Link::Unreached(since) => {
+                if self.data.live.link == crate::Link::Connected {
+                    self.data.live.link = crate::Link::Unreached(since);
+                }
+                None
+            }
+        }
+    }
+
     /// Take in what the live feed read or heard.
     pub fn take(&mut self, event: live::Event, now: DateTime<Utc>) -> Vec<Action> {
         match event {

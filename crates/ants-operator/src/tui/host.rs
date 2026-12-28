@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use ants_proto::{ChannelId, Reaction, ThreadId, UserId, Uuid};
-use ants_tui::host::{Command, Host, Opening, Part, Read, Request, Update, Wanted};
+use ants_tui::host::{Command, Event, Host, Opening, Part, Read, Request, Update, Wanted};
 
-use super::exec::{self, Exec, Finished};
+use super::exec::{Exec, Finished};
 use super::model::Action;
 use super::reads::{self, Reads};
 use super::watched::{ViewEvent, Watched};
@@ -27,40 +27,96 @@ pub struct BusHost {
     unmarked: Pending<ThreadId>,
     channels: Pending<ChannelId>,
     reacted: Pending<(Uuid, Reaction, bool)>,
-    ready: VecDeque<Update<Read<BusRead>>>,
+    ready: VecDeque<Update>,
     wanted: HashMap<Part, Opening>,
+    link: Option<ants_tui::Link>,
+    logged: Option<String>,
     views: HashMap<ViewKey, VecDeque<Uuid>>,
     decisions: VecDeque<(Uuid, Action)>,
     deciding: Option<Uuid>,
     me: UserId,
 }
 
-pub use ants_tui::host::BusRead;
-
 fn classified<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
-    result.map_err(|e| if ants_daemon::bus::unanswered(&e) { e.context(ants_tui::live::Unanswered) } else { e })
+    result.map_err(|e| {
+        if e.is::<ants_tui::live::Unanswered>() {
+            e
+        } else if ants_daemon::bus::unanswered(&e) {
+            anyhow::Error::new(ants_tui::live::Unanswered).context(format!("{e:#}"))
+        } else {
+            anyhow::anyhow!("{e:#}")
+        }
+    })
 }
 
-fn classify(value: BusRead) -> BusRead {
-    use ants_tui::live::Event;
+fn classify(value: Event) -> Event {
+    use ants_tui::live::Event as LiveEvent;
     use ants_tui::reads::Read;
     match value {
-        BusRead::Feed(event) => BusRead::Feed(match event {
-            Event::HubReached(result) => Event::HubReached(classified(result)),
-            Event::Stored(result) => Event::Stored(classified(result)),
-            Event::FollowEnded(result) => Event::FollowEnded(classified(result)),
-            Event::Colony(result) => Event::Colony(classified(result)),
+        Event::Feed(event) => Event::Feed(Box::new(match *event {
+            LiveEvent::HubReached(result) => LiveEvent::HubReached(classified(result)),
+            LiveEvent::Stored(result) => LiveEvent::Stored(classified(result)),
+            LiveEvent::FollowEnded(result) => LiveEvent::FollowEnded(classified(result)),
+            LiveEvent::Colony(result) => LiveEvent::Colony(classified(result)),
+            LiveEvent::Decided(result) => LiveEvent::Decided(classified(result)),
             other => other,
-        }),
-        BusRead::History(thread, result, opening) => BusRead::History(thread, classified(result), opening),
-        BusRead::Read(read) => BusRead::Read(match read {
+        })),
+        Event::History(thread, result, opening) => Event::History(thread, classified(result), opening),
+        Event::Read(read) => Event::Read(match read {
             Read::Marker(result) => Read::Marker(classified(result)),
             Read::ChannelMarkers(result) => Read::ChannelMarkers(classified(result)),
             Read::Directory(result) => Read::Directory(classified(result)),
             Read::Teams(result) => Read::Teams(classified(result)),
+            Read::ChannelMarked(channel, result) => Read::ChannelMarked(channel, classified(result)),
             Read::BoardsFailed(error) => Read::BoardsFailed(classified::<()>(Err(error)).unwrap_err()),
+            Read::Marked(thread, result) => Read::Marked(thread, classified(result)),
+            Read::OpenMarked(thread, result) => Read::OpenMarked(thread, classified(result)),
+            Read::Unmarked(thread, result) => Read::Unmarked(thread, classified(result)),
+            Read::Reacted(message, reaction, remove, result) => {
+                Read::Reacted(message, reaction, remove, classified(result))
+            }
             other => other,
         }),
+        Event::Finished(Finished::Requested(id, mut outcome)) => {
+            outcome.result = classified(outcome.result);
+            Event::Finished(Finished::Requested(id, outcome))
+        }
+        Event::Viewed(event) => Event::Viewed(Box::new(classify_view(*event))),
+        other => other,
+    }
+}
+
+fn classify_view(event: ViewEvent) -> ViewEvent {
+    use super::{acts, ant, cards, catchup, people, steps, tree};
+    match event {
+        ViewEvent::Acted(acts::Acted::About(thread, result)) => {
+            ViewEvent::Acted(acts::Acted::About(thread, classified(result)))
+        }
+        ViewEvent::Acted(acts::Acted::Changed(thread, change, result)) => {
+            ViewEvent::Acted(acts::Acted::Changed(thread, change, classified(result)))
+        }
+        ViewEvent::People(people::Event::Online(result)) => {
+            ViewEvent::People(people::Event::Online(classified(result)))
+        }
+        ViewEvent::Found(result) => ViewEvent::Found(classified(result)),
+        ViewEvent::Cards(cards::Read { titles, meta, done_acting, spend, today, reminders }) => {
+            ViewEvent::Cards(cards::Read {
+                titles: classified(titles),
+                meta: classified(meta),
+                done_acting,
+                spend: classified(spend),
+                today: classified(today),
+                reminders: classified(reminders),
+            })
+        }
+        ViewEvent::Summarised(catchup::Summarised { ask, result, warnings }) => {
+            ViewEvent::Summarised(catchup::Summarised { ask, result: classified(result), warnings })
+        }
+        ViewEvent::Tree(tree::Event::Cancelled(outcomes)) => ViewEvent::Tree(tree::Event::Cancelled(
+            outcomes.into_iter().map(|(ant, thread, result)| (ant, thread, classified(result))).collect(),
+        )),
+        ViewEvent::Steps(steps::Event(thread, result)) => ViewEvent::Steps(steps::Event(thread, classified(result))),
+        ViewEvent::Ant(ant::Event::Move(ant, result)) => ViewEvent::Ant(ant::Event::Move(ant, classified(result))),
         other => other,
     }
 }
@@ -94,6 +150,8 @@ impl BusHost {
             reacted: HashMap::new(),
             ready: VecDeque::new(),
             wanted: HashMap::new(),
+            link: Some(ants_tui::Link::Connected),
+            logged: None,
             views: HashMap::new(),
             decisions: VecDeque::new(),
             deciding: None,
@@ -101,30 +159,18 @@ impl BusHost {
         }
     }
 
-    pub fn start(&mut self, command: Command<exec::Job>) {
-        let command = match command {
-            Command::Run(job, text) => Command::Run(BusCommand::Job(job), text),
-            Command::Other(job) => Command::Other(BusCommand::Job(job)),
-            Command::Open(thread) => Command::Open(thread),
-            Command::MarkRead(thread) => Command::MarkRead(thread),
-            Command::MarkUnread(thread, seqs) => Command::MarkUnread(thread, seqs),
-            Command::MarkChannel(channel, mark) => Command::MarkChannel(channel, mark),
-            Command::React(message, reaction, remove) => Command::React(message, reaction, remove),
-        };
-        Host::start(self, Request { id: Uuid::new_v4(), command });
-    }
-
-    fn completed(&mut self, ids: Vec<Uuid>, result: Result<(), String>, detail: BusRead) -> Update<Read<BusRead>> {
+    fn completed(&mut self, ids: Vec<Uuid>, result: Result<(), String>, detail: Event) -> Update {
         let detail = classify(detail);
         let refresh = match &detail {
-            BusRead::Read(reads::Read::Marked(..) | reads::Read::OpenMarked(..) | reads::Read::Unmarked(..)) => {
+            Event::Read(reads::Read::Marked(..) | reads::Read::OpenMarked(..) | reads::Read::Unmarked(..)) => {
                 vec![Part::Inbox]
             }
-            BusRead::Read(reads::Read::ChannelMarked(channel, _)) => vec![Part::Channel(channel.clone())],
-            BusRead::Read(reads::Read::Reacted(message, ..)) => vec![Part::Reactions(*message)],
-            BusRead::Viewed(ViewEvent::Acted(super::acts::Acted::Changed(thread, ..))) => {
-                vec![Part::Thread(thread.clone())]
-            }
+            Event::Read(reads::Read::ChannelMarked(channel, _)) => vec![Part::Channel(channel.clone())],
+            Event::Read(reads::Read::Reacted(message, ..)) => vec![Part::Reactions(*message)],
+            Event::Viewed(event) => match event.as_ref() {
+                ViewEvent::Acted(super::acts::Acted::Changed(thread, ..)) => vec![Part::Thread(thread.clone())],
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         };
         let mut ids = ids.into_iter();
@@ -165,10 +211,6 @@ impl BusHost {
         self.fence(&thread, opening);
         self.history_openings.insert(thread.clone(), opening);
         self.feed.load_history(thread, true);
-    }
-
-    pub fn action(&mut self, action: Action) {
-        Host::start(self, Request { id: Uuid::new_v4(), command: Command::Other(BusCommand::View(action)) });
     }
 
     fn start_view(&mut self, id: Uuid, action: Action) {
@@ -215,9 +257,9 @@ impl BusHost {
                     self.ready.push_back(Update::Outcome {
                         id,
                         result: Err(text.clone()),
-                        detail: Some(Read::Value(BusRead::Viewed(ViewEvent::Credentials(
+                        detail: Some(Read::Value(Event::Viewed(Box::new(ViewEvent::Credentials(
                             super::credentials::Event::Done(order, Err(text)),
-                        )))),
+                        ))))),
                     });
                 }
             }
@@ -228,10 +270,10 @@ impl BusHost {
                     self.ready.push_back(Update::Outcome {
                         id,
                         result: Err(text.clone()),
-                        detail: Some(Read::Value(BusRead::Viewed(ViewEvent::Held(super::held::Event::Done(
+                        detail: Some(Read::Value(Event::Viewed(Box::new(ViewEvent::Held(super::held::Event::Done(
                             Box::new(answer),
                             Err(text),
-                        ))))),
+                        )))))),
                     });
                 }
             }
@@ -310,58 +352,6 @@ impl BusHost {
     }
 }
 
-pub enum BusCommand {
-    Job(exec::Job),
-    View(Action),
-}
-
-impl ants_tui::host::BusHost for BusHost {
-    fn connected(&self) -> ants_tui::Link {
-        if self.feed.connected() { ants_tui::Link::Connected } else { ants_tui::Link::Down(chrono::Utc::now()) }
-    }
-    fn cards(&mut self, model: &ants_tui::model::Model) {
-        self.watched.cards.threads(&model.data.live.order);
-    }
-    fn watch_views(&mut self, model: &mut ants_tui::model::Model) {
-        self.watched.watch(model);
-    }
-    fn redraw_images(&mut self, model: &mut ants_tui::model::Model) {
-        self.watched.redraw_images(model);
-    }
-    fn refresh(&mut self) {
-        self.feed.refresh();
-        self.reads.refresh();
-        self.watched.refresh();
-    }
-    fn refresh_history(&mut self, thread: ThreadId) {
-        self.refresh_history(thread);
-    }
-    fn read_directory(&mut self) {
-        self.reads.read_directory();
-    }
-    fn read_boards(&mut self) {
-        self.reads.read_boards();
-    }
-    fn action(&mut self, action: Action) {
-        self.action(action);
-    }
-    fn watch(&mut self, wanted: &[Wanted]) {
-        Host::watch(self, wanted);
-    }
-    fn start(&mut self, command: Command<exec::Job>) {
-        self.start(command);
-    }
-    fn next(&mut self) -> impl Future<Output = Update<Read<BusRead>>> {
-        Host::next(self)
-    }
-    fn typed_keys(&self) -> Vec<ratatui::crossterm::event::KeyEvent> {
-        crate::tty::typed_keys()
-    }
-    fn held_log(&self) -> Option<String> {
-        crate::messages::progress::last_held_log()
-    }
-}
-
 fn pop<K: Eq + std::hash::Hash>(pending: &mut Pending<K>, key: &K) -> Option<Vec<Uuid>> {
     let ids = pending.get_mut(key)?;
     let id = ids.pop_front()?;
@@ -390,31 +380,72 @@ fn outcome_with(refresh: Vec<Part>) -> ants_tui::host::Outcome {
 }
 
 impl Host for BusHost {
-    type Read = BusRead;
-    type Command = BusCommand;
-
     fn watch(&mut self, wanted: &[Wanted]) {
         self.wanted = wanted.iter().map(|wanted| (wanted.part.clone(), wanted.opening)).collect();
+        for wanted in wanted {
+            if let Some(views) = &wanted.views {
+                self.watched.watch(views);
+            }
+        }
         if let Some(reactions) = changed_reactions(&self.reactions, wanted) {
             self.reactions = reactions.clone();
             self.reads.watch_reactions(reactions);
         }
+        let link =
+            if self.feed.connected() { ants_tui::Link::Connected } else { ants_tui::Link::Down(chrono::Utc::now()) };
+        let changed = match (self.link, link) {
+            (Some(ants_tui::Link::Down(_)), ants_tui::Link::Down(_)) => false,
+            (Some(ants_tui::Link::Unreached(_)), ants_tui::Link::Unreached(_)) => false,
+            (old, new) => old != Some(new),
+        };
+        if changed {
+            self.link = Some(link);
+            self.ready.push_back(Update::Link(link));
+        }
+        let log = crate::messages::progress::last_held_log();
+        if let Some(opening) = self.wanted.get(&Part::Views)
+            && log != self.logged
+        {
+            self.logged.clone_from(&log);
+            if let Some(line) = log {
+                self.ready.push_back(Update::Read {
+                    part: Part::Views,
+                    opening: *opening,
+                    value: Read::Value(Event::Log(line)),
+                });
+            }
+        }
     }
 
-    fn start(&mut self, request: Request<Command<Self::Command>>) {
+    fn start(&mut self, request: Request) {
         if !self.seen.insert(request.id) {
             return;
         }
         match request.command {
-            Command::Run(BusCommand::Job(job), text) => self.exec.run_request(job, text, request.id),
-            Command::Run(BusCommand::View(_), _) | Command::Other(BusCommand::Job(_)) => {
-                self.ready.push_back(Update::Outcome {
-                    id: request.id,
-                    result: Err("not a chat request".to_owned()),
-                    detail: None,
-                });
+            Command::Run(job, text) => self.exec.run_request(job, text, request.id),
+            Command::Other(action) => self.start_view(request.id, action),
+            Command::Refresh => {
+                self.feed.refresh();
+                self.reads.refresh();
+                self.watched.refresh();
+                self.ready.push_back(Update::Outcome { id: request.id, result: Ok(outcome()), detail: None });
             }
-            Command::Other(BusCommand::View(action)) => self.start_view(request.id, action),
+            Command::RefreshHistory(thread) => {
+                self.refresh_history(thread);
+                self.ready.push_back(Update::Outcome { id: request.id, result: Ok(outcome()), detail: None });
+            }
+            Command::RefreshPart(part) => {
+                match &part {
+                    Part::Views => self.reads.read_directory(),
+                    Part::Boards => self.reads.read_boards(),
+                    _ => {}
+                }
+                self.ready.push_back(Update::Outcome { id: request.id, result: Ok(outcome()), detail: None });
+            }
+            Command::RedrawImages => {
+                self.watched.redraw_images();
+                self.ready.push_back(Update::Outcome { id: request.id, result: Ok(outcome()), detail: None });
+            }
             Command::Open(thread) => {
                 self.supersede(Some(&thread));
                 let opening = self.wanted.get(&Part::Thread(thread.clone())).copied().unwrap_or_default();
@@ -453,7 +484,7 @@ impl Host for BusHost {
         }
     }
 
-    async fn next(&mut self) -> Update<Read<Self::Read>> {
+    async fn next(&mut self) -> Update {
         self.replaced_settings();
         if let Some(update) = self.ready.pop_front() {
             return update;
@@ -466,7 +497,7 @@ impl Host for BusHost {
                 } else if let live::Event::History(thread, read) = event {
                     let result = read.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
                     let opening = self.history_openings.remove(&thread).unwrap_or_else(|| self.wanted.get(&Part::Thread(thread.clone())).copied().unwrap_or_default());
-                    let detail = BusRead::History(thread.clone(), read, opening);
+                    let detail = Event::History(thread.clone(), read, opening);
                     if let Some(ids) = take(&mut self.opening, &thread) {
                         return self.completed(ids, result, detail);
                     }
@@ -475,11 +506,11 @@ impl Host for BusHost {
                     if let Some(id) = self.deciding.take() {
                         let value = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
                         self.next_decision();
-                        return self.completed(vec![id], value, BusRead::Feed(live::Event::Decided(result)));
+                        return self.completed(vec![id], value, Event::Feed(Box::new(live::Event::Decided(result))));
                     }
-                    (Part::Feed, BusRead::Feed(live::Event::Decided(result)))
+                    (Part::Feed, Event::Feed(Box::new(live::Event::Decided(result))))
                 } else {
-                    (Part::Feed, BusRead::Feed(event))
+                    (Part::Feed, Event::Feed(Box::new(event)))
                 }
             },
             read = self.reads.next() => {
@@ -492,9 +523,9 @@ impl Host for BusHost {
                     _ => (None, Ok(())),
                 };
                 if let Some(ids) = ids {
-                    return self.completed(ids, result, BusRead::Read(read));
+                    return self.completed(ids, result, Event::Read(read));
                 }
-                (part, BusRead::Read(read))
+                (part, Event::Read(read))
             },
             finished = self.exec.next() => match finished {
                 Finished::Requested(id, outcome) => {
@@ -509,22 +540,29 @@ impl Host for BusHost {
                         }
                         Err(e) => Err(format!("{e:#}")),
                     };
-                    return Update::Outcome { id, result, detail: Some(Read::Value(BusRead::Finished(Finished::Requested(id, outcome)))) };
+                    return Update::Outcome { id, result, detail: Some(Read::Value(classify(Event::Finished(Finished::Requested(id, outcome))))) };
                 }
-                Finished::Warnings { line, warnings } => return Update::Read { part: Part::Commands, opening: Opening(0), value: Read::Warnings { line, warnings } },
+                Finished::Warnings { line, warnings } => {
+                    let opening = self.wanted.get(&Part::Commands).copied().unwrap_or(Opening(0));
+                    return Update::Read { part: Part::Commands, opening, value: Read::Warnings { line, warnings } };
+                }
             },
             event = self.watched.next() => {
                 self.replaced_settings();
                 if let Some((id, result)) = self.view_outcome(&event) {
-                    return self.completed(vec![id], result, BusRead::Viewed(event));
+                    return self.completed(vec![id], result, Event::Viewed(Box::new(event)));
                 }
-                (Part::Views, BusRead::Viewed(event))
+                (Part::Views, Event::Viewed(Box::new(event)))
             },
         };
-        let opening = if let BusRead::History(_, _, opening) = &value {
-            *opening
+        let (part, opening) = if let Event::History(_, _, opening) = &value {
+            (part, *opening)
+        } else if let Some(opening) = self.wanted.get(&part) {
+            (part, *opening)
+        } else if let Some(opening) = self.wanted.get(&Part::Views) {
+            (Part::Views, *opening)
         } else {
-            self.wanted.get(&part).copied().unwrap_or(Opening(0))
+            (part, Opening(0))
         };
         Update::Read { part, opening, value: Read::Value(classify(value)) }
     }
@@ -565,8 +603,10 @@ mod tests {
     use std::future::Future;
 
     use ants_daemon::records::reactions::Reactions;
+    use ants_daemon::sync::MutexExt as _;
     use ants_proto::{ChannelPost, Reacted, Reaction};
 
+    use super::super::exec;
     use super::*;
     use crate::test_support::live::{at, user};
     use crate::tui::model::Page;
@@ -579,7 +619,9 @@ mod tests {
         let real =
             GetStreamError::with_source(GetStreamErrorKind::Request, RequestError::new(RequestErrorKind::NoResponders));
         let real = anyhow::Error::from(real).context("opening bucket ants_channels");
-        assert!(ants_tui::live::read_error("channels", &classified::<()>(Err(real)).unwrap_err()).is_none());
+        let error = classified::<()>(Err(real)).unwrap_err();
+        assert!(error.downcast_ref::<GetStreamError>().is_none());
+        assert!(ants_tui::live::read_error("channels", &error).is_none());
         let text = anyhow::anyhow!("real timeout in application");
         assert!(
             ants_tui::live::read_error("channels", &classified::<()>(Err(text)).unwrap_err())
@@ -684,20 +726,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bus_host_watches_shared_view_data_and_completes_shared_refreshes() {
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let mut host = Box::pin(host(&server)).await;
+        let mut model = model();
+        let ant = user("dev-a");
+        model.select(nav::Item::Ant(ant.clone()));
+        let wanted = model.wanted();
+        Host::watch(&mut host, &wanted);
+        assert_eq!(host.wanted.get(&Part::Views), Some(&Opening(1)));
+        let views = wanted.iter().find(|wanted| wanted.part == Part::Views).unwrap().views.as_ref().unwrap();
+        assert_eq!(views.ant, Some(ant));
+        for command in [Command::Refresh, Command::RefreshPart(Part::Boards), Command::RedrawImages] {
+            let id = Uuid::new_v4();
+            Host::start(&mut host, Request { id, command });
+            assert!(host.ready.iter().any(
+                |update| matches!(update, Update::Outcome { id: got, result: Ok(_), detail: None } if *got == id)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn bus_host_sends_held_warnings_with_the_watched_opening_once() {
+        use std::io::Write as _;
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let mut host = Box::pin(host(&server)).await;
+        let mut model = model();
+        let _guard = crate::messages::progress::TEST_HELD.locked();
+        let _held = crate::live::HeldLogs::hold();
+        let line = "2026-11-14T22:08:00Z WARN ants: lost";
+        crate::messages::progress::log_writer().write_all(format!("{line}\n").as_bytes()).unwrap();
+        Host::watch(&mut host, &model.wanted());
+        Host::watch(&mut host, &model.wanted());
+        crate::messages::progress::release_logs();
+        let logs = host
+            .ready
+            .iter()
+            .filter_map(|update| match update {
+                Update::Read { part: Part::Views, opening, value: Read::Value(Event::Log(text)) } => {
+                    Some((*opening, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(logs.len(), 1);
+        assert!(model.wanted().iter().any(|wanted| wanted.part == Part::Views && wanted.opening == logs[0].0));
+        assert_eq!(logs[0].1, line);
+    }
+
+    #[tokio::test]
     async fn stacked_threads_each_finish_their_history_and_refresh_preserves_the_covered_read() {
         let Some(server) = crate::test_support::Server::start() else { return };
         for refresh in [false, true] {
             let mut host = Box::pin(host(&server)).await;
             let (a, b) = (ThreadId::generate(), ThreadId::generate());
             let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-            Host::watch(&mut host, &[Wanted { part: Part::Thread(a.clone()), opening: Opening(1) }]);
+            Host::watch(&mut host, &[Wanted::new(Part::Thread(a.clone()), Opening(1))]);
             Host::start(&mut host, Request { id: first, command: Command::Open(a.clone()) });
             Host::watch(
                 &mut host,
-                &[
-                    Wanted { part: Part::Thread(a.clone()), opening: Opening(1) },
-                    Wanted { part: Part::Thread(b.clone()), opening: Opening(2) },
-                ],
+                &[Wanted::new(Part::Thread(a.clone()), Opening(1)), Wanted::new(Part::Thread(b.clone()), Opening(2))],
             );
             if refresh {
                 host.refresh_history(b.clone());
@@ -712,7 +800,7 @@ mod tests {
                     match Host::next(&mut host).await {
                         Update::Outcome { id, result, detail } if expected.contains(&id) => {
                             assert!(result.is_ok(), "{id}: {result:?}");
-                            if let Some(Read::Value(BusRead::History(thread, _, _))) = detail {
+                            if let Some(Read::Value(Event::History(thread, _, _))) = detail {
                                 if thread == b {
                                     saw_b = true;
                                 }
@@ -721,7 +809,7 @@ mod tests {
                             }
                             got.push(id);
                         }
-                        Update::Read { value: Read::Value(BusRead::History(thread, _, _)), .. } if thread == b => {
+                        Update::Read { value: Read::Value(Event::History(thread, _, _)), .. } if thread == b => {
                             saw_b = true;
                         }
                         _ => {}
@@ -742,9 +830,9 @@ mod tests {
         let mut host = Box::pin(host(&server)).await;
         let thread = ThreadId::generate();
         let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
-        Host::watch(&mut host, &[Wanted { part: Part::Thread(thread.clone()), opening: Opening(1) }]);
+        Host::watch(&mut host, &[Wanted::new(Part::Thread(thread.clone()), Opening(1))]);
         Host::start(&mut host, Request { id: old, command: Command::Open(thread.clone()) });
-        Host::watch(&mut host, &[Wanted { part: Part::Thread(thread.clone()), opening: Opening(2) }]);
+        Host::watch(&mut host, &[Wanted::new(Part::Thread(thread.clone()), Opening(2))]);
         Host::start(&mut host, Request { id: new, command: Command::Open(thread.clone()) });
         assert!(
             matches!(host.ready.pop_front(), Some(Update::Outcome { id, result: Ok(_), detail: None }) if id == old)
@@ -765,7 +853,7 @@ mod tests {
             Command::MarkUnread(thread, vec![1]),
             Command::MarkChannel(channel, ants_tui::host::Mark::Through(1)),
             Command::React(Uuid::new_v4(), "eyes".parse().unwrap(), false),
-            Command::Run(BusCommand::Job(exec::Job::Pull("not a pull".to_owned())), "bad pull".to_owned()),
+            Command::Run(exec::Job::Pull("not a pull".to_owned()), "bad pull".to_owned()),
         ];
         for (index, command) in requests.into_iter().enumerate() {
             let id = Uuid::new_v4();
@@ -787,7 +875,7 @@ mod tests {
             assert!(!host.ready.iter().any(|update| matches!(update, Update::Outcome { id: got, .. } if *got == id)));
         }
         let id = Uuid::new_v4();
-        Host::start(&mut host, Request { id, command: Command::Other(BusCommand::Job(exec::Job::Reminders)) });
+        Host::start(&mut host, Request { id, command: Command::Other(Action::Quit) });
         assert!(
             matches!(host.ready.pop_front(), Some(Update::Outcome { id: got, result: Err(_), detail: None }) if got == id)
         );

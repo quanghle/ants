@@ -5,7 +5,6 @@ use ants_client::attachments::Listed;
 use ants_proto::AttachmentHandle;
 pub use ants_tui::images::encode;
 pub use ants_tui::images::picker;
-pub use ants_tui::images::wanted;
 use anyhow::Result;
 use async_nats::jetstream;
 use futures::future::{FutureExt as _, LocalBoxFuture};

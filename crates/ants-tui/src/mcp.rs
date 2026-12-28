@@ -358,6 +358,7 @@ pub enum Event {
 }
 
 /// What the view wants of the shown ant's MCP servers: the ant, its asking, and the sign-in to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
     pub ant: UserId,
     pub asked: u32,
