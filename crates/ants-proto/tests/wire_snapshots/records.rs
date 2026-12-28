@@ -102,7 +102,7 @@ fn colony() {
     snap("activity_variants", &[Activity::Idle, Activity::Working, Activity::Unknown]);
     snap(
         "limit_kind_variants",
-        &[LimitKind::RateLimit, LimitKind::Quota, LimitKind::ModelUnavailable, LimitKind::Unknown],
+        &[LimitKind::RateLimit, LimitKind::Quota, LimitKind::ModelUnavailable, LimitKind::DailyCap, LimitKind::Unknown],
     );
 }
 

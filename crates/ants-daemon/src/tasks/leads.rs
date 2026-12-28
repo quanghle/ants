@@ -176,8 +176,8 @@ pub struct Plan {
     pub(super) focus_unconfirmed: bool,
 }
 
-/// A task to stall, asked of the keeper naming its last record; or, of a recoverable task whose ant is held, to move
-/// back to its board's pool ([`ants_proto::TaskChange::Recovered`]).
+/// A task to stall, asked of the keeper naming its last record and any known hold of its ant; or, of a recoverable
+/// task whose ant is held, to move back to its board's pool ([`ants_proto::TaskChange::Recovered`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stall {
     pub task: TaskId,
@@ -549,12 +549,15 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
             && !stored.task.state.is_closed()
             && stored.task.state != TaskState::Stalled
         {
-            let (reason, recover) = match recoverable_hold(look, due, &stored.task) {
-                Some(hold) => {
-                    (format!("[ants] {why}, while {} is {hold}: back to the pool once", due.holder.user()), true)
-                }
-                None => (format!("[ants] {why}"), false),
-            };
+            let mut reason = format!("[ants] {why}");
+            let hold = assigned_hold(look, due, &stored.task);
+            if let Some(hold) = &hold {
+                let _ = write!(reason, ", while {} is {hold}", due.holder.user());
+            }
+            let recover = hold.is_some() && recoverable(due, &stored.task);
+            if recover {
+                reason.push_str(": back to the pool once");
+            }
             let focus_seq = (due.reason != DueReason::Parked).then_some(due.focus_seq);
             plan.stalls.push(Stall { task: due.task.clone(), last: stored.last, reason, recover, focus_seq });
         }
@@ -587,24 +590,33 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
     }
 }
 
-/// What holds the ant of `due`, a ready task past its assigned clock, when `task` is recoverable and goes back to the
-/// pool rather than stalling: the ant held, at its cap or served by no daemon, as the colony read shows. None when the
-/// task is not recoverable, the colony or the ant's queue was not read, or nothing holds the ant, which stalls it.
-fn recoverable_hold(look: &Look<'_>, due: &TaskDue, task: &Task) -> Option<String> {
+/// What holds the ant of `due`, a ready task past its assigned clock: the ant held, at its cap or served by no
+/// daemon, as the colony read shows. None when the colony or the ant's queue was not read, nothing holds the ant, or
+/// this is not a ready task of that ant's own. A hold is kept on a stall as well as on a move back to the pool.
+fn assigned_hold(look: &Look<'_>, due: &TaskDue, task: &Task) -> Option<String> {
     let Assignee::Ant { ant } = &due.holder else { return None };
     let colony = look.colony?;
-    let recoverable = task.recoverable
-        && task.assignee.as_ref().is_some_and(|a| a.is_ant(ant))
-        && task.live_attempt().is_none()
-        && task.state == TaskState::Open
-        && !matches!(task.kind, ants_proto::TaskKind::Review | ants_proto::TaskKind::Decision);
-    if !recoverable || due.reason != DueReason::Ready || look.failed_holders.contains(ant) {
+    if due.reason != DueReason::Ready
+        || look.failed_holders.contains(ant)
+        || !task.assignee.as_ref().is_some_and(|a| a.is_ant(ant))
+        || task.live_attempt().is_some()
+        || task.state != TaskState::Open
+    {
         return None;
     }
-    // Any hold, a quiet one among them: a reload drain within its deadline sends the task back rather than stalling it.
+    // Any hold, a quiet one among them: a reload drain within its deadline is known even though no lead is told of it.
     ants_client::readiness::hold_of(ant, colony, look.now)
         .map(|hold| hold_line(hold, look.now))
-        .or_else(|| at_cap(ant, colony, look.entries, look.now))
+        .or_else(|| (!due.is_review()).then(|| at_cap(ant, colony, look.entries, look.now)).flatten())
+}
+
+/// Whether `task` is eligible to go back to the pool rather than stalling, when its ant is held.
+fn recoverable(due: &TaskDue, task: &Task) -> bool {
+    task.recoverable
+        && due.reason == DueReason::Ready
+        && task.live_attempt().is_none()
+        && task.state == TaskState::Open
+        && !matches!(task.kind, ants_proto::TaskKind::Review | ants_proto::TaskKind::Decision)
 }
 
 /// Worker and pool concerns go to the board's primary lead.

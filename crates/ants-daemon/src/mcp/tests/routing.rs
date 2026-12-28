@@ -213,6 +213,9 @@ fn a_provider_limit_counts_only_while_it_outlasts_the_wait() {
     assert!(why.starts_with("the harness of dev-q (copilot on m1) is out of quota: messages to dev-q wait"), "{why}");
     assert!(why_unserved(&ant, Some(&entry), now, Duration::from_mins(5)).is_some(), "past a 5m ask");
     assert_eq!(why_unserved(&ant, Some(&entry), now, Duration::from_mins(30)), None, "over within a 30m ask");
+    entry.limited.as_mut().unwrap().kind = ants_proto::LimitKind::DailyCap;
+    let why = why_unserved(&ant, Some(&entry), now, Duration::ZERO).expect("held for a daily cap");
+    assert!(why.contains("is held for a provider daily cap"), "{why}");
     entry.limited = None;
     assert_eq!(why_unserved(&ant, Some(&entry), now, Duration::ZERO), None);
     entry.failing = Some(ants_proto::HarnessFailing { since: now, error: "not found".to_owned() });

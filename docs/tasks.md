@@ -1079,7 +1079,10 @@ A `running` attempt or a fired wait has no clock (the turn-end rule keeps them),
 task past its clock is stalled, asked of the keeper as the lead: of several leads' daemons the first stalls it. A
 stalled task reaches the board's lead at once, the next lead up the team forest each `escalate_after` of the lead's ant
 later, and past the top lead the board's owner as a notice; a note, an assignment or a reopening starts its climb
-again.
+again. A ready task assigned to an ant that is held, but does not go back to the pool, stalls with the hold in its
+stored reason, such as a daily spend cap (until 00:00 UTC), a pause or a provider rate limit, and for how long when
+known. The board's lead and the leads above see that reason in the stalled line, even after the separate held-assignee
+line is gone; a missing colony or assignee queue read, or an ant held by nothing, leaves the clock's reason alone.
 
 The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead>`, replacing the last one while it
 still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
@@ -1133,8 +1136,9 @@ assignment or later by assigning it again; an assignment without the flag clears
 beside the assignee, and `history` each assignment's mark and any move.
 
 A recoverable task `ready` for its ant past the `assigned` (or `urgent`) clock, while that ant is held (served by no
-daemon, paused, signed out, held by a provider limit or failing to start its harness, with no fallback answering) or at
-its `max_held` cap, goes back to its board's pool once: the leads' daemon asks the keeper for a `recovered` change
+daemon, paused, signed out, held by a provider limit or failing to start its harness, with no fallback answering, or
+held by its own or shared daily spend cap whatever its fallbacks) or at its `max_held` cap, goes back to its board's
+pool once: the leads' daemon asks the keeper for a `recovered` change
 naming the task's last record, its reason saying why, and the mark is cleared. If the ant starts the task first, the
 record has moved and the request is answered `changed`: the task stays. Any member of the board's team whose
 capabilities name the task's area then pulls it as any pool task, under the same trail and capacity rules, and the
@@ -1143,8 +1147,8 @@ capabilities name the task's area then pulls it as any pool task, under the same
 Never moved: a task with a live attempt, an assignment not marked recoverable, a task assigned to a human or a team, a
 review or a decision (the keeper refuses the mark on either), and a task on a paused board, which has no clock. A ready
 task whose ant is idle and served stalls past its clock as a pinned one does, as does one whose ant's colony entry or
-queue could not be read. A recoverable task with no area goes back to the pool and, pulled by no one, stalls on its
-pool clock.
+queue could not be read. A known hold is recorded in a pinned task's stall reason; a recoverable task with no area
+goes back to the pool and, pulled by no one, stalls on its pool clock.
 
 ### Blocked work
 

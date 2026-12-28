@@ -181,6 +181,7 @@ fn limited_line(e: &ColonyEntry, now: DateTime<Utc>) -> Option<String> {
         LimitKind::RateLimit => "rate limited",
         LimitKind::OpenFiles => "out of open files on its machine",
         LimitKind::ModelUnavailable => "held for its model (not available)",
+        LimitKind::DailyCap => "held for a provider daily cap",
         LimitKind::Unknown => "held back by a provider limit",
     };
     let wait = format!("messages to {} wait, spending no attempts", e.ant);

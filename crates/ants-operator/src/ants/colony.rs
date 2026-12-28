@@ -501,6 +501,10 @@ mod tests {
                     .to_owned(),
             ]
         );
+        let mut daily = entry("dev-daily", 600, 2, now);
+        daily.limited = Some(HarnessLimit { kind: LimitKind::DailyCap, since, until });
+        assert_eq!(activity(&daily), "daily-cap");
+        assert!(held(&[daily], now)[0].contains("held for a provider daily cap"), "the provider cap is distinct");
     }
 
     #[test]

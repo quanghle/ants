@@ -9643,6 +9643,11 @@
             "type": "string"
           },
           {
+            "const": "daily_cap",
+            "description": "A provider's daily cap, distinct from the ant's own or shared daily spend cap.",
+            "type": "string"
+          },
+          {
             "const": "unknown",
             "description": "A value from a newer daemon.",
             "type": "string"

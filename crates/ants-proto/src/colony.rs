@@ -381,6 +381,8 @@ pub enum LimitKind {
     OpenFiles,
     /// The provider says the ant's model is not available: the ant is held for its model, which answers again unaided.
     ModelUnavailable,
+    /// A provider's daily cap, distinct from the ant's own or shared daily spend cap.
+    DailyCap,
     /// A value from a newer daemon.
     #[serde(other)]
     Unknown,
@@ -394,6 +396,7 @@ impl LimitKind {
             Self::Quota => "out-of-quota",
             Self::OpenFiles => "out-of-files",
             Self::ModelUnavailable => "model-unavailable",
+            Self::DailyCap => "daily-cap",
             Self::Unknown => "limited",
         }
     }
@@ -641,6 +644,10 @@ mod tests {
         let entry: ColonyEntry = serde_json::from_str(newer).unwrap();
         assert_eq!((entry.activity, entry.harnesses), (Activity::Unknown, 3));
         assert_eq!(entry.signed_out.and_then(|s| s.sign_in).as_deref(), Some("x login"));
+        assert_eq!(entry.limited.as_ref().map(|l| l.kind), Some(LimitKind::DailyCap));
+        assert_eq!(entry.limited.map(|l| serde_json::to_string(&l.kind).unwrap()).as_deref(), Some("\"daily_cap\""));
+        let unknown = newer.replace("daily_cap", "future_limit");
+        let entry: ColonyEntry = serde_json::from_str(&unknown).unwrap();
         assert_eq!(entry.limited.map(|l| l.kind), Some(LimitKind::Unknown));
     }
 

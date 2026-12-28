@@ -6,5 +6,6 @@ expression: value
   "rate_limit",
   "quota",
   "model_unavailable",
+  "daily_cap",
   "unknown"
 ]

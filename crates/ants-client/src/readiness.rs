@@ -1,7 +1,7 @@
 //! Public worker settings and ability to take work at the time a client reads a heartbeat, and what holds an ant from
 //! the tasks due to it ([`hold_of`], [`at_cap`]), as the leads' digests and the blocker views share it.
 
-use ants_proto::{Assignee, ColonyEntry, DueReason, TaskDue, TaskId, UserId, WaitKind};
+use ants_proto::{Assignee, ColonyEntry, DueReason, LimitKind, TaskDue, TaskId, UserId, WaitKind};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
@@ -119,6 +119,7 @@ pub enum Hold {
     },
     Limited {
         since: DateTime<Utc>,
+        kind: LimitKind,
     },
     SpendCap {
         since: DateTime<Utc>,
@@ -169,7 +170,12 @@ impl Hold {
             Self::Unserved { drain: Some(Drain::Removal), .. } => "draining, removed from its daemon's config",
             Self::Paused { .. } => "paused",
             Self::SignedOut { .. } => "signed out",
-            Self::Limited { .. } => "held by a provider limit",
+            Self::Limited { kind: LimitKind::RateLimit, .. } => "held by a provider limit (rate limited)",
+            Self::Limited { kind: LimitKind::Quota, .. } => "held by a provider limit (out of quota)",
+            Self::Limited { kind: LimitKind::OpenFiles, .. } => "held by a provider limit (out of open files)",
+            Self::Limited { kind: LimitKind::ModelUnavailable, .. } => "held by a provider limit (model unavailable)",
+            Self::Limited { kind: LimitKind::DailyCap, .. } => "held by a provider limit (daily cap)",
+            Self::Limited { kind: LimitKind::Unknown, .. } => "held by a provider limit",
             Self::SpendCap { .. } => "held for the daily spend cap until 00:00 UTC",
             Self::Failing { .. } => "failing to start its harness",
             Self::Stopping { .. } => "stopping: its daemon finishes the prompts in hand",
@@ -217,7 +223,7 @@ impl Hold {
             Self::Unserved { since, .. }
             | Self::Paused { since }
             | Self::SignedOut { since }
-            | Self::Limited { since }
+            | Self::Limited { since, .. }
             | Self::SpendCap { since, .. }
             | Self::Failing { since }
             | Self::Stopping { since }
@@ -255,7 +261,7 @@ pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Opt
     } else if let Some(signed_out) = entry.signed_out.as_ref().filter(|_| entry.fallback.is_none()) {
         Some(Hold::SignedOut { since: signed_out.since })
     } else if let Some(limit) = entry.limited.as_ref().filter(|l| l.until > now && entry.fallback.is_none()) {
-        Some(Hold::Limited { since: limit.since })
+        Some(Hold::Limited { since: limit.since, kind: limit.kind })
     } else if let Some(failing) = entry.failing.as_ref().filter(|_| entry.fallback.is_none()) {
         Some(Hold::Failing { since: failing.since })
     } else if let Some(since) = entry.stopping {
@@ -451,6 +457,30 @@ mod tests {
         assert_eq!(Readiness::of(&e, now).next_action, "Wait for the daily spend cap to renew at 00:00 UTC");
         e.heartbeat_at = until;
         assert_eq!(hold_of(&ant, std::slice::from_ref(&e), until), None);
+    }
+
+    #[test]
+    fn provider_limits_keep_the_kind_and_unknown_limits_keep_the_generic_hold() {
+        let now = Utc::now();
+        let ant = p("dev-a");
+        let mut e = entry(now);
+        let since = now - TimeDelta::minutes(5);
+        let until = now + TimeDelta::minutes(5);
+        for (kind, wording) in [
+            (ants_proto::LimitKind::RateLimit, "held by a provider limit (rate limited)"),
+            (ants_proto::LimitKind::Quota, "held by a provider limit (out of quota)"),
+            (ants_proto::LimitKind::OpenFiles, "held by a provider limit (out of open files)"),
+            (ants_proto::LimitKind::ModelUnavailable, "held by a provider limit (model unavailable)"),
+            (ants_proto::LimitKind::DailyCap, "held by a provider limit (daily cap)"),
+            (ants_proto::LimitKind::Unknown, "held by a provider limit"),
+        ] {
+            e.limited = Some(ants_proto::HarnessLimit { kind, since, until });
+            let hold = hold_of(&ant, std::slice::from_ref(&e), now).unwrap();
+            assert_eq!(hold, Hold::Limited { since, kind });
+            assert_eq!(hold.text(), wording);
+            assert_eq!(hold.code(), "provider_limit");
+            assert_eq!(hold.since(), Some(since));
+        }
     }
 
     #[test]

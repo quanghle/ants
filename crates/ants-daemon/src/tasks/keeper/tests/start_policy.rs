@@ -195,6 +195,26 @@ async fn a_start_or_stall_is_refused_while_held_or_stale_and_its_entry_written_a
 }
 
 #[tokio::test]
+async fn a_pinned_ready_stall_keeps_its_assignee_hold_in_the_task_and_history() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let stores = keeper.stores();
+    let task = applied(Some(
+        answer(&keeper, &create(&human(), "Pinned", |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }))).await,
+    ))
+    .0;
+    let reason = "[ants] ready and assigned to dev-b for 2h, no attempt started, while dev-b is held for the daily spend cap until 00:00 UTC for 2h";
+    let stall = TaskChange::Stalled { reason: reason.to_owned(), focus_seq: Some(0) };
+    ok(&keeper, &ant("dev-a"), &task, stall.clone(), None).await;
+    let history = history(stores, &task).await;
+    assert_eq!(history.task.state, TaskState::Stalled);
+    assert_eq!(history.task.reason.as_deref(), Some(reason));
+    assert!(history.events.iter().any(|(_, e)| e.change == stall));
+    assert_eq!(entry_of(stores, "dev-b", &task).await, None);
+}
+
+#[tokio::test]
 async fn a_task_no_focus_touches_starts_naming_no_entry_or_0() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;
