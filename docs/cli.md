@@ -22,6 +22,11 @@ credentials end the stream. `ants chat` is not shipped by this independent CLI; 
 Its HTTP host is tested internally for a single signed SSE connection per colony, reconnect cursors, and signed writes;
 planned scope changes preserve the connection state, and a reconnect rereads without dropping a healthy stream.
 Resync rereads older thread and channel history; a question that already has an answer refuses another.
+The internal host also reads channel and team directories, channel read marks and notify levels, human presence,
+ant identities, queues and moves; it also reads ant memories and MCP servers and can sign in to an MCP server.
+Channel and team changes and ant orders use the same HTTP operations as the CLI. An active identical move repeats its
+signed order; move reports show what was copied or left behind, clone reports list the copied sessions and worktrees,
+and add reports include the key. The settings pane names `ants-jbg.18.6` while its HTTP operation is missing.
 Human messages use the device's encryption key and refuse when they cannot be sealed; the host also opens sealed
 messages, titles and quotes. `--compact` and `--since` are parsed but the public command remains refused until the
 terminal is shipped.
@@ -106,7 +111,8 @@ The independent CLI uses public task mutations and history, milestone writes, as
 `disable` and `key` are local/operator-owned and stay in `ants-node`; `seal on` takes a public encryption key from
 that machine with `--key`. `ants tools --rule` is local/operator-owned.
 An active identical `ants ant move` reuses its signed order across invocations, including when only one machine
-received it, and waits for both machines; ended moves or different settings, admin, ant or source machine do not reuse it.
+received it, resends that order on each invocation, and waits for both machines; ended moves or different settings,
+admin, ant or source machine do not reuse it.
 `ants-jbg.19` tracks the remaining CLI route; #547 is not its completion result.
 `ants keys store|unstore|remove [FILE...]` moves both seeds to/from the OS store or deletes them with the file; a
 refused store deletion keeps the file, and an unparseable file is removed only with a warning that stored seeds may remain.

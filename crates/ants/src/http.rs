@@ -19,6 +19,7 @@ const CALL_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const CALL_BODY_WAIT: Duration = Duration::from_secs(30);
 const CALL_HEADER_WAIT: Duration = Duration::from_secs(5);
 const QUEUE_HEADER_WAIT: Duration = Duration::from_secs(10);
+const MEMORIES_HEADER_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 pub(crate) struct HttpApi {
@@ -185,8 +186,13 @@ impl Api for HttpApi {
     fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + CALL_BODY_WAIT;
-            let header_wait = if request.method == "POST" && request.path.ends_with("/queue") {
+            let header_wait = if (request.method == "POST" && request.path.ends_with("/queue"))
+                || (request.method == "GET" && request.path.contains("/ants/") && request.path.ends_with("/queue"))
+            {
                 QUEUE_HEADER_WAIT
+            } else if request.method == "GET" && request.path.contains("/ants/") && request.path.ends_with("/memories")
+            {
+                MEMORIES_HEADER_WAIT
             } else {
                 CALL_HEADER_WAIT
             };

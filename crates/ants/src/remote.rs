@@ -1549,19 +1549,7 @@ async fn ant_order(api: &HttpApi, base: &str, device: &Device, args: &[String], 
     if let AdminOp::Move { to, .. } = &operation
         && let Some(existing) = active_move(api, base, &ant, &device.human, &machine, &operation).await?
     {
-        let key = existing.id.to_string();
-        let answer = serde_json::from_value(
-            call(
-                api,
-                request(
-                    "POST",
-                    path(base, &format!("ants/{}/orders/{}/repeat", id(ant.as_str()), existing.id)),
-                    None::<()>,
-                    Some(&key),
-                )?,
-            )
-            .await?,
-        )?;
+        let answer = repeat_move(api, base, &ant, &existing.id).await?;
         if flag(args, "--no-wait") {
             return admin_output(answer);
         }
@@ -1606,7 +1594,7 @@ async fn ant_trail_order(
     Ok(ants_proto::AdminOp::ResumeTrail { run, limits })
 }
 
-async fn move_history(api: &HttpApi, base: &str, ant: &UserId) -> Result<Vec<ants_proto::AdminOrderItem>> {
+pub(crate) async fn move_history(api: &HttpApi, base: &str, ant: &UserId) -> Result<Vec<ants_proto::AdminOrderItem>> {
     let mut items = Vec::new();
     let mut cursor = None;
     let mut seen = BTreeSet::new();
@@ -1638,7 +1626,7 @@ async fn move_history(api: &HttpApi, base: &str, ant: &UserId) -> Result<Vec<ant
     Ok(items)
 }
 
-async fn active_move(
+pub(crate) async fn active_move(
     api: &HttpApi,
     base: &str,
     ant: &UserId,
@@ -1675,7 +1663,19 @@ async fn active_move(
     Ok(None)
 }
 
-async fn move_wait(
+pub(crate) async fn repeat_move(
+    api: &HttpApi,
+    base: &str,
+    ant: &UserId,
+    order: &uuid::Uuid,
+) -> Result<ants_proto::AdminOutcome> {
+    let tail = format!("ants/{}/orders/{order}/repeat", id(ant.as_str()));
+    let key = uuid::Uuid::now_v7().to_string();
+    serde_json::from_value(call(api, request("POST", path(base, &tail), None::<()>, Some(&key))?).await?)
+        .context("reading the repeated move")
+}
+
+pub(crate) async fn move_wait(
     api: &HttpApi,
     base: &str,
     ant: &UserId,
@@ -1936,7 +1936,7 @@ async fn admin_send(api: &HttpApi, base: &str, order: &ants_proto::AdminOrder) -
     Ok(serde_json::from_value(call(api, request("POST", path(base, "admin-orders"), Some(order), Some(&key))?).await?)?)
 }
 
-async fn admin_wait(
+pub(crate) async fn admin_wait(
     api: &HttpApi,
     base: &str,
     order: &uuid::Uuid,

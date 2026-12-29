@@ -247,8 +247,8 @@ live state, home and styles they share with the chat from `ants-tui`.
 
 #### What the HTTP host still lacks
 
-The legacy chat reads these from the bus, and no public route or scope served them on 2026-12-23. Each blocks the slice
-named (of [item 10](#work-breakdown)) on its task.
+The legacy chat read these from the bus, and no public route or scope served them on 2026-12-23. The prerequisites
+listed below now provide the contracts; each blocked the slice named (of [item 10](#work-breakdown)) on its task.
 
 | The chat shows or does | Contract to add | Slice | Task |
 |---|---|---|---|

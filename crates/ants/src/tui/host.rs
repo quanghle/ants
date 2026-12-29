@@ -53,8 +53,16 @@ pub(super) struct HttpHost {
     colony: Vec<ants_proto::ColonyEntry>,
     channels: Vec<ants_proto::ChannelEntry>,
     humans: Option<ants_proto::Humans>,
+    identities: ants_tui::avatars::Identities,
+    presence: HashMap<(UserId, ants_proto::DeviceId, ants_proto::Following), Instant>,
     approvals: HashMap<Uuid, ants_proto::ApprovalRequest>,
     cards: Vec<ThreadId>,
+    ant: Option<UserId>,
+    ant_next: Option<Instant>,
+    memories: Option<(UserId, u32)>,
+    mcp: Option<(UserId, u32)>,
+    mcp_sign: Option<(UserId, u32)>,
+    settings: Option<UserId>,
     revoked: HashSet<Part>,
     snapshot_sets: HashMap<(String, EntityKind), HashSet<String>>,
     resynced: HashSet<String>,
@@ -87,8 +95,16 @@ impl HttpHost {
             colony: Vec::new(),
             channels: Vec::new(),
             humans: None,
+            identities: Default::default(),
+            presence: HashMap::new(),
             approvals: HashMap::new(),
             cards: Vec::new(),
+            ant: None,
+            ant_next: None,
+            memories: None,
+            mcp: None,
+            mcp_sign: None,
+            settings: None,
             revoked: HashSet::new(),
             backoff: RETRY,
             snapshot_sets: HashMap::new(),
@@ -113,6 +129,7 @@ impl HttpHost {
             "status".to_owned(),
             "presence".to_owned(),
             "humans".to_owned(),
+            "identities".to_owned(),
             format!("home:{}", self.human),
             format!("thread-states:{}", self.human),
             format!("inbox:{}", self.human),
@@ -123,6 +140,15 @@ impl HttpHost {
                 Part::Thread(thread) => names.push(format!("thread:{thread}")),
                 Part::Channel(channel) => names.push(format!("channel:{channel}")),
                 Part::Reactions(_) if !names.iter().any(|name| name == "reactions") => names.push("reactions".into()),
+                Part::Views => {
+                    if let Some(ant) = item.views.as_ref().and_then(|views| views.ant.as_ref()) {
+                        for entry in self.colony.iter().filter(|entry| &entry.ant == ant) {
+                            if let Ok(machine) = entry.machine.parse::<ants_proto::Machine>() {
+                                names.push(format!("admin:{machine}"));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -241,19 +267,13 @@ impl HttpHost {
     }
 
     fn directory(&mut self, opening: Opening) {
+        self.humans.get_or_insert_with(ants_proto::Humans::default);
         let (api, base) = (self.api.clone(), self.base.clone());
         self.jobs.push(Box::pin(async move {
             let result = async {
-                let channels: ants_proto::api::Page<ants_proto::ChannelEntry> =
-                    get(&api, &base, "channels?limit=1000").await?;
-                let humans: ants_proto::api::Page<ants_proto::HumanEntry> =
-                    get(&api, &base, "humans?limit=1000").await?;
-                let mut known = ants_proto::Humans::default();
-                for human in humans.items {
-                    let key = human.human.to_string();
-                    known.add(&key, human)?;
-                }
-                Ok::<_, anyhow::Error>((channels.items, known))
+                let channels = page_items::<ants_proto::ChannelEntry>(&api, &base, "channels?limit=1000").await?;
+                let known = humans(&api, &base).await?;
+                Ok::<_, anyhow::Error>((channels, known))
             }
             .await;
             Update::Read {
@@ -262,6 +282,234 @@ impl HttpHost {
                 value: Read::Value(HostEvent::Read(ants_tui::reads::Read::Directory(result))),
             }
         }));
+    }
+
+    fn directory_reads(&mut self, opening: Opening) {
+        self.directory(opening);
+        let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
+        self.jobs.push(Box::pin(async move {
+            let teams = get::<ants_proto::TeamDirectory>(&api, &base, "teams").await.map(Some);
+            Update::Read {
+                part: Part::Views,
+                opening,
+                value: Read::Value(HostEvent::Read(ants_tui::reads::Read::Teams(teams))),
+            }
+        }));
+        let (api, base) = (self.api.clone(), self.base.clone());
+        self.jobs.push(Box::pin(async move {
+            match get::<ants_proto::NotifyPrefs>(&api, &base, &format!("notifications/{human}")).await {
+                Ok(prefs) => Update::Read {
+                    part: Part::Views,
+                    opening,
+                    value: Read::Value(HostEvent::Read(ants_tui::reads::Read::Levels(prefs.channels))),
+                },
+                Err(error) => Update::Read {
+                    part: Part::Views,
+                    opening,
+                    value: Read::Value(HostEvent::Log(format!("reading the channels' notify levels: {error:#}"))),
+                },
+            }
+        }));
+        let (api, base) = (self.api.clone(), self.base.clone());
+        self.jobs.push(Box::pin(async move {
+            match page_items::<ants_proto::AntIdentity>(&api, &base, "identities?limit=1000").await {
+                Ok(items) => Update::Read {
+                    part: Part::Views,
+                    opening,
+                    value: Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Looks(
+                        items.into_iter().map(|identity| (identity.ant.clone(), identity)).collect(),
+                    )))),
+                },
+                Err(error) => Update::Read {
+                    part: Part::Views,
+                    opening,
+                    value: Read::Value(HostEvent::Log(format!("reading the ants' identities: {error:#}"))),
+                },
+            }
+        }));
+    }
+
+    fn ant(&mut self, opening: Opening, ant: UserId) {
+        let (api, base) = (self.api.clone(), self.base.clone());
+        let for_queue = ant.clone();
+        self.jobs.push(Box::pin(async move {
+            let result = get::<ants_proto::api::AntQueue>(&api, &base, &format!("ants/{for_queue}/queue")).await;
+            let queue = match result {
+                Ok(ants_proto::api::AntQueue::Read { waiting, more }) => ants_tui::ant::Queue::Read(waiting, more),
+                Ok(ants_proto::api::AntQueue::Unanswered) => ants_tui::ant::Queue::Unanswered,
+                Err(error) => ants_tui::ant::Queue::Failed(format!("{error:#}")),
+            };
+            Update::Read {
+                part: Part::Views,
+                opening,
+                value: Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Ant(
+                    ants_tui::ant::Event::Queue(for_queue, queue),
+                )))),
+            }
+        }));
+        self.moves(opening, ant);
+    }
+
+    fn moves(&mut self, opening: Opening, ant: UserId) {
+        let (api, base) = (self.api.clone(), self.base.clone());
+        self.jobs.push(Box::pin(async move {
+            let result = async {
+                let items = page_items::<ants_proto::Move>(&api, &base, "moves?limit=1000").await?;
+                Ok(items.into_iter().rfind(|moving| moving.ant == ant && moving.in_progress()).map(Box::new))
+            }
+            .await;
+            Update::Read {
+                part: Part::Views,
+                opening,
+                value: Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Ant(
+                    ants_tui::ant::Event::Move(ant, result),
+                )))),
+            }
+        }));
+    }
+
+    fn memories(&mut self, ant: UserId, asked: u32, opening: Opening) {
+        let (api, base) = (self.api.clone(), self.base.clone());
+        let admin = self.device.clone();
+        self.jobs.push(Box::pin(async move {
+            let read = async {
+                if let Some(device) = admin.as_ref().filter(|device| {
+                    ants_proto::verified_jwt(&device.jwt).is_ok_and(|(_, body)| {
+                        body["nats"]["tags"]
+                            .as_array()
+                            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(ants_proto::ADMIN_TAG)))
+                    })
+                }) {
+                    let identity =
+                        match get::<ants_proto::AntIdentity>(&api, &base, &format!("ants/{ant}/avatar")).await {
+                            Ok(identity) => Some(identity),
+                            Err(error)
+                                if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                                    error.http_answer().is_some_and(|answer| answer.status == 404)
+                                }) =>
+                            {
+                                None
+                            }
+                            Err(error) => return Err(error),
+                        };
+                    let outcome = ant_admin(
+                        &api,
+                        &base,
+                        device,
+                        &ant,
+                        ants_proto::AdminOp::ReadMemories { identity: identity.map(|identity| identity.id) },
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                    return Ok(serde_json::from_value(outcome.result.context("the ant's memories are missing")?)?);
+                }
+                let reply: ants_proto::MemoriesReply = get(&api, &base, &format!("ants/{ant}/memories")).await?;
+                match reply.outcome {
+                    ants_proto::MemoriesOutcome::Read(shown) => Ok(ants_proto::Memories {
+                        core: shown.core,
+                        provider: shown.provider,
+                        skipped: shown.skipped,
+                        ..ants_proto::Memories::default()
+                    }),
+                    ants_proto::MemoriesOutcome::Refused { error } => anyhow::bail!("{error}"),
+                }
+            }
+            .await
+            .map_err(|error: anyhow::Error| format!("{error:#}"));
+            viewed(
+                Part::Views,
+                opening,
+                ants_tui::watched::ViewEvent::Memories(ants_tui::memories::Event(ant, asked, read)),
+            )
+        }));
+    }
+
+    fn mcp(&mut self, ant: UserId, asked: u32, opening: Opening) {
+        let (api, base, device) = (self.api.clone(), self.base.clone(), self.device.clone());
+        self.jobs.push(Box::pin(async move {
+            let read = async {
+                let device = device.as_ref().context("MCP reads need device credentials")?;
+                let outcome =
+                    ant_admin(&api, &base, device, &ant, ants_proto::AdminOp::ReadMcp, Duration::from_secs(10)).await?;
+                Ok(serde_json::from_value(outcome.result.context("the ant's MCP servers are missing")?)?)
+            }
+            .await
+            .map_err(|error: anyhow::Error| format!("{error:#}"));
+            viewed(
+                Part::Views,
+                opening,
+                ants_tui::watched::ViewEvent::Mcp(ants_tui::mcp::Event::Read(ant, asked, read)),
+            )
+        }));
+    }
+
+    fn mcp_sign(&mut self, ant: UserId, sign: u32, server: String, callback: Option<String>, opening: Opening) {
+        let (api, base, device) = (self.api.clone(), self.base.clone(), self.device.clone());
+        self.jobs.push(Box::pin(async move {
+            let read = async {
+                let device = device.as_ref().context("MCP sign-in needs device credentials")?;
+                let outcome = ant_admin(
+                    &api,
+                    &base,
+                    device,
+                    &ant,
+                    ants_proto::AdminOp::McpSignIn { server, callback },
+                    Duration::from_secs(30),
+                )
+                .await?;
+                Ok(serde_json::from_value(outcome.result.context("the MCP sign-in is missing")?)?)
+            }
+            .await
+            .map_err(|error: anyhow::Error| format!("{error:#}"));
+            viewed(
+                Part::Views,
+                opening,
+                ants_tui::watched::ViewEvent::Mcp(ants_tui::mcp::Event::Signed(ant, sign, read)),
+            )
+        }));
+    }
+
+    fn markers(&mut self, opening: Opening) {
+        let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
+        self.jobs.push(Box::pin(async move {
+            let marker = get::<ants_proto::ReadMarker>(&api, &base, &format!("read-marks/{human}")).await;
+            Update::Read {
+                part: Part::Inbox,
+                opening,
+                value: Read::Value(HostEvent::Read(ants_tui::reads::Read::Marker(marker))),
+            }
+        }));
+        let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
+        self.jobs.push(Box::pin(async move {
+            let markers = get::<ants_proto::ChannelReadMarkers>(&api, &base, &format!("channel-marks/{human}")).await;
+            Update::Read {
+                part: Part::Inbox,
+                opening,
+                value: Read::Value(HostEvent::Read(ants_tui::reads::Read::ChannelMarkers(markers))),
+            }
+        }));
+    }
+
+    fn presence(&mut self, presence: ants_proto::Presence) -> Option<Update> {
+        self.presence.insert((presence.human, presence.device, presence.following), Instant::now());
+        self.online()
+    }
+
+    fn online(&self) -> Option<Update> {
+        let opening = self.opening.get(&Part::Views).copied()?;
+        Some(Update::Read {
+            part: Part::Views,
+            opening,
+            value: Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::People(
+                ants_tui::people::Event::Online(Ok(self.presence.keys().map(|(human, _, _)| human.clone()).collect())),
+            )))),
+        })
+    }
+
+    fn expire_presence(&mut self) -> Option<Update> {
+        let before = self.presence.len();
+        self.presence.retain(|_, at| at.elapsed() < ants_proto::PRESENCE_TTL);
+        (before != self.presence.len()).then(|| self.online()).flatten()
     }
 
     fn cards(&mut self, opening: Opening, threads: Vec<ThreadId>) {
@@ -361,6 +609,52 @@ impl HttpHost {
                     }
                 }
             },
+            EntityKind::Ant | EntityKind::Channel | EntityKind::Human => self.directory_entity(kind, body),
+            EntityKind::Team if key == ants_proto::TEAM_DIRECTORY_KEY => {
+                if let Ok(teams) = serde_json::from_value::<ants_proto::TeamDirectory>(body) {
+                    self.read(Part::Views, HostEvent::Read(ants_tui::reads::Read::Teams(Ok(Some(teams)))));
+                }
+            }
+            EntityKind::Identity => {
+                if let Ok(identity) = serde_json::from_value::<ants_proto::AntIdentity>(body) {
+                    self.identities.insert(identity.ant.clone(), identity);
+                    self.read(
+                        Part::Views,
+                        HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Looks(self.identities.clone()))),
+                    );
+                }
+            }
+            EntityKind::Moves if scope.starts_with("admin:") => {
+                if let Some(ant) = self.ant.clone() {
+                    let opening = self.opening(&Part::Views);
+                    self.moves(opening, ant);
+                }
+            }
+            EntityKind::ReadMarker => {
+                if let Ok(marker) = serde_json::from_value(body) {
+                    self.read(Part::Inbox, HostEvent::Read(ants_tui::reads::Read::Marker(Ok(marker))));
+                }
+            }
+            EntityKind::ChannelReadMarkers => {
+                if let Ok(markers) = serde_json::from_value(body) {
+                    self.read(Part::Inbox, HostEvent::Read(ants_tui::reads::Read::ChannelMarkers(Ok(markers))));
+                }
+            }
+            EntityKind::ThreadState => self.thread_state(key, body),
+            EntityKind::Reaction => {
+                if let Some((_, message, _)) = ants_proto::parse_reaction_key(&key)
+                    && self.opening.contains_key(&Part::Reactions(message))
+                {
+                    let opening = self.opening(&Part::Reactions(message));
+                    self.spawn(Part::Reactions(message), opening, format!("reactions?message={message}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn directory_entity(&mut self, kind: EntityKind, body: serde_json::Value) {
+        match kind {
             EntityKind::Ant => {
                 if let Ok(entry) = serde_json::from_value::<ants_proto::ColonyEntry>(body) {
                     self.colony.retain(|old| old.ant != entry.ant);
@@ -405,25 +699,6 @@ impl HttpHost {
                     self.read(Part::Views, event);
                 }
             }
-            EntityKind::ReadMarker => {
-                if let Ok(marker) = serde_json::from_value(body) {
-                    self.read(Part::Inbox, HostEvent::Read(ants_tui::reads::Read::Marker(Ok(marker))));
-                }
-            }
-            EntityKind::ChannelReadMarkers => {
-                if let Ok(markers) = serde_json::from_value(body) {
-                    self.read(Part::Inbox, HostEvent::Read(ants_tui::reads::Read::ChannelMarkers(Ok(markers))));
-                }
-            }
-            EntityKind::ThreadState => self.thread_state(key, body),
-            EntityKind::Reaction => {
-                if let Some((_, message, _)) = ants_proto::parse_reaction_key(&key)
-                    && self.opening.contains_key(&Part::Reactions(message))
-                {
-                    let opening = self.opening(&Part::Reactions(message));
-                    self.spawn(Part::Reactions(message), opening, format!("reactions?message={message}"));
-                }
-            }
             _ => {}
         }
     }
@@ -438,6 +713,20 @@ impl HttpHost {
                 {
                     humans.remove(&human);
                 }
+            }
+            EntityKind::Team if key == ants_proto::TEAM_DIRECTORY_KEY => {
+                self.read(Part::Views, HostEvent::Read(ants_tui::reads::Read::Teams(Ok(None))));
+                return;
+            }
+            EntityKind::Identity => {
+                if let Ok(ant) = key.parse() {
+                    self.identities.remove(&ant);
+                    self.read(
+                        Part::Views,
+                        HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Looks(self.identities.clone()))),
+                    );
+                }
+                return;
             }
             EntityKind::ThreadState => {
                 if key == "marks" || key == ants_proto::marks_key(&self.human) {
@@ -555,12 +844,15 @@ impl HttpHost {
                     let scope = snapshot.scope.as_str();
                     self.revisions.retain(|(s, _, _), _| s != scope);
                     self.batches.remove(scope);
-                    for kind in [EntityKind::Ant, EntityKind::Channel, EntityKind::Human] {
+                    for kind in [EntityKind::Ant, EntityKind::Channel, EntityKind::Human, EntityKind::Identity] {
                         self.snapshot_sets.insert((scope.to_owned(), kind), HashSet::new());
                     }
                 }
                 for entity in snapshot.entities {
-                    if matches!(entity.kind, EntityKind::Ant | EntityKind::Channel | EntityKind::Human) {
+                    if matches!(
+                        entity.kind,
+                        EntityKind::Ant | EntityKind::Channel | EntityKind::Human | EntityKind::Identity
+                    ) {
                         self.snapshot_sets
                             .entry((snapshot.scope.as_str().to_owned(), entity.kind))
                             .or_default()
@@ -570,7 +862,7 @@ impl HttpHost {
                 }
                 if snapshot.last {
                     let scope = snapshot.scope.as_str();
-                    for kind in [EntityKind::Ant, EntityKind::Channel, EntityKind::Human] {
+                    for kind in [EntityKind::Ant, EntityKind::Channel, EntityKind::Human, EntityKind::Identity] {
                         if let Some(keys) = self.snapshot_sets.remove(&(scope.to_owned(), kind)) {
                             self.snapshot_set(scope, kind, keys);
                         }
@@ -640,7 +932,7 @@ impl HttpHost {
             Event::Status(status) => {
                 self.read(Part::Feed, HostEvent::Feed(Box::new(live::Event::Status(*status))));
             }
-            Event::Presence(_) => {}
+            Event::Presence(presence) => return self.presence(presence),
         }
         None
     }
@@ -656,6 +948,15 @@ impl HttpHost {
                     for human in removed {
                         humans.remove(&human);
                     }
+                }
+            }
+            EntityKind::Identity => {
+                self.identities.retain(|ant, _| keys.contains(ant.as_str()));
+                if scope == "identities" {
+                    self.read(
+                        Part::Views,
+                        HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Looks(self.identities.clone()))),
+                    );
                 }
             }
             _ => {}
@@ -683,6 +984,9 @@ impl HttpHost {
             return;
         }
         let mut tail = format!("events?stream={}", self.stream);
+        if self.device.is_some() {
+            tail.push_str("&following=inbox&following=approvals");
+        }
         for scope in &self.scopes {
             tail.push_str("&scope=");
             tail.push_str(&ants_proto::api::encode_query(scope.as_str()));
@@ -708,6 +1012,10 @@ impl HttpHost {
         self.retry = None;
         self.backoff = RETRY;
         self.ready.push_back(Update::Link(ants_tui::Link::Connected));
+        self.presence.clear();
+        if let Some(update) = self.online() {
+            self.ready.push_back(update);
+        }
     }
 
     async fn connect(&mut self) -> Result<()> {
@@ -773,10 +1081,14 @@ impl HttpHost {
                     format!("channels/{channel}/messages?limit=100"),
                 ),
                 Part::Home => self.spawn(Part::Home, wanted.opening, format!("home/{}", self.human)),
+                Part::Inbox => self.markers(wanted.opening),
                 Part::Views => {
-                    self.directory(wanted.opening);
+                    self.directory_reads(wanted.opening);
                     if !self.cards.is_empty() {
                         self.cards(wanted.opening, self.cards.clone());
+                    }
+                    if let Some(ant) = &self.ant {
+                        self.ant(wanted.opening, ant.clone());
                     }
                 }
                 _ => {}
@@ -809,10 +1121,54 @@ impl Host for HttpHost {
             self.opening.insert(item.part.clone(), item.opening);
             if item.part == Part::Views
                 && let Some(views) = &item.views
-                && (old.is_none() || self.cards != views.cards)
             {
-                self.cards.clone_from(&views.cards);
-                self.cards(item.opening, views.cards.clone());
+                if old.is_none() || self.cards != views.cards {
+                    self.cards.clone_from(&views.cards);
+                    self.cards(item.opening, views.cards.clone());
+                }
+                if let Some(ant) = &views.ant
+                    && (self.ant.as_ref() != Some(ant) || old.as_ref().is_none_or(|old| old.opening != item.opening))
+                {
+                    self.ant = Some(ant.clone());
+                    self.ant_next = Some(Instant::now() + Duration::from_secs(10));
+                    self.ant(item.opening, ant.clone());
+                } else if views.ant.is_none() {
+                    self.ant = None;
+                    self.ant_next = None;
+                }
+                if let Some((ant, asked)) = &views.memories
+                    && self.memories.as_ref() != Some(&(ant.clone(), *asked))
+                {
+                    self.memories = Some((ant.clone(), *asked));
+                    self.memories(ant.clone(), *asked, item.opening);
+                }
+                if let Some(mcp) = &views.mcp {
+                    if self.mcp.as_ref() != Some(&(mcp.ant.clone(), mcp.asked)) {
+                        self.mcp = Some((mcp.ant.clone(), mcp.asked));
+                        self.mcp(mcp.ant.clone(), mcp.asked, item.opening);
+                    }
+                    if let Some((sign, server, callback)) = &mcp.sign
+                        && self.mcp_sign.as_ref() != Some(&(mcp.ant.clone(), *sign))
+                    {
+                        self.mcp_sign = Some((mcp.ant.clone(), *sign));
+                        self.mcp_sign(mcp.ant.clone(), *sign, server.clone(), callback.clone(), item.opening);
+                    }
+                }
+                if let Some((ant, read)) = &views.settings {
+                    if *read && self.settings.as_ref() != Some(ant) {
+                        self.settings = Some(ant.clone());
+                        self.ready.push_back(viewed(
+                            Part::Views,
+                            item.opening,
+                            ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(
+                                ant.clone(),
+                                Err("reading ant settings has no HTTP operation yet; tracked in ants-jbg.18.6".into()),
+                            )),
+                        ));
+                    } else if !read && self.settings.as_ref() == Some(ant) {
+                        self.settings = None;
+                    }
+                }
             }
             if old.as_ref() == Some(item) {
                 continue;
@@ -829,7 +1185,8 @@ impl Host for HttpHost {
                         self.spawn(item.part.clone(), item.opening, format!("reactions?message={message}"));
                     }
                     Part::Home => self.spawn(item.part.clone(), item.opening, format!("home/{}", self.human)),
-                    Part::Views => self.directory(item.opening),
+                    Part::Inbox => self.markers(item.opening),
+                    Part::Views => self.directory_reads(item.opening),
                     _ => {}
                 }
             }
@@ -853,6 +1210,11 @@ impl Host for HttpHost {
             let opening = self.opening(&Part::Thread(thread.clone()));
             self.spawn(Part::Thread(thread.clone()), opening, format!("threads/{thread}/messages?limit=1000"));
         }
+        if let Command::RefreshPart(Part::Views) = &request.command
+            && let Some(wanted) = self.watched.get(&Part::Views).cloned()
+        {
+            self.directory_reads(wanted.opening);
+        }
         if let Command::Open(thread) = &request.command
             && !self.watched.contains_key(&Part::Thread(thread.clone()))
         {
@@ -864,6 +1226,16 @@ impl Host for HttpHost {
 
     async fn next(&mut self) -> Update {
         loop {
+            if let Some(update) = self.expire_presence() {
+                return update;
+            }
+            if self.ant_next.is_some_and(|next| next <= Instant::now())
+                && let Some(ant) = self.ant.clone()
+                && let Some(opening) = self.opening.get(&Part::Views).copied()
+            {
+                self.ant_next = Some(Instant::now() + Duration::from_secs(10));
+                self.ant(opening, ant);
+            }
             if let Some(update) = self.ready.pop_front() {
                 return update;
             }
@@ -1050,6 +1422,34 @@ async fn get<T: DeserializeOwned>(api: &HttpApi, base: &str, tail: &str) -> Resu
         .context("invalid chat read")
 }
 
+async fn page_items<T: DeserializeOwned>(api: &HttpApi, base: &str, tail: &str) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen = HashSet::new();
+    loop {
+        let suffix = cursor.as_ref().map_or_else(String::new, |cursor| {
+            let separator = if tail.contains('?') { '&' } else { '?' };
+            format!("{separator}cursor={}", ants_proto::api::encode_query(cursor))
+        });
+        let page: ants_proto::api::Page<T> = get(api, base, &format!("{tail}{suffix}")).await?;
+        items.extend(page.items);
+        let Some(next) = page.next_cursor else { break };
+        anyhow::ensure!(seen.insert(next.clone()), "{tail} repeated a cursor");
+        cursor = Some(next);
+    }
+    Ok(items)
+}
+
+async fn humans(api: &HttpApi, base: &str) -> Result<ants_proto::Humans> {
+    let entries = page_items::<ants_proto::HumanEntry>(api, base, "humans?limit=1000").await?;
+    let mut known = ants_proto::Humans::default();
+    for entry in entries {
+        let key = entry.human.to_string();
+        known.add(&key, entry)?;
+    }
+    Ok(known)
+}
+
 async fn optional<T: DeserializeOwned>(api: &HttpApi, base: &str, tail: &str) -> Result<Option<T>> {
     let answer = api.call(request("GET", path(base, tail), None::<()>, None)?).await?;
     if answer.status == 404 {
@@ -1104,26 +1504,71 @@ async fn run_job(
         exec::Job::Grant { thread, text } => {
             done.line = grant(&api, &base, &human, device.as_ref(), thread, text, files).await?;
         }
+        job @ (exec::Job::Answer { .. } | exec::Job::Done { .. } | exec::Job::Forward { .. }) => {
+            thread_job(&api, &base, &human, device.as_ref(), job, (id, files), &mut done).await?;
+        }
+        job @ (exec::Job::Open(_) | exec::Job::Save(_, _)) => {
+            attachment_job(&api, &base, device.as_ref(), job, &mut done).await?;
+        }
+        job @ (exec::Job::Channel { .. } | exec::Job::ManageChannel { .. } | exec::Job::ChannelNotify { .. }) => {
+            channel_job(&api, &base, &human, id, job, &mut done).await?;
+        }
+        job @ (exec::Job::Team { .. } | exec::Job::TeamCreate(_) | exec::Job::TeamDelete { .. }) => {
+            team_job(&api, &base, &human, id, job, &mut done).await?;
+        }
+        job @ (exec::Job::Restart { .. }
+        | exec::Job::Pause { .. }
+        | exec::Job::Add(_)
+        | exec::Job::Clone(_)
+        | exec::Job::Move(_)
+        | exec::Job::Retire { .. }) => {
+            ant_job(&api, &base, device.as_ref(), job, &mut done).await?;
+        }
+        job @ exec::Job::Withdraw { .. } => {
+            withdraw_job(&api, &base, &human, device.as_ref(), job, &mut done).await?;
+        }
+        job => anyhow::bail!("{}", unsupported_job(&job)),
+    }
+
+    let mut refresh = Vec::new();
+    if done.channel.is_some() || done.teams {
+        refresh.push(Part::Views);
+    }
+    let detail = Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(
+        id,
+        Box::new(exec::Outcome { result: Ok(done), text, quoting, answered }),
+    ))));
+    Ok(Update::Outcome { id, result: Ok(outcome(Vec::new(), refresh)), detail })
+}
+
+async fn thread_job(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: Option<&crate::remote::Device>,
+    job: exec::Job,
+    (id, files): (Uuid, Vec<ants_tui::attachments::File>),
+    done: &mut exec::Done,
+) -> Result<()> {
+    match job {
         exec::Job::Answer { thread, question, picks } => {
-            let entries = thread_entries(&api, &base, device.as_ref(), &thread).await?;
-            ants_tui::work::entries::waiting(&entries, &human, &thread, question)?;
-            let stored = crate::remote::client(&api, &base, &human)
-                .http_message(&question)
-                .await?
-                .context("question not found")?;
+            let entries = thread_entries(api, base, device, &thread).await?;
+            ants_tui::work::entries::waiting(&entries, human, &thread, question)?;
+            let stored =
+                crate::remote::client(api, base, human).http_message(&question).await?.context("question not found")?;
             let ants_proto::api::Message::Envelope(question) = stored else { anyhow::bail!("not a question message") };
             let answer = ants_proto::Envelope::answering(&question, human.clone(), picks)?;
-            crate::remote::client(&api, &base, &human)
+            crate::remote::client(api, base, human)
                 .http_write_message(ants_proto::api::WritableMessage::Envelope(Box::new(answer.clone())), &answer.id)
                 .await?;
             done.line = "answered".into();
         }
         exec::Job::Done { thread, done: set } => {
-            let tail = path(&base, &format!("thread-states/{human}/done?thread={thread}"));
+            let tail = path(base, &format!("thread-states/{human}/done?thread={thread}"));
             if set {
-                let seq = latest(&api, &base, &thread).await?;
+                let seq = latest(api, base, &thread).await?;
                 let state = ants_proto::ThreadDone::new(thread, human.clone(), ants_proto::LogSeq::of_stream(seq));
-                crate::remote::call(&api, request("PUT", tail, Some(state), Some(&id.to_string()))?).await?;
+                crate::remote::call(api, request("PUT", tail, Some(state), Some(&id.to_string()))?).await?;
             } else {
                 let answer = api.call(request("DELETE", tail, None::<()>, Some(&id.to_string()))?).await?;
                 if answer.status >= 400 && answer.status != 404 {
@@ -1138,32 +1583,806 @@ async fn run_job(
             if let ants_tui::forward::Source::Message(entry) = &source
                 && !entry.attachments.is_empty()
             {
-                let device = device.as_ref().context("device credentials are needed to forward attachments")?;
+                let device = device.context("device credentials are needed to forward attachments")?;
                 for listed in &entry.attachments {
                     ants_tui::attach::available(listed)?;
                     let (attachment, bytes) =
-                        crate::remote::attachment_value(&api, &base, device, &listed.handle).await?;
+                        crate::remote::attachment_value(api, base, device, &listed.handle).await?;
                     let attachment = ants_tui::attachments::reference(&attachment.name, &attachment.mime, &bytes)?;
                     files.push(ants_tui::attachments::File { attachment, bytes });
                 }
             }
-            let mut e = ants_client::sending::ask_envelope(&human, true, None, to, source.text(&note));
+            let mut e = ants_client::sending::ask_envelope(human, true, None, to, source.text(&note));
             e.team = team;
-            let value = send_envelope(&api, &base, device.as_ref(), e, files).await?;
+            let value = send_envelope(api, base, device, e, files).await?;
             done.open = value.get("thread_id").and_then(serde_json::Value::as_str).and_then(|s| s.parse().ok());
             done.line = "forwarded".into();
         }
-        job @ (exec::Job::Open(_) | exec::Job::Save(_, _)) => {
-            attachment_job(&api, &base, device.as_ref(), job, &mut done).await?;
-        }
-        _ => anyhow::bail!("this chat command has no HTTP operation yet; tracked in ants-jbg.18.4, .5 or .6"),
+        _ => unreachable!(),
     }
+    Ok(())
+}
 
-    let detail = Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(
-        id,
-        Box::new(exec::Outcome { result: Ok(done), text, quoting, answered }),
-    ))));
-    Ok(Update::Outcome { id, result: Ok(outcome(Vec::new(), Vec::new())), detail })
+async fn channel_job(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    id: Uuid,
+    job: exec::Job,
+    done: &mut exec::Done,
+) -> Result<()> {
+    match job {
+        exec::Job::Channel { channel, change } => {
+            let changed = change_channel(api, base, id, &channel, &change, false).await?;
+            done.channel = Some(channel.clone());
+            done.line = channel_changed_line(&channel, &change, &changed.entry, &changed.added, &changed.removed);
+            done.warnings = changed.warnings;
+        }
+        exec::Job::ManageChannel { channel, manage } => {
+            done.channel = Some(channel.clone());
+            match manage {
+                ants_tui::channel::Manage::Create(change) => {
+                    let changed = change_channel(api, base, id, &channel, &change, true).await?;
+                    done.line = format!("created {}", channel_description(&changed.entry));
+                    done.warnings = changed.warnings;
+                }
+                ants_tui::channel::Manage::Change(change) => {
+                    let changed = change_channel(api, base, id, &channel, &change, false).await?;
+                    done.line = channel_description(&changed.entry);
+                    done.warnings = changed.warnings;
+                }
+                ants_tui::channel::Manage::Delete => {
+                    let tail = path(base, &format!("channels/{channel}"));
+                    crate::remote::call(api, request("DELETE", tail, None::<()>, Some(&id.to_string()))?).await?;
+                    done.line = format!("deleted #{channel}; the posts to #{channel} stay in the stream");
+                }
+            }
+        }
+        exec::Job::ChannelNotify { channel, level } => {
+            let tail = path(base, &format!("notifications/{human}"));
+            let mut stored = false;
+            for attempt in 0..3 {
+                let (mut prefs, rev): (ants_proto::NotifyPrefs, _) = crate::remote::revision_read(api, &tail).await?;
+                prefs.set_channel(&channel, level);
+                let key = if attempt == 0 { id } else { Uuid::now_v7() };
+                let mut req = request("PUT", tail.clone(), Some(&prefs), Some(&key.to_string()))?;
+                if let Some(rev) = rev {
+                    req = req.header("If-Match", rev);
+                }
+                match crate::remote::call(api, req).await {
+                    Ok(_) => {
+                        stored = true;
+                        break;
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<ApiError>()
+                            .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            anyhow::ensure!(stored, "channel notify preferences changed repeatedly; try again");
+            done.line = format!("#{channel}: {}", level.describe());
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn team_job(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    id: Uuid,
+    job: exec::Job,
+    done: &mut exec::Done,
+) -> Result<()> {
+    match job {
+        exec::Job::Team { team, change } => {
+            let mut ops = Vec::new();
+            for member in &change.add {
+                ops.push(ants_proto::TeamOp::AddMember { member: member.clone() });
+            }
+            if let Some(lead) = &change.lead {
+                ops.push(
+                    lead.as_ref()
+                        .map_or(ants_proto::TeamOp::ClearLead, |ant| ants_proto::TeamOp::SetLead { ant: ant.clone() }),
+                );
+            }
+            if let Some(owner) = &change.owner {
+                ops.push(owner.as_ref().map_or(ants_proto::TeamOp::ClearOwner, |owner| ants_proto::TeamOp::SetOwner {
+                    owner: owner.clone(),
+                }));
+            }
+            if let Some(description) = &change.description {
+                ops.push(description.as_ref().map_or(ants_proto::TeamOp::ClearDescription, |description| {
+                    ants_proto::TeamOp::SetDescription { description: description.clone() }
+                }));
+            }
+            for member in &change.remove {
+                ops.push(ants_proto::TeamOp::RemoveMember { member: member.clone() });
+            }
+            let changed = team_write(api, base, human, id, &team, ops).await?;
+            done.line = changed.join("; ");
+            done.teams = true;
+        }
+        exec::Job::TeamCreate(create) => {
+            let mut ops = vec![ants_proto::TeamOp::CreateTeam {
+                team: create.team.clone(),
+                lead: create.lead.clone(),
+                description: create.description.clone(),
+                owner: create.owner.clone(),
+            }];
+            for member in &create.members {
+                if Some(member) != create.lead.as_ref() {
+                    ops.push(ants_proto::TeamOp::AddMember { member: member.clone() });
+                }
+            }
+            let changed = team_write(api, base, human, id, &create.team, ops).await?;
+            done.line = changed.join("; ");
+            done.teams = true;
+        }
+        exec::Job::TeamDelete { team } => {
+            let changed =
+                team_write(api, base, human, id, &team, vec![ants_proto::TeamOp::DeleteTeam { team: team.clone() }])
+                    .await?;
+            done.line = changed.join("; ");
+            done.teams = true;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn ant_job(
+    api: &HttpApi,
+    base: &str,
+    device: Option<&crate::remote::Device>,
+    job: exec::Job,
+    done: &mut exec::Done,
+) -> Result<()> {
+    match job {
+        exec::Job::Restart { ant, now } => {
+            done.line = ant_order(api, base, device, &ant, ants_proto::AdminOp::Restart { now }).await?;
+        }
+        exec::Job::Pause { ant, paused } => {
+            done.line = ant_order(
+                api,
+                base,
+                device,
+                &ant,
+                if paused { ants_proto::AdminOp::Pause } else { ants_proto::AdminOp::Resume },
+            )
+            .await?;
+        }
+        exec::Job::Add(add) => {
+            let device = device.context("an ant add needs admin credentials")?;
+            done.line = signed_order(
+                api,
+                base,
+                device,
+                add.machine,
+                &add.name,
+                ants_proto::AdminOp::Add { settings: add.settings, assistant_of: None },
+                add.wait,
+            )
+            .await?;
+        }
+        exec::Job::Clone(clone) => {
+            let device = device.context("an ant clone needs admin credentials")?;
+            let machine = match clone.machine {
+                Some(machine) => machine,
+                None => ant_machine(api, base, &clone.src).await?,
+            };
+            done.line = signed_order(
+                api,
+                base,
+                device,
+                machine,
+                &clone.src,
+                ants_proto::AdminOp::Clone { new: clone.new, settings: clone.settings },
+                clone.wait,
+            )
+            .await?;
+        }
+        exec::Job::Move(order) => {
+            let operation = ants_proto::AdminOp::Move {
+                to: order.to.clone(),
+                settings: order.settings,
+                check: order.check,
+                ignore_missing: order.ignore_missing,
+            };
+            let device = device.context("an ant move needs admin credentials")?;
+            let machine = match order.machine {
+                Some(machine) => machine,
+                None => ant_machine(api, base, &order.ant).await?,
+            };
+            if let Some(existing) =
+                crate::remote::active_move(api, base, &order.ant, &device.human, &machine, &operation).await?
+            {
+                let outcome = crate::remote::repeat_move(api, base, &order.ant, &existing.id).await?;
+                let outcome = crate::remote::move_wait(
+                    api,
+                    base,
+                    &order.ant,
+                    &existing.id,
+                    (&machine, &order.to),
+                    outcome,
+                    order.wait,
+                )
+                .await?;
+                done.line = move_told(api, base, &order.ant, &machine, &order.to, order.check, outcome).await?;
+            } else {
+                anyhow::ensure!(machine != order.to, "{} is on {} already", order.ant, order.to);
+                done.line = signed_order(api, base, device, machine, &order.ant, operation, order.wait).await?;
+            }
+        }
+        exec::Job::Retire { ant } => {
+            done.line = ant_order(api, base, device, &ant, ants_proto::AdminOp::Retire).await?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn withdraw_job(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: Option<&crate::remote::Device>,
+    job: exec::Job,
+    done: &mut exec::Done,
+) -> Result<()> {
+    let exec::Job::Withdraw { ants, message, edit } = job else { unreachable!() };
+    let (mut lines, mut warnings) = (Vec::new(), Vec::new());
+    let stored = crate::remote::client(api, base, human)
+        .http_message(&message)
+        .await
+        .with_context(|| format!("reading message {message} to withdraw"))?
+        .context("message not found")?;
+    let thread = match stored {
+        ants_proto::api::Message::Envelope(message) => message.thread_id,
+        ants_proto::api::Message::Channel(message) => message.thread_id,
+        ants_proto::api::Message::Notes(message) => message.thread_id,
+        _ => anyhow::bail!("message has no thread"),
+    };
+    for ant in &ants {
+        let op = ants_proto::CancelRequest::new(ant.clone(), thread.clone(), human.clone()).withdrawing(message);
+        let result =
+            crate::remote::call(api, request("POST", path(base, "queue"), Some(&op), Some(&op.id.to_string()))?)
+                .await
+                .with_context(|| format!("withdrawing message {message} from {ant}"));
+        match result {
+            Ok(value) if value["cancelled"] == true => lines.push(format!("withdrawn from {ant}")),
+            Ok(value) if ants.len() == 1 => anyhow::bail!("{ant}: message was not withdrawn: {value}"),
+            Ok(value) => warnings.push(format!("{ant}: message was not withdrawn: {value}")),
+            Err(error) if ants.len() == 1 => return Err(error),
+            Err(error) => warnings.push(format!("{ant}: {error:#}")),
+        }
+    }
+    anyhow::ensure!(!lines.is_empty(), "{}", warnings.join("; "));
+    done.withdrew = Some(message);
+    if let Some(edit) = edit {
+        let mut files = Vec::new();
+        for listed in &edit.files {
+            let fetched = async {
+                ants_tui::attach::available(listed)?;
+                let (attachment, bytes) = crate::remote::attachment_value(
+                    api,
+                    base,
+                    device.context("opening a withdrawn attachment needs device credentials")?,
+                    &listed.handle,
+                )
+                .await?;
+                attachment_file(&attachment, &bytes)
+            }
+            .await;
+            match fetched {
+                Ok(path) => files.push(path),
+                Err(error) => {
+                    warnings.push(format!("{} not attached again: {error:#}", listed.attachment.name));
+                }
+            }
+        }
+        done.edit = Some((edit.text, files));
+    }
+    done.line = lines.join("; ");
+    done.warnings = warnings;
+    Ok(())
+}
+
+fn viewed(part: Part, opening: Opening, event: ants_tui::watched::ViewEvent) -> Update {
+    Update::Read { part, opening, value: Read::Value(HostEvent::Viewed(Box::new(event))) }
+}
+
+fn channel_write(change: &ants_tui::channel::Change) -> ants_proto::ChannelWrite {
+    ants_proto::ChannelWrite {
+        channel: None,
+        members: change.members.clone(),
+        add: change.add.clone(),
+        remove: change.remove.clone(),
+        messenger: change.messenger.clone(),
+        owner: change.owner.clone(),
+        description: change.description.clone(),
+    }
+}
+
+struct ChannelChanged {
+    entry: ants_proto::ChannelEntry,
+    added: Vec<UserId>,
+    removed: Vec<UserId>,
+    warnings: Vec<String>,
+}
+
+async fn change_channel(
+    api: &HttpApi,
+    base: &str,
+    id: Uuid,
+    channel: &ants_proto::ChannelId,
+    change: &ants_tui::channel::Change,
+    create: bool,
+) -> Result<ChannelChanged> {
+    let known = humans(api, base).await?;
+    let removing = *change == ants_tui::channel::Change { remove: change.remove.clone(), ..Default::default() };
+    let mut warnings = Vec::new();
+    let teams = if removing {
+        None
+    } else {
+        match get::<ants_proto::TeamDirectory>(api, base, "teams").await {
+            Ok(teams) => Some(teams),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ApiError>(),
+                    Some(ApiError::Problem(problem))
+                        if matches!(problem.refusal.as_ref(), Some(ants_proto::api::Refusal::Team {
+                            reason: ants_proto::TeamRefusal::NoDirectory
+                        }))
+                ) =>
+            {
+                None
+            }
+            Err(error) => {
+                warnings.push(format!("not checking whether the users named are teams: {error:#}"));
+                None
+            }
+        }
+    };
+    change.check(channel, &known, teams.as_ref())?;
+    let mut write = channel_write(change);
+    if create {
+        write.channel = Some(channel.clone());
+    }
+    let tail = if create { path(base, "channels") } else { path(base, &format!("channels/{channel}")) };
+    for attempt in 0..3 {
+        let key = if attempt == 0 { id } else { Uuid::now_v7() };
+        let mut req = request(if create { "POST" } else { "PUT" }, tail.clone(), Some(&write), Some(&key.to_string()))?;
+        let mut prior = None;
+        if !create {
+            let (entry, rev) = crate::remote::revision_read::<ants_proto::ChannelEntry>(api, &tail).await?;
+            prior = Some(entry);
+            if let Some(rev) = rev {
+                req = req.header("If-Match", rev);
+            }
+        }
+        match crate::remote::call(api, req).await {
+            Ok(value) => {
+                let entry: ants_proto::ChannelEntry = serde_json::from_value(value)?;
+                let (added, removed) = if let Some(mut prior) = prior {
+                    change.apply(&mut prior)
+                } else {
+                    (change.add.clone(), Vec::new())
+                };
+                if !create {
+                    for user in change.add.iter().filter(|user| !added.contains(user)) {
+                        warnings.push(format!("{user} is already a member of #{channel}"));
+                    }
+                    for user in change.remove.iter().filter(|user| !removed.contains(user)) {
+                        warnings.push(format!("{user} is no member of #{channel}"));
+                    }
+                }
+                let named = change.members.iter().flatten().chain(&added);
+                let named = named.chain(change.messenger.iter().flatten()).chain(change.owner.iter().flatten());
+                let named: Vec<_> = named.filter(|user| !known.contains(user)).cloned().collect();
+                warnings.extend(channel_unserved(api, base, &named).await);
+                return Ok(ChannelChanged { entry, added, removed, warnings });
+            }
+            Err(error)
+                if !create
+                    && error
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!("channel changed repeatedly; try again")
+}
+
+async fn channel_unserved(api: &HttpApi, base: &str, ants: &[UserId]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for ant in ants {
+        let result = async {
+            let entry = optional::<ants_proto::ColonyEntry>(api, base, &format!("ants/{ant}")).await?;
+            let absent = if entry.is_none() {
+                let colony = page_items::<ants_proto::ColonyEntry>(api, base, "ants?limit=1000").await?;
+                if colony.is_empty() { ants_tui::colony::Absent::Empty } else { ants_tui::colony::Absent::Known }
+            } else {
+                ants_tui::colony::Absent::Known
+            };
+            Ok::<_, anyhow::Error>(ants_tui::colony::unserved(ant, entry.as_ref(), absent, Utc::now()))
+        };
+        if let Ok(Ok(Some(warning))) = tokio::time::timeout(Duration::from_secs(3), result).await {
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
+fn channel_description(entry: &ants_proto::ChannelEntry) -> String {
+    let members = if entry.members.is_empty() {
+        "-".into()
+    } else {
+        entry.members.iter().map(UserId::as_str).collect::<Vec<_>>().join(",")
+    };
+    let messenger =
+        entry.messenger.as_ref().map_or_else(|| format!("{} (default)", UserId::messenger()), ToString::to_string);
+    let owner = entry.owner.as_ref().map_or_else(String::new, |owner| format!("; owner {owner}"));
+    let description =
+        entry.description.as_ref().map_or_else(String::new, |description| format!("\ndescription: {description}"));
+    format!("#{}: members {members}; messenger {messenger}{owner}{description}", entry.channel)
+}
+
+fn channel_changed_line(
+    channel: &ants_proto::ChannelId,
+    change: &ants_tui::channel::Change,
+    entry: &ants_proto::ChannelEntry,
+    added: &[UserId],
+    removed: &[UserId],
+) -> String {
+    let names = |users: &[UserId]| users.iter().map(UserId::as_str).collect::<Vec<_>>().join(", ");
+    let mut parts = Vec::new();
+    if let Some(members) = &change.members {
+        parts.push(format!("members now {}", names(members)));
+    }
+    if !added.is_empty() {
+        parts.push(format!("added {}", names(added)));
+    }
+    if !removed.is_empty() {
+        parts.push(format!("removed {}", names(removed)));
+    }
+    match &change.messenger {
+        Some(Some(messenger)) => parts.push(format!("messenger now {messenger}")),
+        Some(None) => parts.push("messenger back to the default".into()),
+        None => {}
+    }
+    match &change.owner {
+        Some(Some(owner)) => parts.push(format!("owner now {owner}")),
+        Some(None) => parts.push("no owner".into()),
+        None => {}
+    }
+    match (&change.description, &entry.description) {
+        (Some(_), Some(_)) => parts.push("description changed".into()),
+        (Some(_), None) => parts.push("no description".into()),
+        (None, _) => {}
+    }
+    if parts.is_empty() {
+        format!("nothing changed in #{channel}")
+    } else {
+        format!("#{channel}: {}", parts.join(", "))
+    }
+}
+
+async fn team_write(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    id: Uuid,
+    team: &UserId,
+    ops: Vec<ants_proto::TeamOp>,
+) -> Result<Vec<String>> {
+    let tail = path(base, "teams");
+    for attempt in 0..3 {
+        let (directory, rev): (ants_proto::TeamDirectory, _) = crate::remote::revision_read(api, &tail).await?;
+        let last = rev.and_then(|rev| rev.trim_matches('"').parse().ok()).context("team directory has no revision")?;
+        let parent = if let [ants_proto::TeamOp::DeleteTeam { team: deleted }] = ops.as_slice() {
+            directory.holder(deleted).map_or_else(|| team.clone(), |entry| entry.team.clone())
+        } else {
+            team.clone()
+        };
+        let mut req = ants_proto::TeamAdminRequest::new(human.clone(), parent, ops.clone(), last);
+        req.id = if attempt == 0 { id } else { Uuid::now_v7() };
+        let value =
+            match crate::remote::call(api, request("POST", tail.clone(), Some(&req), Some(&req.id.to_string()))?).await
+            {
+                Ok(value) => value,
+                Err(error)
+                    if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                        error.http_answer().is_some_and(|answer| {
+                            answer.status == 409
+                                && !answer.problem().ok().flatten().is_some_and(|problem| problem.refusal.is_some())
+                        })
+                    }) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    if let Some(ants_proto::api::Refusal::Team { reason }) = error
+                        .downcast_ref::<ApiError>()
+                        .and_then(ApiError::http_answer)
+                        .and_then(|answer| answer.problem().ok().flatten())
+                        .and_then(|problem| problem.refusal)
+                    {
+                        anyhow::bail!("{reason}");
+                    }
+                    return Err(error);
+                }
+            };
+        let reply: ants_proto::TeamAdminReply = serde_json::from_value(value)?;
+        match reply.outcome {
+            ants_proto::TeamAdminOutcome::Applied { changed, .. } => return Ok(changed),
+            ants_proto::TeamAdminOutcome::Changed => continue,
+            ants_proto::TeamAdminOutcome::Refused { refusal } => anyhow::bail!("{refusal}"),
+            ants_proto::TeamAdminOutcome::Repair { .. } => anyhow::bail!("unexpected team repair outcome"),
+        }
+    }
+    anyhow::bail!("team directory changed repeatedly; try again")
+}
+
+async fn ant_admin(
+    api: &HttpApi,
+    base: &str,
+    device: &crate::remote::Device,
+    ant: &UserId,
+    op: ants_proto::AdminOp,
+    wait: Duration,
+) -> Result<ants_proto::AdminOutcome> {
+    let entry: ants_proto::ColonyEntry = get(api, base, &format!("ants/{ant}")).await?;
+    let mut order =
+        ants_proto::AdminOrder::new(device.human.clone(), entry.machine.parse()?, ant.clone(), op, device.jwt.clone());
+    order.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&order.signed())?);
+    let outcome = serde_json::from_value(
+        crate::remote::call(
+            api,
+            request("POST", path(base, "admin-orders"), Some(&order), Some(&order.id.to_string()))?,
+        )
+        .await?,
+    )?;
+    let outcome = crate::remote::admin_wait(api, base, &order.id, outcome, wait).await?;
+    if outcome.state == ants_proto::OrderState::Refused {
+        anyhow::bail!("{}", outcome.reason.as_deref().unwrap_or("the daemon refused the order"));
+    }
+    anyhow::ensure!(outcome.state == ants_proto::OrderState::Applied, "the daemon did not answer in time");
+    Ok(outcome)
+}
+
+async fn ant_machine(api: &HttpApi, base: &str, ant: &UserId) -> Result<ants_proto::Machine> {
+    let entry: ants_proto::ColonyEntry = get(api, base, &format!("ants/{ant}")).await?;
+    Ok(entry.machine.parse()?)
+}
+
+async fn ant_order(
+    api: &HttpApi,
+    base: &str,
+    device: Option<&crate::remote::Device>,
+    ant: &UserId,
+    operation: ants_proto::AdminOp,
+) -> Result<String> {
+    let device = device.context("an ant order needs admin credentials")?;
+    let machine = ant_machine(api, base, ant).await?;
+    let wait =
+        if matches!(operation, ants_proto::AdminOp::Retire) { Duration::from_mins(8) } else { Duration::from_secs(10) };
+    signed_order(api, base, device, machine, ant, operation, wait).await
+}
+
+async fn signed_order(
+    api: &HttpApi,
+    base: &str,
+    device: &crate::remote::Device,
+    machine: ants_proto::Machine,
+    ant: &UserId,
+    operation: ants_proto::AdminOp,
+    wait: Duration,
+) -> Result<String> {
+    let mut order =
+        ants_proto::AdminOrder::new(device.human.clone(), machine, ant.clone(), operation, device.jwt.clone());
+    order.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&order.signed())?);
+    let value = crate::remote::call(
+        api,
+        request("POST", path(base, "admin-orders"), Some(&order), Some(&order.id.to_string()))?,
+    )
+    .await?;
+    let mut outcome: ants_proto::AdminOutcome = serde_json::from_value(value)?;
+    if let ants_proto::AdminOp::Move { to, check, .. } = &order.op {
+        outcome =
+            crate::remote::move_wait(api, base, &order.ant, &order.id, (&order.machine, to), outcome, wait).await?;
+        return move_told(api, base, ant, &order.machine, to, *check, outcome).await;
+    } else {
+        outcome = crate::remote::admin_wait(api, base, &order.id, outcome, wait).await?;
+    }
+    anyhow::ensure!(
+        outcome.state != ants_proto::OrderState::Refused,
+        "order {} refused: {}",
+        outcome.id,
+        outcome.reason.as_deref().unwrap_or("no reason given")
+    );
+    if outcome.state == ants_proto::OrderState::Applied {
+        match &order.op {
+            ants_proto::AdminOp::Add { .. } => {
+                let key = outcome.result.as_ref().and_then(|r| r["key"].as_str()).map(|k| format!(" with key {k}"));
+                return Ok(format!(
+                    "{ant} added on {}{}; its daemon starts it.",
+                    order.machine,
+                    key.unwrap_or_default()
+                ));
+            }
+            ants_proto::AdminOp::Clone { new, .. } => {
+                let result = outcome.result.unwrap_or_default();
+                let mut lines = vec![format!("{ant} cloned as {new} on {}; its daemon starts {new}.", order.machine)];
+                let list = |key: &str| -> Vec<&str> {
+                    result[key].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect()
+                };
+                if let Some(home) = result["home"].as_str() {
+                    lines.push(format!("Home: {home}."));
+                }
+                let (forked, restarted) = (list("forked"), list("restarted"));
+                if !forked.is_empty() {
+                    lines.push(format!("Sessions forked: {}.", forked.join(", ")));
+                }
+                if !restarted.is_empty() {
+                    lines.push(format!("Sessions starting over from the thread's history: {}.", restarted.join(", ")));
+                }
+                let worktrees = list("worktrees");
+                if !worktrees.is_empty() {
+                    lines.push(format!("Worktree branches: {}.", worktrees.join(", ")));
+                }
+                return Ok(lines.join("\n"));
+            }
+            _ => {}
+        }
+    }
+    Ok(format!("order {}: {}", outcome.id, outcome.state.as_str()))
+}
+
+async fn move_told(
+    api: &HttpApi,
+    base: &str,
+    ant: &UserId,
+    from: &ants_proto::Machine,
+    to: &ants_proto::Machine,
+    check: bool,
+    outcome: ants_proto::AdminOutcome,
+) -> Result<String> {
+    let items = crate::remote::move_history(api, base, ant).await?;
+    let state =
+        |machine: &ants_proto::Machine| {
+            items.iter().find(|item| item.id == outcome.id && &item.machine == machine).map_or(
+                if &outcome.machine == machine { outcome.state } else { ants_proto::OrderState::Pending },
+                |item| item.state,
+            )
+        };
+    let (source, target) = (state(from), state(to));
+    let refusal = |machine: &ants_proto::Machine| {
+        items
+            .iter()
+            .find(|item| {
+                item.id == outcome.id && &item.machine == machine && item.state == ants_proto::OrderState::Refused
+            })
+            .and_then(|item| item.reason.as_deref())
+            .or_else(|| {
+                if &outcome.machine == machine && outcome.state == ants_proto::OrderState::Refused {
+                    outcome.reason.as_deref()
+                } else {
+                    None
+                }
+            })
+    };
+    if let Some(reason) = refusal(from).or_else(|| refusal(to)) {
+        anyhow::bail!("{ant} {} from {from} to {to}: {reason}", if check { "cannot move" } else { "did not move" });
+    }
+    if target != ants_proto::OrderState::Applied {
+        return Ok(format!(
+            "order {} sent; {}; {}: `ants ant moves` shows how far it is, and the same command again waits for it",
+            outcome.id,
+            move_open(from, source),
+            move_open(to, target)
+        ));
+    }
+    let report = |machine: &ants_proto::Machine| {
+        items
+            .iter()
+            .find(|item| item.id == outcome.id && &item.machine == machine)
+            .and_then(|item| item.result.clone())
+            .or_else(|| if &outcome.machine == machine { outcome.result.clone() } else { None })
+            .and_then(|result| serde_json::from_value::<ants_proto::MoveReport>(result).ok())
+            .unwrap_or_default()
+    };
+    let (left, taken) = (report(from), report(to));
+    let mut lines = vec![format!(
+        "{ant} {} from {from} to {to}{}.",
+        if check { "can move" } else { "moved" },
+        if check { "" } else { "; its daemon there starts it" }
+    )];
+    lines.extend(taken.workdir.map(|dir| format!("Workdir on {to}: {}.", dir.display())));
+    lines.extend(taken.home.map(|home| format!("Home on {to}: {}.", home.display())));
+    if check && taken.size > 0 {
+        lines.push(format!("To copy: about {}.", ants_client::attachments::size(taken.size)));
+    }
+    lines.extend(taken.busy.map(|busy| format!("Busy now, which the move waits 2m for: {busy}.")));
+    lines.extend(
+        taken.missing.iter().map(|m| format!("Missing on {to}: {}, named by {}.", m.path.display(), m.named_by)),
+    );
+    let work = if left.left.is_empty() { taken.left } else { left.left };
+    lines.extend(work.iter().map(|work| {
+        let mut has = Vec::new();
+        if work.uncommitted {
+            has.push("uncommitted changes".to_owned());
+        }
+        if work.unpushed > 0 {
+            has.push(format!("{} commits on no remote", work.unpushed));
+        }
+        format!("Left on {from}: {} on branch {} with {}.", work.path.display(), work.branch, has.join(" and "))
+    }));
+    if !check {
+        lines.extend(left.home.map(|home| format!("Old home on {from}, kept for 7 days: {}.", home.display())));
+    }
+    for (machine, notes) in [(to, taken.notes), (from, left.notes)] {
+        lines.extend(notes.iter().map(|note| format!("{machine}: {note}")));
+    }
+    if source != ants_proto::OrderState::Applied && !check {
+        lines.push(format!("{from} still removes what it had of {ant}: `ants ant moves` shows how far it is."));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn move_open(machine: &ants_proto::Machine, state: ants_proto::OrderState) -> String {
+    match state {
+        ants_proto::OrderState::Pending | ants_proto::OrderState::Held => {
+            format!("the daemon of {machine} has not taken it yet")
+        }
+        ants_proto::OrderState::Underway => format!("the daemon of {machine} carries it out"),
+        ants_proto::OrderState::Applied | ants_proto::OrderState::Refused => {
+            format!("the daemon of {machine} is done with it")
+        }
+    }
+}
+
+fn unsupported_job(job: &exec::Job) -> String {
+    let (name, task) = match job {
+        exec::Job::Task(_) => ("task", "ants-jbg.18.5"),
+        exec::Job::Board(_) => ("board", "ants-jbg.18.5"),
+        exec::Job::Milestone(_) => ("milestone", "ants-jbg.18.5"),
+        exec::Job::Trail(_) => ("trail", "ants-jbg.18.5"),
+        exec::Job::Assistant(_) => ("assistant", "ants-jbg.18.6"),
+        exec::Job::Colony(_) => ("colony", "ants-jbg.18.6"),
+        exec::Job::Notify(_) => ("notify", "ants-jbg.18.6"),
+        exec::Job::Schedules(_) => ("schedules", "ants-jbg.18.6"),
+        exec::Job::Pull(_) => ("pull request", "ants-jbg.18.6"),
+        exec::Job::Queue(_) => ("merge queue", "ants-jbg.18.6"),
+        exec::Job::DeadReplay(_) | exec::Job::DeadDrop(_) => ("dead letter", "ants-jbg.18.6"),
+        _ => ("command", "ants-jbg.18.6"),
+    };
+    format!("this chat {name} command has no HTTP operation yet; tracked in {task}")
+}
+
+fn attachment_file(attachment: &ants_proto::Attachment, bytes: &[u8]) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("ants-attachment-{}-{}", attachment.id, Uuid::now_v7()));
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder.create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(&attachment.name);
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(bytes)?;
+    Ok(path)
 }
 
 fn reminders_page(done: &mut exec::Done, reminders: ants_proto::Reminders) {
@@ -1219,12 +2438,7 @@ async fn send_job(
                 to
             } else {
                 let entries = thread_entries(api, base, device, &thread).await?;
-                let mut humans = ants_proto::Humans::default();
-                let page: ants_proto::api::Page<ants_proto::HumanEntry> = get(api, base, "humans?limit=1000").await?;
-                for entry in page.items {
-                    let key = entry.human.to_string();
-                    humans.add(&key, entry)?;
-                }
+                let humans = humans(api, base).await?;
                 if let Some(to) = ants_client::sending::bar::reply_to(&entries, human, |user| humans.contains(user))
                     .or_else(|| ants_client::sending::bar::dm_with(&entries, human, |user| humans.contains(user)))
                 {
@@ -1535,7 +2749,7 @@ async fn job_control(
             }
             Ok("cancelled".into())
         }
-        _ => anyhow::bail!("this chat command has no HTTP operation yet; tracked in ants-jbg.18.4, .5 or .6"),
+        job => anyhow::bail!("{}", unsupported_job(&job)),
     }
 }
 
@@ -1550,12 +2764,7 @@ async fn title_job(
 ) -> Result<String> {
     let mut title = ants_proto::ThreadTitle::new(thread.clone(), &text, human.clone())?;
     let entries = thread_entries(api, base, device, &thread).await?;
-    let page: ants_proto::api::Page<ants_proto::HumanEntry> = get(api, base, "humans?limit=1000").await?;
-    let mut humans = ants_proto::Humans::default();
-    for entry in page.items {
-        let key = entry.human.to_string();
-        humans.add(&key, entry)?;
-    }
+    let humans = humans(api, base).await?;
     if let Some(to) = ants_client::sending::bar::dm_with(&entries, human, |user| humans.contains(user)) {
         let device = device.context("sealing a title needs device encryption credentials")?;
         crate::remote::sealed::title(api, base, device, &mut title, &to).await?;
@@ -1752,7 +2961,18 @@ async fn command(
             )))));
         }
         Command::Refresh | Command::RefreshHistory(_) | Command::RefreshPart(_) | Command::RedrawImages => {}
-        _ => anyhow::bail!("this chat action has no HTTP operation yet; tracked in ants-jbg.18.4, .5 or .6"),
+        Command::Other(Action::Settings(ants_tui::settings::Ask::Set(..))) => {
+            anyhow::bail!("changing ant settings has no HTTP operation yet; tracked in ants-jbg.18.6")
+        }
+        Command::Other(Action::Settings(ants_tui::settings::Ask::Read(ant))) => {
+            detail = Some(Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Settings(
+                ants_tui::settings::Event::Read(
+                    ant,
+                    Err("reading ant settings has no HTTP operation yet; tracked in ants-jbg.18.6".into()),
+                ),
+            )))));
+        }
+        _ => anyhow::bail!("this chat action has no HTTP operation yet; tracked in ants-jbg.18.6"),
     }
 
     Ok(Update::Outcome { id, result: failure.map_or_else(|| Ok(outcome(lines, refresh)), Err), detail })
