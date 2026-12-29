@@ -27,9 +27,10 @@ on the same rows. It has no dismissal today; whether to add one is hub-piy, so n
 **hub-n2s** pins the guarantee with provider tests and its docs.
 
 A request **stands** at head H when the pull is open at H and an entry is `changes` with another full `sha`. One made
-at H itself is the author's to answer: nobody is asked, and the forge's notice has told the author. Since a verdict
-names the current head, a record at H holds every request that can stand at H. The set only shrinks while H is the
-head, so an older record of H can ask for one review too many but never miss one.
+at H itself is the author's to answer: nobody is asked, and the forge's notice has told the author. It blocks the merge
+all the same, so [the wake](#how-the-authors-wait-ends) names it too. Since a verdict names the current head, a record
+at H holds every request that can stand at H. The set only shrinks while H is the head, so an older record of H can ask
+for one review too many but never miss one.
 
 | Record | Standing requests |
 | --- | --- |
@@ -179,6 +180,9 @@ cut output keeps them:
 
 - each reviewer whose request stands at H, with why: not asked and the reason, or asked and what the board says, such
   as `approved on the board only: post the verdict on the pull request`;
+- each reviewer whose request was made at H itself, in the round or not: `asked for changes at this head: answer them
+  and push a new head`, or the board-only line above if the board holds their approval of H. No re-review is made for
+  them. Without this line, a round of approvals would read as ready to merge while an outsider's request blocks it;
 - each reviewer whose evidence is unknown, or all of them when the record is gone, at another head or its announcement
   is stale;
 - each aspect in `Wait.gaps`, with its remedy.
@@ -357,6 +361,8 @@ Keeper tests, on decoded forge records:
 - A short `sha`: the policy's reviews and the other requests are asked, the reply and the wake say unknown. The full
   `sha` arriving during the wait adds the child, and after it does not.
 - The wake: a request still standing after an approval on the board, a stale announcement, a deadline, a cut output.
+- A reviewer outside the round asks for changes at H, before the wait or during it, and the policy's reviewers approve:
+  the wake names the request as made at this head, and no re-review is made. Replaced by an approval: not named.
 - Another source and a missing record: refused. Off the forge: the policy alone, no notice.
 - A lead's verdict on a reassigned re-review: refused.
 - `first_review.rs`: a child with `standing` covers no aspect, even in a policy with an aspect named `re-review`.
