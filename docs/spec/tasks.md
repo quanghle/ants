@@ -591,7 +591,8 @@ therefore asks each reviewer whose request for changes would still block the mer
   request still blocks. When a request is dismissed while its re-review is open, that review closes as no longer needed,
   unless it also covers a policy aspect (quang, 2026-12-25, ants-93y.1). One left open from an older head closes the
   same way once its reviewer has answered at the new head, the pull request is closed or replaced as the task's result,
-  or the author's next round does not ask that reviewer. Unknown evidence closes nothing (ants-93y.1).
+  or the author's next round does not ask that reviewer. Unknown evidence closes nothing (quang, 2026-12-29,
+  ants-93y.1).
 - Ask each blocking reviewer once per task, pull request and head. One the policy already picks gets a single review,
   serving both. Repeated requests and restart add none (quang, 2026-12-21, ants-93y). The review of one the policy did
   not pick covers no aspect (quang, 2026-12-25, ants-93y.1).
@@ -617,8 +618,8 @@ therefore asks each reviewer whose request for changes would still block the mer
   evidence for that head names them while the author's wait is open. After it fired, the author's next wait on review
   asks them. A pull request of a forge that supplies no such evidence gets the policy's reviews alone, with no notice
   (quang, 2026-12-25, ants-93y.1). Until a forge that supplies it has published the pull request at that head with its
-  author and last pusher, the wait on review is refused and the author told at once, as for any review (ants-93y.1;
-  docs/tasks.md#reviews-and-rulings).
+  author and last pusher, the wait on review is refused and the author told at once, as for any review (quang,
+  2026-12-29, ants-93y.1; docs/tasks.md#reviews-and-rulings).
 - The author's wait counts these reviews like the round's others. Its wake names each reviewer whose request still
   blocks at that head, asked or not, and any unknown. A round of approvals never reads as ready to merge while a request
   stands on the forge, as after an approval given on the board alone (quang, 2026-12-25, ants-93y.1).
