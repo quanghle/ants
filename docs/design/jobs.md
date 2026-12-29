@@ -55,6 +55,8 @@ Invariants:
 | `runner` | The machine it runs on: its own, or the one forage picked |
 | `forage` | `{ url, id, generation }` of a forage job, once forage has answered its submit: enough to follow or cancel it if its directory is lost. `generation` is forage's when the job was last [settled](#the-forage-adapter) with it |
 | `end` | `{ how, at, exit, wall_ms, usage, tail, reason, by, superseded_by }` |
+| `turns` | The turns the thread had left when the job was asked for, less one but never below 0, kept with a task in hand too: what [the message of its end](#without-a-task-in-hand) carries |
+| `tell` | Whether its end goes to the ant as a message: `due`, set in the write of the end, then `sent` |
 | `cleared_at` | When its processes were verified gone. Until then an ended job shows as `stopping` |
 
 **Ends.** `succeeded` (exit 0), `failed` (another exit or a signal), `out_of_memory` (only from the kernel's own
@@ -168,7 +170,7 @@ apart: schedules post with webhook credentials, on a webhook's subjects, and the
   and `ants renew` converts none. docs/auth.md gives the order and says how to check the versions that run.
 
 There is no task in hand on such a thread, so an ant hears of the job's end [as on any thread without
-one](#the-job-wait).
+one](#without-a-task-in-hand).
 
 ### A human
 
@@ -402,9 +404,49 @@ was told. An exit status arriving after the end is logged and dropped.
   the command `ants job logs <id>`, then as much of the tail as fits, fenced and introduced as output, not
   instructions. The tail is cut first, from its start.
 - **Deadline.** By default the job's own plus 10 minutes, so also longer than a day. It ends the wait and not the job.
-- **Without a task in hand,** as in a chat with a human or on a schedule's thread, there is no wait. The ant follows the
-  job in its turn, and nothing wakes it once that turn is over ([open](#open-with-quang)).
 - The dispatcher wakes the ant as for any wait. Existing wake ids keep a repeat from waking it twice.
+
+### Without a task in hand
+
+In a chat with a human or on a schedule's thread there is nothing to park, so the keeper sends the end to the ant on the
+thread it asked from, once and whatever the end (quang, 2026-12-29).
+
+- **When.** For a job an ant asked for, unless its `task` still has a live attempt of that ant on the thread, or a `job`
+  wait is armed on it. With the task in hand the ant hears by the wait it sets. If it sets none it is told nothing, and
+  `job show` has the end. A job that ends after the attempt is over is sent. The keeper decides that once, in the write
+  of the end, with `tell: due`.
+- **The message** is a keeper's notice in the ant's inbox, as a forge notice is, with the report a wait carries, as
+  data. A field of its own names the job, trusted only from the keeper, so the daemon tells it from a forge notice
+  without reading its text. It is no human's message, so a narrowed thread stays narrowed, and the thread's starter
+  stays as it is.
+- **It waits its turn.** It is marked to wait (`queue`), so it never joins or cancels a running turn, and starts one
+  once that is over. The ant may be in `job follow` just then, and some harnesses can take a message in only by ending
+  the turn. It also waits while the ant is away.
+- **Once.** Its id is made of the job's. The keeper sends it, then writes `sent`, and looks for ends still `due` at its
+  start and every 60 s, which also covers a send that failed. A crash between the two may send it again. The ant's
+  daemon therefore keeps on the thread's ledger which ends the ant has there, and when the message's turn comes drops
+  one for such an end unprompted. The end a message brought is noted once its turn is done, not before, so a turn that a
+  restart cut off is given again. A human's message does not clear these notes; each is dropped after 30 days, as the
+  record is.
+- **An end the ant saw in its turn is not sent to it again.** `job` answering `show`, `follow` or `cancel` on that
+  thread with the end, or `run` with the end of the job it superseded, notes it on the same ledger first. `list` does
+  not count, as it gives no report, nor does another thread.
+- **The ant's answer** goes to the thread's channel if it has one, from the origin the daemon keeps of the thread, else
+  to the human who owns the thread, else to nobody, and stays on the thread. The message says which. Forge notices know
+  only a task's channel, so the first is new, and it works on a daemon with no tasks. The post has the owner and creator
+  that the thread's own posts give, and the tool rules the thread is narrowed to, so an ant it mentions is held to them.
+- **It costs the thread a turn,** as a message between ants does. Otherwise an ant that asks for a job on each end would
+  go on for good with nobody there. The turn is paid when the job is asked for, so neither the message nor the answer to
+  it pays another.
+- **An accepted job's end always reaches the ant,** also with 0 turns: the daemon prompts it, where it escalates another
+  message that has none, and delivers the answer. Only the next `run` without a task in hand is refused, as
+  `send_message` is, and the refusal names `escalate`. Spend caps hold as for any message.
+- **A human's message gives the thread its turns back,** also for a job asked for before it: the end then carries the
+  ant's fresh `turn_budget`, not the count in the record. The daemon keeps on the ledger when a human last wrote there.
+  On a channel's thread it counts from the posts since the job was asked for, as it does for an answer to a post: a
+  human's gives a fresh budget, an ant's leaves the lower of the two.
+
+`run` answers with which of the two applies: set a `job` wait, or the end comes here as a message.
 
 `command` waits and `local_check` stay as they are.
 
@@ -574,7 +616,6 @@ riju asks, and records the answers in the spec. The design changes only where th
 | Does ants run a job again that ran out of memory on forage? | No, the ant decides | The adapter submits it again, by the rule quang sets |
 | May a built-in job that still runs be stopped and end `lost` when its directory was deleted? The spec says a running job is not lost. riju recommends yes | Yes | Its supervisor writes the directory again, so the job runs on and its end is kept |
 | Does a forage job count as cleared, without proof, once forage's operator has declared its silent machine gone? A job that supersedes it may then start while it still runs. riju recommends yes: a person made that call, and no proof can come | Yes | It stays not cleared, and a job that supersedes it does not start |
-| How does an ant hear of its job's end on a thread where it has no task to park, such as a chat with a human or a schedule's? riju and rauru recommend that the keeper tells it | It follows the job in its turn; after that nothing wakes it | The keeper sends the end to the ant on that thread, once |
 | May the steps of a trail that a schedule starts ask for jobs? riju and rauru recommend yes | No | A firing that starts a trail also gives `Starter::Schedule`, which the run's record keeps as its origin. A step's daemon reads that record, as the step's message alone proves nothing. Steps run under the read-only rules, so each job needs an approval unless a schedule's `allow` may then reach its trail's steps |
 | Is a private repository refused when the submitting machine's own git cannot read it? rauru recommends yes | No: a job of the account can check out whatever [forage's credential](#the-forage-adapter) reads | The daemon asks `git ls-remote` with the machine's own git before it submits, and refuses when that fails |
 | May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 and 9 are released first |
@@ -628,6 +669,17 @@ none and GitHub's mirror runs them only after it:
   schedule on webhook credentials. An ant's message on the thread leaves it able to ask. A forgery: `schedule` on
   another subject, and on its own without `webhook`. A firing sent with the old credentials is not repeated with the
   new.
+- An end without a task in hand: one message, for each kind of end, also with the keeper killed before it sends, or
+  between sending and `sent`, for longer than the stream's duplicate window. None after `follow` showed the end on that
+  thread; one after it did on another. None with the task in hand, parked on something else included; one once the
+  attempt is over. In a channel's thread the answer is posted there. On a schedule's thread the next job still goes by
+  the schedule's `allow`.
+- The turns of an end: a job asked for on the thread's last turn, with 0 left: its end is prompted and answered, in a
+  channel too, and nothing is escalated. The next `run` is refused, naming `escalate`. An answer in a channel costs no
+  second turn. A human's message while the job runs: the end carries a fresh budget.
+- An end that comes during a turn, on a harness that takes messages in and on one that does not: the turn goes on. If
+  `follow` shows the end in it, no turn follows; else one does. A daemon killed in that turn gives it again.
+- An answer in the channel of a narrowed thread that mentions another ant: that ant is held to the same rules.
 - With 100 jobs queued, a new one is refused and one that supersedes a queued or running one is taken.
 - An ant that leads the task's board cancels another ant's job; one that does not is refused.
 - On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
@@ -664,10 +716,10 @@ get jobs first. Row 9 runs beside rows 1 and 2, as only row 4 needs it. Rows 6 t
 
 | # | Work | Task | After |
 |---|---|---|---|
-| 1 | Record, keeper, permissions, the `job` wait, tested with a fake host reporting | ants-fk5.5 | This design |
+| 1 | Record, keeper, permissions, the `job` wait, the message of an end [without a task](#without-a-task-in-hand), tested with a fake host reporting | ants-fk5.5 | This design |
 | 2 | The streaming masker: pure code | ants-fk5.12 | This design |
 | 3 | Built-in runner: supervisor, queue, cap, environment, logs, worktree guard | ants-fk5.13 | 1, 2 |
-| 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3, 9 |
+| 4 | MCP tools, approval, the daemon's part in the message of an end, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3, 9 |
 | 5 | HTTP routes and scopes, the CLI with a human's `run`, `ants doctor` | ants-fk5.14 | 3, ants-jbg.13 |
 | 6 | `ants chat` views | ants-fk5.15 | 5 |
 | 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5; what they need of forage is on its main, but for forage-6x3, due before forage first raises its protocol. The two are [released together](#the-forage-adapter) |
