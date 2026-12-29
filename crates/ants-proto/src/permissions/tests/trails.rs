@@ -113,7 +113,7 @@ fn humans_save_trails_ants_ask_the_keeper_and_each_ant_writes_only_the_runs_it_c
     assert!(may(&ant, "ants.savetrail.dev-a") && !may(&ant, "ants.savetrail.dev-b"));
     assert!(ant.subscribe.iter().any(|have| covers(have, "_INBOX.dev-a.savetrail")));
     assert!(!may(&ant, "_INBOX.dev-b.savetrail"));
-    // Only the keeper, `ants signer`, writes any trail for an ant and answers it.
+    // Only the keeper, `ants keeper`, writes any trail for an ant and answers it.
     let keeper = Permissions::for_trail_keeper();
     for allowed in ["$KV.ants_trails.deploy", "_INBOX.dev-a.savetrail", "$JS.API.DIRECT.GET.KV_ants_trails"] {
         assert!(may(&keeper, allowed), "the keeper may not publish {allowed}");

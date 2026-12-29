@@ -22,7 +22,7 @@ use crate::sync::MutexExt as _;
 pub type ReactionAsker =
     Arc<dyn Fn(ReactionsRequest) -> BoxFuture<'static, Result<Option<ReactionsOutcome>>> + Send + Sync>;
 
-/// Asks over `client`, the ant's own connection, where `ants signer` or `ants webhook serve` answers
+/// Asks over `client`, the ant's own connection, where `ants keeper` or `ants webhook serve` answers
 /// ([`reactions::request`]).
 pub fn nats_reaction_asker(client: async_nats::Client) -> ReactionAsker {
     Arc::new(move |request| {
@@ -32,7 +32,7 @@ pub fn nats_reaction_asker(client: async_nats::Client) -> ReactionAsker {
 }
 
 /// Answers in the daemon itself ([`reactions::answer`]), for a server without credentials, where its connection reads
-/// and writes everything as a human's or `ants signer`'s does.
+/// and writes everything as a human's or `ants keeper`'s does.
 pub fn local_reaction_asker(js: async_nats::jetstream::Context, js_domain: Option<JsDomain>) -> ReactionAsker {
     Arc::new(move |request| {
         let (js, js_domain) = (js.clone(), js_domain.clone());
@@ -84,8 +84,8 @@ impl Hub {
             .await
             .map_err(|e| format!("{e:#}"))?
             .ok_or(
-                "no answer about the reaction, so it may not be made: `ants signer`, on the machine with the account \
-                 key, makes such changes, and none answered",
+                "no answer about the reaction, so it may not be made: `ants keeper` makes such changes, and none \
+                 answered",
             )?;
         let changed = match outcome {
             ReactionsOutcome::Applied { changed } => changed,
@@ -119,8 +119,8 @@ impl Hub {
         let message = self.message(thread, args.message_id.as_deref())?;
         let outcome =
             asker(ReactionsRequest::new(self.ant.clone(), message)).await.map_err(|e| format!("{e:#}"))?.ok_or(
-                "no answer about the reactions: `ants signer`, on the machine with the account key, or an \
-             `ants webhook serve` with a [[human]] entry answers such requests, and none did",
+                "no answer about the reactions: `ants keeper`, or an `ants webhook serve` with a [[human]] entry, \
+             answers such requests, and none did",
             )?;
         Ok(match outcome {
             ReactionsOutcome::Unknown => format!("{}.", unread(message)),

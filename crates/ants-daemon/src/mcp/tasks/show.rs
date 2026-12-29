@@ -478,7 +478,7 @@ pub(super) fn refused(refusal: &TaskRefusal, declared: bool) -> String {
         TaskRefusal::Unreadable { .. } => format!("{refusal}: a human repairs it; tell the thread's owner"),
         TaskRefusal::Busy { .. } => refusal.to_string(),
         TaskRefusal::Expired => "the request expired before the keeper took it: the clocks of this machine and of the \
-                                 one running `ants signer` disagree; tell the thread's owner"
+                                 one running `ants keeper` disagree; tell the thread's owner"
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and call again"),
         TaskRefusal::TrailNeeded { .. } | TaskRefusal::ResultUnlanded { .. } => refusal.to_string(),
@@ -515,7 +515,7 @@ pub(super) fn silent(task: Option<&TaskId>) -> String {
         |task| format!("`task show {task}` tells whether it was"),
     );
     format!(
-        "no keeper answered within {}s (the keeper runs in `ants signer`), so the change may not have been made: \
+        "no keeper answered within {}s (`ants keeper`), so the change may not have been made: \
          {check}; while none answers, tell the thread's owner",
         TASKADM_WAIT.as_secs()
     )

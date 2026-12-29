@@ -1,4 +1,4 @@
-//! Tasks: every user reads the task log, the boards and the queue; only the keeper in `ants signer` writes the log and
+//! Tasks: every user reads the task log, the boards and the queue; only `ants keeper` writes the log and
 //! the queue, asked by each ant on its own subject and by each human on its own a token longer, which no ant's or
 //! assistant's credentials carry, and by a webhook delivering to a board on a subject naming the board; humans create
 //! the buckets and write the boards; an ant follows the queue; the channel manager reads the log, the boards and the

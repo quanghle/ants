@@ -380,7 +380,7 @@ pub const MAX_CHANNEL_OPS: usize = 32;
 pub const MAX_CHANNEL_DESCRIPTION: usize = 1000;
 /// KV bucket of the teams: one entry, [`TEAM_DIRECTORY_KEY`], holding the [`TeamDirectory`] of every team, so each
 /// write checks the whole forest. Humans write it by compare-and-set; an ant changes the teams it manages only by asking
-/// `ants signer` ([`TeamAdminRequest`]), whose credentials alone write it for ants ([`Permissions::for_team_keeper`]):
+/// `ants keeper` ([`TeamAdminRequest`]), whose credentials alone write it for ants ([`Permissions::for_team_keeper`]):
 /// one entry gives NATS permissions no hold on a single team. Every ant, assistant and human reads it, by direct gets
 /// naming no subject ([`Permissions::for_user`]). It keeps each earlier message, as the trails' buckets do, so a reader
 /// reads past a message a stream relayed onto the key. The entry never expires.
@@ -397,7 +397,7 @@ pub const MAX_TEAM_OPS: usize = 32;
 pub const MAX_TEAM_DESCRIPTION: usize = 1000;
 /// KV bucket of the task log: one key per task ([`TaskId::key`]), each message a [`TaskRecord`], an event and the
 /// task as it left it, the last one the task's state. Every message of a key is kept, without expiry, and the stream
-/// denies deletes and purges. Only the keeper in `ants signer` writes it, by compare-and-set on the key's last message
+/// denies deletes and purges. Only `ants keeper` writes it, by compare-and-set on the key's last message
 /// once it checked the change ([`TaskRequest`], [`Permissions::for_task_keeper`]): a task's key names neither its
 /// assignee nor its creator, so no subject could hold an ant to the tasks it may change. Every ant, assistant and
 /// human reads it, by direct gets naming no subject, past messages a stream relayed onto a key
@@ -409,7 +409,7 @@ pub const TASKS_BUCKET: &str = "ants_tasks";
 pub const BOARDS_BUCKET: &str = "ants_boards";
 /// KV bucket of what is due to each holder, an ant, a team or a human, and of what each ant holds: one [`TaskDue`] per
 /// task due or held by a live attempt, keyed by [`task_due_key`] (`<holder>.<task key>`), put and deleted by the
-/// keeper alone (in `ants signer`, or in a daemon keeping the task log itself). A daemon follows the keys of its ant and
+/// keeper alone (`ants keeper`, or a daemon keeping the task log itself). A daemon follows the keys of its ant and
 /// of the teams it is under by ordered consumers, so it has room for those of every daemon, as the other buckets every
 /// daemon watches; every ant, assistant and human reads it, by direct gets naming no subject. Each key keeps its last
 /// few messages, and entries never expire.
@@ -518,7 +518,7 @@ pub const THREADS_BUCKET: &str = "ants_threads";
 /// host credentials write ([`Permissions::for_host`]). Entries never expire.
 pub const IDENTITIES_BUCKET: &str = "ants_identities";
 /// KV bucket of the saved trails: one [`SavedTrail`] per trail, keyed by its name. Humans put and delete any. An ant
-/// saves new ones and replaces or removes only those it saved ([`Saver`]) by asking `ants signer`
+/// saves new ones and replaces or removes only those it saved ([`Saver`]) by asking `ants keeper`
 /// ([`SaveTrailRequest`]), whose credentials alone write it for ants ([`Permissions::for_trail_keeper`]): no subject
 /// ties a name to its saver, so ant credentials, which a harness can read, write none of it. Every ant and human reads
 /// them, by direct gets naming no subject ([`Permissions::for_user`]). Entries never expire.

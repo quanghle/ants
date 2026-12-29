@@ -111,7 +111,7 @@ async fn a_missing_harness_fails_with_its_fix() {
 }
 
 /// Each ant's reactions requests are asked as the ant: answered by nothing, by `ants webhook serve` listing only, or
-/// by `ants signer`; an ant without credentials asks no one.
+/// by `ants keeper`; an ant without credentials asks no one.
 #[tokio::test]
 async fn the_reactions_check_names_who_answers_an_ants_requests() {
     use ants_daemon::records::reactions::{Answering, serve};
@@ -140,7 +140,8 @@ async fn the_reactions_check_names_who_answers_an_ants_requests() {
     let none = named(&checks, "ant dev-a reactions")[0];
     assert_eq!(none.status, Status::Warn, "{none}");
     assert!(none.detail.starts_with("nothing answers its reactions requests within 2s"), "{none}");
-    assert!(none.fix[0].starts_with("ants signer") && none.fix[1].contains("ants webhook serve"), "{none}");
+    assert!(none.fix[0].starts_with("ants keeper") && none.fix[1].contains("ants webhook serve"), "{none}");
+    assert!(none.fix[0].contains("scripts/install-units.sh --keeper-only CREDS"), "{none}");
 
     let (human, js) = server.connect_as(&"alice".parse().unwrap(), Role::Human).await;
     let webhook = tokio::spawn(serve(human, js, None, Answering::Lists));
@@ -153,21 +154,20 @@ async fn the_reactions_check_names_who_answers_an_ants_requests() {
     );
     webhook.abort();
 
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let signer = tokio::spawn(serve(approver.client.clone(), approver.hub().clone(), None, Answering::ListsAndChanges));
+    let as_keeper =
+        crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, wait).await.unwrap();
+    let serving =
+        tokio::spawn(serve(as_keeper.client.clone(), as_keeper.hub().clone(), None, Answering::ListsAndChanges));
     let checks = checked().await;
     let both = named(&checks, "ant dev-a reactions")[0];
-    assert_eq!((both.status, both.detail.as_str()), (Status::Ok, "ants signer answers list_reactions and react"));
-    signer.abort();
+    assert_eq!((both.status, both.detail.as_str()), (Status::Ok, "ants keeper answers list_reactions and react"));
+    serving.abort();
 }
 
-/// Each ant's trail saves are asked of `ants signer` as the ant, changing nothing; an ant without credentials asks no
+/// Each ant's trail saves are asked of `ants keeper` as the ant, changing nothing; an ant without credentials asks no
 /// one.
 #[tokio::test]
-async fn the_trail_saves_check_tells_whether_the_signer_answers() {
+async fn the_trail_saves_check_tells_whether_the_keeper_answers() {
     let Some(server) = Server::start() else { return };
     let dev_a: UserId = "dev-a".parse().unwrap();
     let creds = server.creds_as(&dev_a, Role::Ant);
@@ -189,23 +189,22 @@ async fn the_trail_saves_check_tells_whether_the_signer_answers() {
     let none = named(&checks, "ant dev-a trail saves")[0];
     assert_eq!(none.status, Status::Warn, "{none}");
     assert!(none.detail.starts_with("nothing answers its trail saves"), "{none}");
+    assert!(none.fix[0].contains("scripts/install-units.sh --keeper-only CREDS"), "{none}");
 
     let (human, js) = server.connect_as(&"alice".parse().unwrap(), Role::Human).await;
     js.create_stream(ants_daemon::hub::trails_config()).await.unwrap();
     drop(human);
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let keeping = ants_daemon::trail::keeper::serve(approver.client.clone(), approver.hub().clone(), None);
-    let signer = tokio::spawn(keeping);
+    let as_keeper =
+        crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, wait).await.unwrap();
+    let keeping = ants_daemon::trail::keeper::serve(as_keeper.client.clone(), as_keeper.hub().clone(), None);
+    let serving = tokio::spawn(keeping);
     let checks = check_trail_saves(&loaded.ants, &setup, wait).await;
     let answered = named(&checks, "ant dev-a trail saves")[0];
     assert_eq!(
         (answered.status, answered.detail.as_str()),
-        (Status::Ok, "ants signer answers save_trail and remove_trail")
+        (Status::Ok, "ants keeper answers save_trail and remove_trail")
     );
-    signer.abort();
+    serving.abort();
 }
 
 #[test]

@@ -50,7 +50,7 @@ pub(super) fn forge_cursors_config() -> stream::Config {
 /// The stream of the forge's state bucket ([`FORGE_STATE_BUCKET`]): a KV bucket of history 1 whose entries never expire
 /// but which takes per-message TTLs, for the keys of finished work, and serves direct gets. It allows rollups, the one
 /// bucket that does: the forge purges a key with a `KV-Operation: PURGE` message with `Nats-Rollup: sub` on the key's
-/// subject, for which it needs no right to purge the whole stream, and only it and `ants signer` reach the bucket
+/// subject, for which it needs no right to purge the whole stream, and only it and `ants keeper` reach the bucket
 /// ([`ants_proto::Permissions::for_forge`]). It denies deletes, which no KV operation needs.
 pub(super) fn forge_state_config() -> stream::Config {
     stream::Config {
@@ -58,7 +58,7 @@ pub(super) fn forge_state_config() -> stream::Config {
         allow_message_ttl: true,
         ..bucket_stream(&lasting_config(
             FORGE_STATE_BUCKET,
-            "State of the forge, written by it alone, read by the signer",
+            "State of the forge, written by it alone, read by the keeper",
         ))
     }
 }
@@ -245,18 +245,18 @@ pub fn trail_map_config() -> stream::Config {
 
 /// The team directory ([`TEAMS_BUCKET`]): one key, every team, lasting until a human changes it.
 pub fn teams_config() -> stream::Config {
-    trails_bucket_config(TEAMS_BUCKET, "The team directory, written by humans and ants signer", Duration::ZERO)
+    trails_bucket_config(TEAMS_BUCKET, "The team directory, written by humans and ants keeper", Duration::ZERO)
 }
 
 /// The task log ([`TASKS_BUCKET`]): every event of each task kept under its key, lasting as long as the hub. Its
-/// stream denies purges as well as deletes, so a task's history is never cut short; only the keeper in `ants signer`
+/// stream denies purges as well as deletes, so a task's history is never cut short; only `ants keeper`
 /// writes it.
 pub fn tasks_config() -> stream::Config {
     stream::Config {
         deny_purge: true,
         max_consumers: MAX_CONSUMERS,
         republish: Some(republished(TASKS_BUCKET)),
-        ..trails_bucket_config(TASKS_BUCKET, "The task log: each task's events, written by ants signer", Duration::ZERO)
+        ..trails_bucket_config(TASKS_BUCKET, "The task log: each task's events, written by ants keeper", Duration::ZERO)
     }
 }
 
@@ -285,7 +285,7 @@ pub fn task_queue_config() -> stream::Config {
         republish: Some(republished(TASK_QUEUE_BUCKET)),
         ..trails_bucket_config(
             TASK_QUEUE_BUCKET,
-            "What is due to each ant and pool and what each ant holds, written by ants signer from the task log",
+            "What is due to each ant and pool and what each ant holds, written by ants keeper from the task log",
             Duration::ZERO,
         )
     }

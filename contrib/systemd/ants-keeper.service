@@ -1,0 +1,25 @@
+# ants: the keeper (`ants keeper`), answering ants' task changes, team changes, trail saves and reactions requests,
+# and keeping the hub's buckets held in memory. It holds no account key: run it with the credentials of
+# `ants auth keeper`, ideally as a user that cannot read the auth directory (`ants doctor` checks "keeper key
+# isolation").
+# User unit: scripts/install-units.sh --keeper CREDS fills in the @...@ placeholders and installs it in
+# ~/.config/systemd/user. Until the hub answers, the keeper waits, retrying the connection; Restart=always covers other
+# failures and a clean exit on a SIGTERM systemd did not send; only systemctl --user stop ants-keeper keeps it stopped.
+
+[Unit]
+Description=ants: keeper
+Wants=ants-nats.service
+After=ants-nats.service
+
+[Service]
+@IF_NO_COLONY@ExecStart="@ANTS@" keeper --creds "@CREDS@" --config "@KEEPER_CONFIG@"@KEEPER_TASKS@
+@IF_COLONY@ExecStart="@ANTS@" keeper --colony "@COLONY@" --creds "@CREDS@" --config "@KEEPER_CONFIG@"@KEEPER_TASKS@
+Environment=NO_COLOR=1
+Restart=always
+RestartSec=10
+# A replaced ants executable (an upgrade) exits with status 75, restarting onto the new one.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+
+[Install]
+WantedBy=default.target

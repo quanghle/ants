@@ -11,7 +11,7 @@
 //! gets stuck on it (see [`ants_proto::Escalation::new_from`]); with `on_thread` it posts on the thread of the
 //! channel post being handled instead, as the ant's reply there does, spending one of the thread's turns.
 //! `manage_channel` asks the channel manager to change a channel the ant owns (see [`crate::chanadm`]).
-//! `list_teams` shows the teams, and `manage_team` changes a team the ant manages through `ants signer` (see
+//! `list_teams` shows the teams, and `manage_team` changes a team the ant manages through `ants keeper` (see
 //! [`crate::teams::keeper`]); `send_message` and `ask_ant` to a team reach its lead, and `list_ants` and `route` keep
 //! to a team's ants when given one (see `teams`).
 //! `task` lists, shows, creates, assigns, notes and explains the tasks of the boards, and `task_wait`, `task_done` and

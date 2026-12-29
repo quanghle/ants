@@ -36,7 +36,7 @@ impl std::fmt::Display for Saver {
 }
 
 /// A saved trail in [`TRAILS_BUCKET`], under the key of its name. Humans put and delete any. An ant saves new ones and
-/// replaces or removes only those it saved ([`Saver`]), through `ants signer` ([`SaveTrailRequest`]), as ant
+/// replaces or removes only those it saved ([`Saver`]), through `ants keeper` ([`SaveTrailRequest`]), as ant
 /// credentials write none. Every ant and human reads them. Readers should treat unknown fields as additions, not
 /// errors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

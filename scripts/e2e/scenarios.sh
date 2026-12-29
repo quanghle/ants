@@ -947,7 +947,7 @@ L3() {
     sleep 30
     [ "$(alice thread show "$th" | count "ended:")" -eq "$ended" ] || fail "a reaction started a prompt"
     alice inbox --peek --thread "$th" | has "HK-$t" "alice's unread replies"
-    # With an ant's credentials, the signer applies a reaction to a message the ant reads, and refuses another's.
+    # With an ant's credentials, the keeper applies a reaction to a message the ant reads, and refuses another's.
     leaf ants --creds "$auth/leaf-ant.creds" react "$m" rocket | has "reacted rocket"
     alice thread show "$th" | has "reacted rocket: leaf-ant"
     leaf ants --creds "$auth/leaf-ant.creds" react "$m" rocket --remove >/dev/null

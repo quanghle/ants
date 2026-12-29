@@ -42,12 +42,21 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli
         let message = "--compact goes with bare `ants`, or after `ants chat`";
         Cli::command().error(clap::error::ErrorKind::ArgumentConflict, message).exit();
     }
-    if !is_local(&cli.command)
-        && let Some(active) = apply(&mut cli, &matches, &path()?)?
-    {
-        let _ = ACTIVE.set(active);
+    if !is_local(&cli.command) {
+        let path = command_config(&cli).map_or_else(path, |config| Ok(config.to_owned()))?;
+        if let Some(active) = apply(&mut cli, &matches, &path)? {
+            let _ = ACTIVE.set(active);
+        }
     }
     Ok(cli)
+}
+
+/// The command's own config file when it gives the connection defaults instead of a selected colony's profile.
+fn command_config(cli: &Cli) -> Option<&Path> {
+    match &cli.command {
+        Some(Command::Keeper(args)) if cli.colony.is_none() => args.config.as_deref(),
+        _ => None,
+    }
 }
 
 /// Whether the command line is `ants daemon`: its first argument that is no global connection option or value of one.
@@ -268,6 +277,81 @@ mod tests {
         assert!(err.contains("config.toml") && err.contains("cred"), "{err}");
         assert!(resolved("colony --nats nats://hub:4222 --creds b.creds --js-domain own", &file).is_ok(), "not read");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeper_config_supplies_bus_defaults_without_overriding_flags() {
+        let dir = ants_test_support::scratch_dir("keeper-connection-defaults").canonicalize().unwrap();
+        let default = dir.join("default.toml");
+        let explicit = dir.join("keeper.toml");
+        std::fs::write(&default, "nats = 'nats://default:4222'\njs_domain = 'default'\n").unwrap();
+        std::fs::write(
+            &explicit,
+            "nats = 'nats://top:4222'\njs_domain = 'top'\n[cli]\nnats = 'nats://keeper:4222'\njs_domain = 'keeper'\n",
+        )
+        .unwrap();
+        let parse = |config: Option<&Path>, flags: &[&str]| {
+            let mut args = vec!["ants".to_owned()];
+            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            args.push("keeper".to_owned());
+            if let Some(config) = config {
+                args.extend(["--config".to_owned(), config.to_str().unwrap().to_owned()]);
+            }
+            let args = args.into_iter().map(OsString::from);
+            let matches = Cli::command().try_get_matches_from(args).unwrap();
+            let mut cli = Cli::from_arg_matches(&matches).unwrap();
+            let path = command_config(&cli).unwrap_or(&default).to_owned();
+            apply(&mut cli, &matches, &path).unwrap();
+            cli
+        };
+        assert_eq!(connection(&parse(None, &[])), ("nats://default:4222", None, Some("default")));
+        assert_eq!(connection(&parse(Some(&explicit), &[])), ("nats://keeper:4222", None, Some("keeper")));
+        assert_eq!(
+            connection(&parse(Some(&explicit), &["--nats", "nats://flag:4222"])),
+            ("nats://flag:4222", None, Some("keeper"))
+        );
+        assert_eq!(
+            connection(&parse(Some(&explicit), &["--js-domain", "flag"])),
+            ("nats://keeper:4222", None, Some("flag"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeper_named_colony_takes_connection_defaults_from_its_profile_not_its_config() {
+        let dir = ants_test_support::scratch_dir("keeper-colony-connection-defaults").canonicalize().unwrap();
+        let default = dir.join("default.toml");
+        let explicit = dir.join("keeper.toml");
+        std::fs::write(
+            &default,
+            "nats = 'nats://default:4222'\n[colonies.work]\nnats = 'nats://work:4222'\ncreds = 'work.creds'\njs_domain = 'work'\nconfig = 'work.toml'\n",
+        )
+        .unwrap();
+        std::fs::write(&explicit, "nats = 'nats://wrong:4222'\njs_domain = 'wrong'\n").unwrap();
+        let parse = |config: Option<&Path>, flags: &[&str]| {
+            let mut args = vec!["ants".to_owned(), "--colony".to_owned(), "work".to_owned()];
+            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            args.push("keeper".to_owned());
+            if let Some(config) = config {
+                args.extend(["--config".to_owned(), config.to_str().unwrap().to_owned()]);
+            }
+            let matches = Cli::command().try_get_matches_from(args).unwrap();
+            let mut cli = Cli::from_arg_matches(&matches).unwrap();
+            assert!(command_config(&cli).is_none());
+            let active = apply(&mut cli, &matches, &default).unwrap().unwrap();
+            assert_eq!(active.name, "work");
+            assert_eq!(active.config, Some(dir.join("work.toml")));
+            cli
+        };
+        let creds = dir.join("work.creds");
+        for file in [Some(explicit.as_path()), Some(&dir.join("missing.toml")), None] {
+            assert_eq!(connection(&parse(file, &[])), ("nats://work:4222", creds.to_str(), Some("work")));
+        }
+        assert_eq!(
+            connection(&parse(Some(&explicit), &["--nats", "nats://flag:4222", "--js-domain", "flag"])),
+            ("nats://flag:4222", creds.to_str(), Some("flag"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

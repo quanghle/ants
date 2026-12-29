@@ -30,6 +30,8 @@ use ants_daemon::{bus, hub};
 use ants_proto::{Machine, PERMISSIONS_VERSION, Role, STREAM, UserId};
 
 use super::colony::{avatars, drift, harness_versions};
+#[cfg(unix)]
+use super::credentials::check_keeper_isolation;
 use super::credentials::{check_key, check_revocations, check_xkey};
 use super::server::{
     account_checks, acks, check_resolver, check_store_account, consumer_limit, consumers, storage_check,
@@ -118,7 +120,15 @@ async fn service_doctor_never_inspects_node_daemons_harnesses_or_trail_workers()
 /// manager; false where it has none.
 fn install_units(home: &Path, args: &[&str]) -> bool {
     let leaf = home.join("leaf.conf");
-    let mut all = vec!["--nats-server", "/bin/sh", "--no-daemon", "--nats-conf", leaf.to_str().unwrap()];
+    let mut all = vec![
+        "--nats-server",
+        "/bin/sh",
+        "--ants-server",
+        "/bin/sh",
+        "--no-daemon",
+        "--nats-conf",
+        leaf.to_str().unwrap(),
+    ];
     all.extend(args);
     install_units_as(home, &all)
 }

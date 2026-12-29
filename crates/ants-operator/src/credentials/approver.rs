@@ -45,7 +45,7 @@ impl Approver {
         Self::connect_with(url, &auth::approver_creds(dir, js_domain)?, dir, js_domain, listen).await
     }
 
-    /// [`Approver::connect`] with `ants signer`'s credentials, which also answer ants' reactions requests
+    /// [`Approver::connect`] with `ants signer`'s credentials, which also put the account holder's record
     /// ([`auth::signer_creds`]).
     pub async fn connect_signer(url: &str, dir: &Path, js_domain: Option<&JsDomain>, listen: Duration) -> Result<Self> {
         Self::connect_with(url, &auth::signer_creds(dir, js_domain)?, dir, js_domain, listen).await

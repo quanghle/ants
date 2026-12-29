@@ -1,16 +1,18 @@
 //! The services installed on the machine, and the webhooks' config file with its notification sinks.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hyper::StatusCode;
 
+use super::credentials::keeper_isolation_fix_for_config;
 use super::{Check, Connected, NETWORK_TIMEOUT, Setup, Status, same_file};
 use crate::notify;
 use crate::service::{Service, Services, State};
 use crate::webhook::{self, SecretSource};
 
-/// The daemon and HTTP service of the config file, the nats-server service of the leaf node configuration, and that of the
-/// local hub's configuration when there is no leaf node one, as scripts/install-units.sh installs them. A nats-server
+/// The daemon, HTTP and keeper services of the config file, the nats-server service of the leaf node configuration,
+/// and that of the local hub's configuration when there is no leaf node one, as scripts/install-units.sh installs
+/// them. A nats-server
 /// configuration `managed`, the `[nats_server]` config of the config file, is run by the daemon instead: its check
 /// follows the daemon service, and an ants-nats service running it too fails it.
 pub(super) fn check_services(setup: &Setup, services: &mut Services, managed: Option<&Path>) -> Vec<Check> {
@@ -32,20 +34,47 @@ pub(super) fn check_services(setup: &Setup, services: &mut Services, managed: Op
     // Only a machine with the webhooks' config file serves them.
     let webhook = ("webhook service", Service::Webhook, setup.webhooks.as_path(), "--webhook --webhook-config");
     let webhook = setup.webhooks.exists().then_some(webhook);
-    [Some(daemon), server, Some(nats), hub, other, webhook]
+    let keeper_creds = services
+        .unit(Service::Keeper)
+        .and_then(|unit| unit.flag("--creds").map(PathBuf::from))
+        .or_else(|| (hub.is_some() && crate::auth::holds_colony(&setup.team)).then(|| setup.team.join("keeper.creds")));
+    let keeper =
+        keeper_creds.as_deref().map(|creds| ("keeper service", Service::Keeper, creds, "--no-daemon --keeper"));
+    let mut checks: Vec<_> = [Some(daemon), server, Some(nats), hub, other, webhook, keeper]
         .into_iter()
         .flatten()
         .map(|(check, service, file, flag)| {
             if service == Service::Nats && managed.is_some_and(|m| same_file(m, file)) {
                 return check_managed(setup, services, check, file);
             }
-            let install = format!("scripts/install-units.sh {flag} {}", file.display());
+            let install = if service == Service::Keeper && crate::auth::holds_colony(&setup.team) {
+                keeper_isolation_fix_for_config(&setup.team, Some(&setup.config))
+            } else {
+                let no_tasks =
+                    service == Service::Keeper && crate::keeper::service_tasks(&setup.config).is_ok_and(|tasks| tasks);
+                let flag = if service == Service::Keeper { "--no-daemon --no-nats --keeper" } else { flag };
+                format!(
+                    "scripts/install-units.sh {flag} {}{}",
+                    file.display(),
+                    if no_tasks { " --no-tasks" } else { "" }
+                )
+            };
             let file_shown = file.display();
             if !file.exists() {
                 return Check::skip(check, format!("no {file_shown}"));
             }
             match services.state(service, file) {
                 State::Unsupported => Check::skip(check, "no service manager ants installs units for here"),
+                State::NotInstalled if service == Service::Keeper && crate::auth::holds_colony(&setup.team) => {
+                    Check::warn(
+                        check,
+                        format!(
+                            "none installed to run {file_shown}; run it as an OS user that cannot read {}",
+                            setup.team.display()
+                        ),
+                        vec![install],
+                    )
+                }
                 State::NotInstalled => Check::warn(check, format!("none installed to run {file_shown}"), vec![install]),
                 State::Other(unit) => {
                     Check::warn(check, format!("{} runs another file than {file_shown}", unit.display()), vec![install])
@@ -57,7 +86,33 @@ pub(super) fn check_services(setup: &Setup, services: &mut Services, managed: Op
                 State::Unknown(command, e) => Check::warn(check, format!("{command}: {e}"), vec![install]),
             }
         })
-        .collect()
+        .collect();
+    if let Some(unit) = services.unit(Service::Keeper) {
+        match crate::keeper::service_tasks(&setup.config) {
+            Ok(true) if !unit.args.iter().any(|arg| arg == "--no-tasks") => {
+                let path = unit.flag("--config").map(Path::new);
+                let owned = path.map_or(Ok(false), crate::keeper::service_tasks);
+                if !matches!(owned, Ok(true)) {
+                    let fix = format!(
+                        "set --config {} or --no-tasks on the standalone keeper; run exactly one task keeper",
+                        setup.config.display()
+                    );
+                    checks.push(Check::warn(
+                        "task keeper ownership",
+                        "ants-server serve owns task changes, but the standalone keeper unit does not name its config",
+                        vec![fix],
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => checks.push(Check::fail(
+                "task keeper ownership",
+                format!("{}: {error:#}", setup.config.display()),
+                vec![format!("correct [server] nats and creds in {}", setup.config.display())],
+            )),
+        }
+    }
+    checks
 }
 
 /// The check `check` of the nats-server running `conf` that `ants daemon` runs from the config file's `[nats_server]`:

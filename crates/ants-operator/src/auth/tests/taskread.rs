@@ -1,6 +1,6 @@
 //! Reads of the tasks asked of the keeper, against nats-server: each credential asks only on its own subject and hears
-//! only its own answers, and the keeper, with the signer's credentials, answers each on the subject of who asked, so a
-//! human's CLI and its web devices never hear each other's answers; and through `ants-client`, the signer's keeper
+//! only its own answers, and the keeper, with its own credentials, answers each on the subject of who asked, so a
+//! human's CLI and its web devices never hear each other's answers; and through `ants-client`, the keeper
 //! answers a human's milestone list, detail and removal preview on both, whose digest an apply then binds.
 
 use crate::credentials::issued::Kind as Issued;
@@ -237,8 +237,7 @@ fn read<T: std::fmt::Debug>(outcome: ants_client::client::milestones::ReadOutcom
 }
 
 #[tokio::test]
-async fn the_signer_s_keeper_answers_a_human_s_milestone_reads_on_the_cli_and_the_web_and_binds_an_apply_to_its_preview()
- {
+async fn the_keeper_answers_a_human_s_milestone_reads_on_the_cli_and_the_web_and_binds_an_apply_to_its_preview() {
     use ants_daemon::tasks::keeper;
     use ants_proto::{
         Link, ListMilestonesQuery, MergedPull, MilestoneOp, RemovalAction, RemovalTerms, RemovalWorkState, Requester,
@@ -252,7 +251,7 @@ async fn the_signer_s_keeper_answers_a_human_s_milestone_reads_on_the_cli_and_th
     let (a_client, a_js) = server.connect(&dev_a).await;
     super::tasks::with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone()))
         .await;
-    let serving = super::tasks::signer_keeper(&server).await;
+    let serving = super::tasks::task_keeper(&server).await;
 
     // dev-a, who leads the board's team, makes milestone "Now" holding a task whose pull request merged.
     let lead = Requester::Ant(dev_a.clone());

@@ -1,5 +1,5 @@
-//! `ants task`: create, show, list and change the tasks of the boards as a human, each change asked of the keeper in
-//! `ants signer` ([`crate::tasks::asker`]); which tasks are ready and why the others are not read from the task log
+//! `ants task`: create, show, list and change the tasks of the boards as a human, each change asked of
+//! `ants keeper` ([`crate::tasks::asker`]); which tasks are ready and why the others are not read from the task log
 //! with [`ants_proto::TaskSet`], the rule every reader shares. Nothing here starts an attempt: an ant's daemon starts
 //! the tasks due to it ([`ants_daemon::tasks::dispatch`]).
 

@@ -1,6 +1,6 @@
 //! Reactions to messages: each a [`ReactionEntry`] in [`crate::REACTIONS_BUCKET`], which no ant reads or writes, and an
 //! ant's [`ReactionsRequest`] on [`crate::subject::reactions`] or [`crate::subject::react`] (core NATS, not stored) to
-//! read them or change its own, which `ants signer` or a human's `ants webhook serve` answers ([`ReactionsReply`]).
+//! read them or change its own, which `ants keeper` or a human's `ants webhook serve` answers ([`ReactionsReply`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -75,8 +75,8 @@ impl Reacted {
 
 /// An ant's request for the reactions to message `message`, on [`subject::reactions`], or, with a `change`, to add or
 /// remove its own reaction to it, on [`subject::react`]: core NATS, not stored. Only humans read the reactions bucket,
-/// and no ant writes it, so a human's `ants webhook serve` or `ants signer` answers a request for the reactions, and
-/// only `ants signer`, whose credentials write any user's reactions, a change; each only after checking that the ant
+/// and no ant writes it, so a human's `ants webhook serve` or `ants keeper` answers a request for the reactions, and
+/// only `ants keeper`, whose credentials write any user's reactions, a change; each only after checking that the ant
 /// reads the message: its first copy in the stream is on a subject the ant's credentials read
 /// ([`subject::readable_by`]). The ant repeats the request with the same id while no answer arrives
 /// ([`REACTIONS_REPEAT`]); the answer goes to [`subject::reactions_reply`], which only the ant reads.
@@ -99,7 +99,7 @@ pub struct ReactionChange {
     pub reaction: Reaction,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove: bool,
-    /// The human the ant, its assistant, reacts for; the signer keeps it in the entry ([`ReactionEntry::on_behalf_of`]).
+    /// The human the ant, its assistant, reacts for; the keeper keeps it in the entry ([`ReactionEntry::on_behalf_of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<UserId>,
 }

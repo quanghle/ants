@@ -206,6 +206,7 @@ const CLI: &[(&str, Chat)] = &[
     ("enroll renew", Press(View::Credentials, Key::Char('a'), "approve")),
     ("enroll reject", Press(View::Credentials, Key::Char('r'), "reject")),
     ("signer", Exempt(SERVICE)),
+    ("keeper", Exempt(SERVICE)),
     ("login", Exempt("registers this device, before ants chat has credentials to connect with")),
     ("renew", Exempt(CREDENTIALS)),
     ("keys", Exempt(CREDENTIALS)),

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ants: the keeper (`ants keeper`), answering ants' task changes, team changes, trail saves and reactions requests,
+     and keeping the hub's buckets held in memory. It holds no account key: run it with the credentials of
+     `ants auth keeper`, ideally as a user that cannot read the auth directory (`ants doctor` checks "keeper key
+     isolation").
+     scripts/install-units.sh --keeper CREDS fills in the @...@ placeholders and installs it as
+     ~/Library/LaunchAgents/ants.keeper.plist. Until the hub answers, the keeper waits, retrying the connection.
+     KeepAlive starts it again after any exit, also a clean one on a SIGTERM launchd did not send, at most every
+     ThrottleInterval, and a replaced ants executable (an upgrade) exits with status 75 for it to start the new one;
+     only launchctl bootout gui/$(id -u)/ants.keeper stops it for good. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ants.keeper</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@ANTS@</string>
+		<string>keeper</string>
+		<string>--colony</string><!-- @IF_COLONY@ -->
+		<string>@COLONY@</string><!-- @IF_COLONY@ -->
+		<string>--creds</string>
+		<string>@CREDS@</string>
+		<string>--config</string>
+		<string>@KEEPER_CONFIG@</string>
+		@KEEPER_TASKS@
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>NO_COLOR</key>
+		<string>1</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>@LOGS@/keeper.log</string>
+	<key>StandardErrorPath</key>
+	<string>@LOGS@/keeper.log</string>
+</dict>
+</plist>

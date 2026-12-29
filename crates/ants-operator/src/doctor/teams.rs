@@ -1,7 +1,7 @@
 //! Teams: whether the team directory keeps its rules, each team has a lead, its own or one above it, each lead is live
 //! in the colony, every member is an ant
 //! of the bus or a team, each owner is a human and no team takes the name of an ant or a human; and whether `ants
-//! signer` answers each ant's team changes.
+//! keeper` answers each ant's team changes.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -131,8 +131,8 @@ pub(super) fn findings(
     checks
 }
 
-/// Whether `ants signer` answers each ant's team changes, which its MCP manage_team makes: asked as the ant, where its
-/// daemon connects, to change a team at stream sequence 0, which the signer answers without changing anything (as
+/// Whether `ants keeper` answers each ant's team changes, which its MCP manage_team makes: asked as the ant, where its
+/// daemon connects, to change a team at stream sequence 0, which the keeper answers without changing anything (as
 /// changed, when the directory is written at all, else as no such team). An ant without credentials, on an open
 /// server, asks no one: its daemon changes the teams itself.
 pub(super) async fn check_team_changes(ants: &[Ant], setup: &Setup, wait: Duration) -> Vec<Check> {
@@ -157,27 +157,27 @@ async fn check_ant_team_changes(ant: &Ant, setup: &Setup, wait: Duration) -> Che
         vec![TeamOp::ClearDescription],
         0,
     );
-    let signer = || {
+    let keeper = || {
         vec![
-            "ants signer on the machine holding the account key (scripts/install-units.sh --signer runs it as a \
-             service)"
+            "ants keeper with the credentials of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
+             as a service)"
                 .to_owned(),
         ]
     };
     match keeper::request_within(&client, &probe, wait).await {
         Ok(Some(TeamAdminOutcome::Refused { refusal: TeamRefusal::NoDirectory })) => Check::warn(
             check,
-            format!("ants signer answers, but the bus keeps no {TEAMS_BUCKET}: manage_team fails"),
+            format!("ants keeper answers, but the bus keeps no {TEAMS_BUCKET}: manage_team fails"),
             vec!["ants init".to_owned()],
         ),
         Ok(Some(TeamAdminOutcome::Refused {
             refusal: refusal @ (TeamRefusal::Expired | TeamRefusal::Unreadable { .. } | TeamRefusal::Invalid { .. }),
-        })) => Check::warn(check, format!("ants signer refuses the ant's team changes: {refusal}"), Vec::new()),
-        Ok(Some(_)) => Check::ok(check, "ants signer answers manage_team"),
+        })) => Check::warn(check, format!("ants keeper refuses the ant's team changes: {refusal}"), Vec::new()),
+        Ok(Some(_)) => Check::ok(check, "ants keeper answers manage_team"),
         Ok(None) => Check::warn(
             check,
             format!("nothing answers its team changes within {}s: manage_team fails", wait.as_secs()),
-            signer(),
+            keeper(),
         ),
         Err(e) => Check::skip(check, format!("asking as {}: {e:#}", ant.name)),
     }

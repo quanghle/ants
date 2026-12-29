@@ -204,8 +204,12 @@ fn a_unit_reads_back_the_arguments_input_and_environment_install_units_wrote() {
 fn install_writes_and_starts_a_missing_unit_and_starts_or_keeps_an_installed_one() {
     let home = ants_test_support::scratch_dir("service-install").canonicalize().unwrap();
     let config = home.join("a & b/config.toml");
-    let values =
-        Values { ants: "/bin/ants".into(), nats_server: "/bin/nats-server".into(), path: "/bin:/usr/bin".into() };
+    let values = Values {
+        ants: "/bin/ants".into(),
+        nats_server: "/bin/nats-server".into(),
+        path: "/bin:/usr/bin".into(),
+        keeper_config: None,
+    };
     let launchd = |print: &'static str| {
         fake(Manager::Launchd, &home, move |command| match command {
             "id -u" => ok("501\n"),
@@ -278,7 +282,12 @@ fn install_leaves_a_v017_unit_untouched_whether_running_or_stopped() {
         let old = home.join("ants");
         let node = home.join("ants-node");
         let service = home.join("ants-server");
-        let values = Values { ants: node.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+        let values = Values {
+            ants: node.clone(),
+            nats_server: "/bin/nats-server".into(),
+            path: "/bin".into(),
+            keeper_config: None,
+        };
         let (mut services, _) = fake(manager, &home, |_| ok("501\n"));
         let old_values = Values { ants: old.clone(), ..values };
         let units = match manager {
@@ -291,7 +300,12 @@ fn install_leaves_a_v017_unit_untouched_whether_running_or_stopped() {
         };
         assert!(matches!(services.install(Service::Daemon, &config, &old_values, false), Installed::New(..)));
         let original = std::fs::read_to_string(&unit).unwrap();
-        let values = Values { ants: node.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+        let values = Values {
+            ants: node.clone(),
+            nats_server: "/bin/nats-server".into(),
+            path: "/bin".into(),
+            keeper_config: None,
+        };
         for running in [false, true] {
             let (mut services, log) = fake(manager, &home, move |command| match command {
                 "id -u" => ok("501\n"),
@@ -322,7 +336,12 @@ fn install_leaves_a_v017_unit_untouched_whether_running_or_stopped() {
         assert!(same_program(&alias, &node));
         assert!(!same_program(&old, &node));
         let (mut services, _) = fake(manager, &home, |_| ok("501\n"));
-        let values = Values { ants: service.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+        let values = Values {
+            ants: service.clone(),
+            nats_server: "/bin/nats-server".into(),
+            path: "/bin".into(),
+            keeper_config: None,
+        };
         assert!(matches!(services.install(Service::Server, &config, &values, false), Installed::New(..)));
         assert_eq!(services.unit(Service::Server).unwrap().args[0], service.to_str().unwrap());
         let (mut services, _) = fake(manager, &home, |_| ok("501\n"));
@@ -331,7 +350,7 @@ fn install_leaves_a_v017_unit_untouched_whether_running_or_stopped() {
         let new_nats = home.join("nats-server");
         let old_values = Values { nats_server: old_nats.clone(), ..values };
         assert!(matches!(services.install(Service::Nats, &nats_conf, &old_values, false), Installed::New(..)));
-        let values = Values { ants: service, nats_server: new_nats.clone(), path: "/bin".into() };
+        let values = Values { ants: service, nats_server: new_nats.clone(), path: "/bin".into(), keeper_config: None };
         assert!(matches!(
             services.install(Service::Nats, &nats_conf, &values, false),
             Installed::Different { program: Some(program), expected, .. }
@@ -345,8 +364,12 @@ fn install_leaves_a_v017_unit_untouched_whether_running_or_stopped() {
 fn a_colonys_daemon_and_nats_server_are_units_of_their_own_beside_the_machines() {
     let home = ants_test_support::scratch_dir("service-colony").canonicalize().unwrap();
     let work = home.join(".ants/colonies/work/config.toml");
-    let values =
-        Values { ants: "/bin/ants".into(), nats_server: "/bin/nats-server".into(), path: "/bin:/usr/bin".into() };
+    let values = Values {
+        ants: "/bin/ants".into(),
+        nats_server: "/bin/nats-server".into(),
+        path: "/bin:/usr/bin".into(),
+        keeper_config: None,
+    };
     let launchd = |colony: Option<&str>| {
         let (services, log) = fake(Manager::Launchd, &home, |command| match command {
             "id -u" => ok("501\n"),
@@ -567,6 +590,77 @@ fn install_units_uses_the_node_and_service_binaries_for_their_roles() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn install_units_renders_an_isolated_keeper_without_nats_or_a_daemon() {
+    let home = ants_test_support::scratch_dir("service-isolated-keeper").canonicalize().unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install-units.sh");
+    let creds = home.join("keeper.creds");
+    std::fs::write(&creds, "").unwrap();
+    let launchd = std::env::consts::OS == "macos";
+    if !launchd && std::env::consts::OS != "linux" {
+        return;
+    }
+    let run = |args: &[&str], render: bool| {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.env("HOME", &home).env("PATH", "/usr/bin:/bin").arg(script);
+        if render {
+            cmd.args(["--out", home.join("units").to_str().unwrap()]);
+        }
+        cmd.args(["--ants-server", "/bin/sh"]).args(args).output().unwrap()
+    };
+    for args in [
+        vec!["--keeper-only", creds.to_str().unwrap(), "--no-tasks"],
+        vec!["--no-daemon", "--no-nats", "--keeper", creds.to_str().unwrap(), "--no-tasks"],
+    ] {
+        let out = run(&args, true);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let names: Vec<_> = std::fs::read_dir(home.join("units"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut expected = vec![if launchd { "ants.keeper.plist" } else { "ants-keeper.service" }.to_owned()];
+        if launchd {
+            expected.push("ants.logrotate.plist".to_owned());
+        }
+        expected.sort();
+        let mut names = names;
+        names.sort();
+        assert_eq!(names, expected);
+        let unit = std::fs::read_to_string(home.join("units").join(&expected[0])).unwrap();
+        assert!(unit.contains("--no-tasks") && !unit.contains("@IF_"), "{unit}");
+        assert!(!unit.contains("ants-nats") && !unit.contains("ants.nats"), "{unit}");
+        if launchd {
+            assert!(unit.contains(creds.to_str().unwrap()), "{unit}");
+        } else {
+            assert!(unit.contains(&format!("--creds \"{}\"", creds.display())), "{unit}");
+        }
+        std::fs::remove_dir_all(home.join("units")).unwrap();
+    }
+    let out = run(&["--keeper-only", home.join("missing.creds").to_str().unwrap()], false);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no keeper credentials"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["--no-nats", "--no-daemon"], true);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--no-nats needs"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["--keeper-only", creds.to_str().unwrap(), "--no-tasks", "--nats-conf", "/no/leaf.conf"], true);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--no-nats and --nats-conf"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn the_manual_commands_cover_both_managers() {
     assert_eq!(
@@ -612,4 +706,64 @@ fn every_long_running_unit_starts_its_program_again_after_any_exit() {
         let restart: Vec<_> = unit.lines().filter(|l| l.starts_with("Restart=")).collect();
         assert_eq!(restart, ["Restart=always"], "{name}");
     }
+}
+
+/// The keeper's unit runs `ants keeper` with its credentials, as install-units.sh --keeper writes it, and one of a
+/// colony named also names the colony, under a label and unit of its own.
+#[test]
+fn the_keeper_runs_with_its_credentials_and_a_colony_s_names_the_colony() {
+    let home = ants_test_support::scratch_dir("service-keeper").canonicalize().unwrap();
+    let creds = home.join(".config/ants/auth/keeper.creds");
+    let values = Values {
+        ants: "/bin/ants".into(),
+        nats_server: "/bin/nats-server".into(),
+        path: "/bin:/usr/bin".into(),
+        keeper_config: None,
+    };
+    let launchd = |colony: Option<&str>| {
+        let (services, _) = fake(Manager::Launchd, &home, |command| match command {
+            "id -u" => ok("501\n"),
+            c if c.starts_with("launchctl print") => failed("Could not find service"),
+            _ => ok(""),
+        });
+        services.colony(colony)
+    };
+    let plist = home.join("Library/LaunchAgents/ants.keeper.plist");
+    assert!(
+        matches!(launchd(None).install(Service::Keeper, &creds, &values, false), Installed::New(p, _) if p == plist)
+    );
+    let unit = launchd(None).unit(Service::Keeper).unwrap();
+    assert_eq!(&unit.args[..4], ["/bin/ants", "keeper", "--creds", creds.to_str().unwrap()]);
+    assert_eq!(unit.flag("--config"), Some(ants_daemon::config::default_path().unwrap().to_str().unwrap()));
+    assert!(matches!(launchd(None).state(Service::Keeper, &creds), State::Stopped(_)), "found as installed");
+
+    let plist = home.join("Library/LaunchAgents/ants.keeper.work.plist");
+    let installed = launchd(Some("work")).install(Service::Keeper, &creds, &values, false);
+    assert!(matches!(installed, Installed::New(p, _) if p == plist));
+    let text = std::fs::read_to_string(&plist).unwrap();
+    assert!(text.contains("<string>ants.keeper.work</string>") && !text.contains("@IF_"), "{text}");
+    let unit = launchd(Some("work")).unit(Service::Keeper).unwrap();
+    assert_eq!(&unit.args[..6], ["/bin/ants", "keeper", "--colony", "work", "--creds", creds.to_str().unwrap()]);
+    assert!(unit.flag("--config").is_some());
+
+    for colony in [None, Some("work")] {
+        let (services, _) = fake(Manager::Systemd, &home, |command| match command {
+            c if c.starts_with("systemctl --user is-active") => failed(""),
+            _ => ok(""),
+        });
+        let mut services = services.colony(colony);
+        assert!(matches!(services.install(Service::Keeper, &creds, &values, false), Installed::New(..)));
+        let name = colony.map_or_else(|| "ants-keeper".to_owned(), |c| format!("ants-keeper@{c}"));
+        let text = std::fs::read_to_string(home.join(format!(".config/systemd/user/{name}.service"))).unwrap();
+        assert!(!text.contains("@IF_") && text.matches("ExecStart=").count() == 1, "{text}");
+        let colony_arg = colony.map_or_default(|c| format!(" --colony \"{c}\""));
+        assert!(text.contains(&format!("keeper{colony_arg} --creds \"{}\"", creds.display())), "{text}");
+        let nats = colony.map_or_else(|| "ants-nats".to_owned(), |c| format!("ants-nats@{c}"));
+        assert!(text.contains(&format!("After={nats}.service")), "{text}");
+    }
+    assert_eq!(
+        manual_for(Service::Keeper, Action::Restart, Some("work")),
+        "macOS: launchctl kickstart -k gui/$(id -u)/ants.keeper.work, Linux: systemctl --user restart ants-keeper@work"
+    );
+    std::fs::remove_dir_all(&home).unwrap();
 }

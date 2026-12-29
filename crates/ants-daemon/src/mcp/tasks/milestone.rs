@@ -636,7 +636,7 @@ impl Hub {
                     Some(TaskOutcome::Refused { refusal }) => Err(refused(&refusal, false)),
                     Some(other) => Err(format!("unexpected keeper answer to a milestone change: {}", json(&other))),
                     None => Err(format!(
-                        "no keeper answered within {}s (the keeper runs in `ants signer`), so the change may not have \
+                        "no keeper answered within {}s (the keeper runs in `ants-server serve` or `ants-server keeper`), so the change may not have \
                          been made: milestone(action: \"list\") or \"show\" tells whether it was; while none \
                          answers, tell the thread's owner",
                         ants_proto::TASKADM_WAIT.as_secs()

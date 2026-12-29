@@ -1,4 +1,4 @@
-//! What ants and humans ask the keeper in `ants signer` ([`TaskRequest`]), and what is due to a daemon's ant or held
+//! What ants and humans ask `ants keeper` ([`TaskRequest`]), and what is due to a daemon's ant or held
 //! by it ([`TaskDue`], in [`TASK_QUEUE_BUCKET`]).
 
 use std::cmp::Ordering;
@@ -106,7 +106,7 @@ impl TaskOp {
 }
 
 /// An ant's or a human's request to change the tasks, on [`subject::taskadm`] (an ant's, an assistant's too) or
-/// [`subject::taskadm_human`]: core NATS, not stored. Only the keeper in `ants signer` answers, on
+/// [`subject::taskadm_human`]: core NATS, not stored. Only `ants keeper` answers, on
 /// [`subject::taskadm_reply`], which only the requester reads, and writes [`TASKS_BUCKET`] for it once it checked the
 /// change; when `last` is given, only while the task's last record is still at that stream sequence, else it answers
 /// [`TaskOutcome::Changed`]. The requester repeats the request with the same id while no answer arrives

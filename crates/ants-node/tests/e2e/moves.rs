@@ -1,6 +1,6 @@
-//! Ants moved between two machines, each with a daemon and host credentials of its own, beside `ants signer`: a move that
-//! fails leaves the ant served where it was, one goes on over a kill of either daemon at each of its steps, and an ant
-//! moves back to where it came from, also when that machine served no other.
+//! Ants moved between two machines, each with a daemon and host credentials of its own, beside `ants signer` and
+//! `ants keeper`: a move that fails leaves the ant served where it was, one goes on over a kill of either daemon at
+//! each of its steps, and an ant moves back to where it came from, also when that machine served no other.
 //!
 //! `ANTS_STRESS=N` then moves an ant N times away and back, the daemons killed at various moments of the steps.
 
@@ -43,6 +43,7 @@ pub fn ants_move_between_machines_and_back() {
     team.ok(&["auth", "user", "alice", "--human", "--admin", "--out", dir.join("alice.creds").to_str().unwrap()]);
     team.ok(&["init"]);
     let _signer = team.signer("");
+    let _keeper = team.keeper();
     let mut m1 = Machine::new(&team, "m1", &["dev-a", "dev-c"]);
     let mut m2 = Machine::new(&team, "m2", &["dev-b"]);
 
@@ -187,6 +188,15 @@ impl Team {
             .unwrap();
         *signer.extra.borrow_mut() = Some(child);
         signer
+    }
+
+    /// `ants keeper`, with its own credentials and no auth directory.
+    fn keeper(&self) -> Daemon {
+        let creds = self.dir.join("keeper.creds");
+        self.ok(&["auth", "keeper", "--out", creds.to_str().unwrap()]);
+        let mut keeper = self.ants(&["keeper"]);
+        keeper.env_remove("ANTS_AUTH_DIR").env("ANTS_CREDS", &creds).env("RUST_LOG", "info");
+        Daemon::spawn(&mut keeper, self.dir.join("keeper.log"))
     }
 
     /// Have `ant` answer, on `thread` or a new one: the thread.

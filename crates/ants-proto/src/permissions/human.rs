@@ -96,7 +96,7 @@ pub(super) fn team_rights(human: &UserId) -> [String; 4] {
 
 /// What a human's credentials need of the tasks: creating [`TASKS_BUCKET`], [`BOARDS_BUCKET`] and
 /// [`TASK_QUEUE_BUCKET`] and looking them up; putting the boards, by compare-and-set on each key; and asking the keeper
-/// in `ants signer` for a change of the tasks as a human ([`subject::taskadm_human`]), and for a read of the milestones
+/// in `ants keeper` for a change of the tasks as a human ([`subject::taskadm_human`]), and for a read of the milestones
 /// ([`subject::taskread_human`]), answered under `_PERSON` ([`subject::taskread_human_reply`]), which a human's web
 /// devices do not hear. Every user reads the three by
 /// direct gets naming no subject, batched to list a board; no consumer, as a human's JWT has little room left. Only
@@ -197,8 +197,8 @@ pub(super) fn notify_prefs_rights(human: &UserId) -> [String; 6] {
 /// reaction, singly and through the ordered consumers behind listing and watching them. An ant neither reads nor
 /// writes the bucket: subjects cannot tie a message id to the threads and channels whose messages it may read. It asks
 /// instead, only as itself, for the reactions to a message ([`subject::reactions`]), which a human's
-/// `ants webhook serve` or `ants signer` answers, and to add or remove its own ([`subject::react`]), which only
-/// `ants signer` does ([`Permissions::for_reactions_responder`]); each on the ant's own [`subject::reactions_reply`],
+/// `ants webhook serve` or `ants keeper` answers, and to add or remove its own ([`subject::react`]), which only
+/// `ants keeper` does ([`Permissions::for_reactions_responder`]); each on the ant's own [`subject::reactions_reply`],
 /// once it found the ant reads the message.
 pub(super) fn human_reaction_rights(human: &UserId) -> Vec<String> {
     let reactions = kv_stream(REACTIONS_BUCKET);

@@ -10,17 +10,13 @@
 //! ([`AntRequest::expires_at`]), and the signer answers each repeat of a request it decided the same way, renewing only the
 //! uplink credentials anew when they changed since.
 //!
-//! The signer answers ants' reactions requests as well ([`reactions::serve`]): an ant's credentials neither read nor
-//! write the reactions bucket, so the signer lists the reactions to a message for the ant, and adds or removes the
-//! ant's own, once it found the ant reads the message, and ants' trail saves ([`keeper::serve`]): an ant's credentials
-//! write no saved trail, whose key names no saver, so the signer saves a trail for the ant as its own, and replaces or
-//! removes only one the ant saved, and ants' team changes ([`teams::keeper::serve`]): no ant writes the team
-//! directory, one entry for every team, so the signer changes for a lead only the teams it manages. It also registers humans' devices after a GitHub sign-in, and
-//! renews the credentials such registrations granted (`crate::signing::registrar`), and answers the enrollment requests a
-//! machine's daemon sends carrying an admin's order to add or retire an ant there (`ordered`). Each time it connects,
-//! it records its machine as the one holding the account key ([`AccountHolder`]), for `ants chat` and `ants machines`
-//! elsewhere to name it. While connected, it creates the buckets held in memory again when a restart of
-//! nats-server dropped them, as no ant's daemon or web page may create a bucket.
+//! It also registers humans' devices after a GitHub sign-in, and renews the credentials such registrations granted
+//! (`crate::signing::registrar`), and answers the enrollment requests a machine's daemon sends carrying an admin's
+//! order to add or retire an ant there (`ordered`). Each time it connects, it records its machine as the one holding
+//! the account key ([`AccountHolder`]), for `ants chat` and `ants machines` elsewhere to name it. Taking a retired ant
+//! off its team, it writes the team directory with short-lived credentials of its own ([`crate::teams::keeper`]).
+//! Everything that needs no account key, ants' reactions, trail saves, team and task changes and the buckets held in
+//! memory, is the keeper's (`crate::keeper`).
 //!
 //! The signer trusts only what it can check itself: the request is signed by the manager's credentials of the team's
 //! account, and its template is read from the signer's own config file ([`config::signer_templates`]), never taken
@@ -29,19 +25,13 @@
 
 use ants_daemon::bus::{self, relayed};
 use std::collections::{BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use ants_daemon::colony;
 use ants_daemon::config;
-use ants_daemon::monitoring::metrics;
 use ants_daemon::profile::template::{AntTemplate, Request};
 use ants_daemon::records::direct_kv::DirectKv;
-use ants_daemon::records::reactions;
-use ants_daemon::teams;
-use ants_daemon::trail::keeper;
 use ants_proto::{
     ACCOUNT_HOLDER_KEY, ANTS_VERSION, AccountHolder, AntReply, AntRequest, ApprovalDecision, ApprovalRequest,
     ENROLL_REPEAT, EnrollLeaf, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall, UserId, Verdict,
@@ -60,22 +50,19 @@ use crate::node::{members, outbox};
 use crate::signing::registrar::{self, Registrar};
 
 mod asking;
-mod feedback;
 mod ordered;
 mod renewing;
 
 pub use asking::{Requester, Retired, ask, retire};
 
+/// How long the signer waits for the server taking a retired ant off its team.
+const TEAMS_WAIT: Duration = Duration::from_secs(10);
 /// Most requests of one manager waiting for a human at once; more are refused.
 const MAX_WAITING: usize = 3;
 /// How often the signer looks for the humans' decisions on the requests it asked them about.
 pub const TICK: Duration = Duration::from_secs(1);
 /// Least time a request must have left for a human to be asked about it.
 const LEAST_ASKING: Duration = Duration::from_secs(10);
-/// Every how many ticks the signer creates the buckets held in memory that a restart of nats-server dropped
-/// ([`ants_daemon::hub::IN_MEMORY`]): at [`TICK`], twice per heartbeat of a presence
-/// ([`ants_proto::PRESENCE_HEARTBEAT`]), so a web page's is stored again at its next heartbeat or the one after.
-const BUCKET_TICKS: u32 = 5;
 
 /// How `ants signer` runs.
 pub struct Options<'a> {
@@ -86,11 +73,8 @@ pub struct Options<'a> {
     pub approval_timeout: Duration,
     /// How long it stays connected with one set of the credentials it issues itself (`crate::credentials::approver::AUTO_RECONNECT`).
     pub reconnect: Duration,
-    /// How often it looks for decisions ([`TICK`]); every few ticks, it creates the buckets held in memory found
-    /// missing.
+    /// How often it looks for decisions ([`TICK`]).
     pub tick: Duration,
-    /// Serve health and human reply feedback metrics on this address, if given.
-    pub metrics: Option<SocketAddr>,
 }
 
 /// What the signer did with a request.
@@ -161,8 +145,8 @@ struct Waiting {
 }
 
 /// `ants signer`: answer the ant requests of manager ants ([`AntRequest`]) over the server at `url`, signing with the
-/// account key in the auth directory `dir`, ants' reactions requests ([`reactions::serve`]), trail saves
-/// ([`keeper::serve`]) and team changes ([`teams::keeper::serve`]), until `stop` completes. Each run connects afresh every
+/// account key in the auth directory `dir`, humans' registrations, renewals and admin orders' enrollments, until
+/// `stop` completes. Each run connects afresh every
 /// [`Options::reconnect`], with credentials it issues itself, and reads the revocations again; the templates are read
 /// for each request. Calls `report` with what it did with each request.
 pub async fn serve(
@@ -173,12 +157,6 @@ pub async fn serve(
     mut report: impl FnMut(&AntRequest, &Event),
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    let (_metrics, feedback) = if let Some(addr) = options.metrics {
-        let feedback = Arc::new(feedback::Feedback::default());
-        (Some(metrics::start(addr, feedback.clone()).await?), Some(feedback))
-    } else {
-        (None, None)
-    };
     let mut signer =
         Signer { url, dir, options, answered: HashMap::new(), renewals: HashMap::new(), waiting: Vec::new() };
     let mut registrar = Registrar::new(url, dir, options.config, js_domain, options.approval_timeout, registrar::print);
@@ -188,15 +166,12 @@ pub async fn serve(
     tokio::pin!(stop);
     loop {
         let approver = Approver::connect_signer(url, dir, js_domain, crate::credentials::approver::LISTEN).await?;
-        let _feedback = feedback.as_ref().map(|feedback| feedback.start(&approver));
         record_holder(&approver, js_domain, &holder).await;
         let mut requests = relayed::subscribe(&approver.client, subject::ALL_ANT_REQUESTS).await?;
         let mut logins = relayed::subscribe(&approver.client, subject::ALL_LOGIN_REQUESTS).await?;
         let mut renewals = relayed::subscribe(&approver.client, subject::ALL_RENEW_REQUESTS).await?;
         let mut registrations = relayed::subscribe(&approver.client, subject::REGISTRATION_API).await?;
         let mut enrollments = relayed::subscribe(&approver.client, subject::ALL_ENROLL_REQUESTS).await?;
-        let _services = signer_services(&approver, js_domain).await?;
-        let _buckets = AbortOnDrop(tokio::spawn(keep_in_memory(approver.hub().clone(), options.tick * BUCKET_TICKS)));
         approver.client.flush().await?;
         let until = tokio::time::sleep(options.reconnect);
         let mut ticks = tokio::time::interval(options.tick);
@@ -236,32 +211,6 @@ pub async fn serve(
             }
         }
     }
-}
-
-async fn signer_services(approver: &Approver, js_domain: Option<&JsDomain>) -> Result<Vec<AbortOnDrop>> {
-    let client = approver.client.clone();
-    let hub = approver.hub().clone();
-    let answering =
-        reactions::serve(client.clone(), hub.clone(), js_domain.cloned(), reactions::Answering::ListsAndChanges);
-    let keeping = keeper::serve(client.clone(), hub.clone(), js_domain.cloned());
-    let teams = teams::keeper::serve(client, hub, js_domain.cloned());
-    Ok(vec![
-        AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = answering.await {
-                tracing::warn!("answering reactions requests until the next reconnect: {e:#}");
-            }
-        })),
-        AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = keeping.await {
-                tracing::warn!("answering trail saves until the next reconnect: {e:#}");
-            }
-        })),
-        AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = teams.await {
-                tracing::warn!("answering team changes until the next reconnect: {e:#}");
-            }
-        })),
-    ])
 }
 
 async fn registration_relay(
@@ -337,20 +286,6 @@ async fn record_holder(approver: &Approver, js_domain: Option<&JsDomain>, holder
             error = format!("{e:#}"),
             "recording where the account key is failed; `ants init` creates the {MACHINES_BUCKET} bucket"
         );
-    }
-}
-
-/// Create the buckets held in memory that are missing ([`ants_daemon::hub::ensure_in_memory`]) now and again every
-/// `every`, for the heartbeats of daemons and web pages, whose credentials create no bucket, to be stored again after a
-/// restart of nats-server. Its own task, so that a hub slow to answer holds up no request.
-async fn keep_in_memory(hub: async_nats::jetstream::Context, every: Duration) {
-    let mut ticks = tokio::time::interval(every);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticks.tick().await;
-        if let Err(e) = Box::pin(ants_daemon::hub::ensure_in_memory(&hub)).await {
-            tracing::debug!(error = format!("{e:#}"), "creating the buckets held in memory");
-        }
     }
 }
 
@@ -580,7 +515,7 @@ impl Signer<'_> {
         }
         report(request, &Event::Retired { revoked: revoked.len(), push_error: push_error.clone() });
         let left = async {
-            leave_team(approver, name).await?;
+            leave_team(approver, self.url, name).await?;
             let Some(leaf) = &request.leaf else { return Ok(None) };
             ordered::drop_from_leaf(approver, &leaf.jwt, &leaf.machine, name, ants_proto::LeafRole::Ant).await
         };
@@ -788,13 +723,22 @@ pub(crate) fn live(dir: &Path) -> Result<Vec<issued::Issued>> {
     Ok(issued.into_iter().filter(|i| !revoked.contains(&i.key) && i.expires_at.is_none_or(|exp| exp > now)).collect())
 }
 
-/// Take `ant`, its keys revoked, off its team ([`crate::teams::drop_ant`]). Fails when it holds a live key, as when it
-/// was added again and the request to retire it is heard again: it keeps its team and its leaf node.
-async fn leave_team(approver: &Approver, ant: &UserId) -> Result<()> {
+/// Take `ant`, its keys revoked, off its team ([`crate::teams::drop_ant`]), connected to the server at `url` with
+/// short-lived credentials writing the team directory ([`crate::teams::keeper`]), which the signer's own lack. Fails
+/// when it holds a live key, as when it was added again and the request to retire it is heard again: it keeps its team
+/// and its leaf node.
+async fn leave_team(approver: &Approver, url: &str, ant: &UserId) -> Result<()> {
     if let Some(other) = live(&approver.dir)?.iter().find(|i| i.name == ant.as_str()) {
         bail!("{ant} holds a live key issued since ({})", other.key);
     }
-    if let Some(line) = crate::teams::drop_ant_or_say(approver.hub(), approver.js_domain(), ant).await {
+    let left = match crate::teams::keeper(url, approver.js_domain(), &approver.dir, TEAMS_WAIT).await {
+        Ok(teams) => crate::teams::drop_ant_or_say(&teams, approver.js_domain(), ant).await,
+        Err(e) => Some(format!(
+            "taking {ant} off its team failed ({e:#}): `ants team remove TEAM {ant}` does it (`ants team list` shows \
+             the teams)"
+        )),
+    };
+    if let Some(line) = left {
         tracing::info!(%ant, "{line}");
     }
     Ok(())
@@ -866,6 +810,7 @@ async fn answer(approver: &Approver, reply: &AntReply) -> Result<()> {
 mod tests {
     use std::future::pending;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use ants_daemon::bus;
     use ants_proto::Role;
@@ -930,6 +875,44 @@ mod tests {
         assert!(live(&team).unwrap().is_empty());
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Retirement takes an ant off its team with short-lived credentials even though the signer's own credentials
+    /// only read the directory; another retirement finds no team to change.
+    #[tokio::test]
+    async fn retirement_takes_an_ant_off_its_team_with_short_lived_keeper_credentials() {
+        let Some(server) = Server::start() else { return };
+        let team = server.dir().join("auth");
+        let (_, js) = server.connect_as(&ants_test_support::human(), Role::Human).await;
+        crate::test_support::put_team(&js, "crew").await;
+        let kv = ants_daemon::teams::open(&js, None).await.unwrap();
+        let (mut directory, last) = ants_daemon::teams::read_checked(&kv).await.unwrap();
+        let ant = p("dev-a");
+        let stays = p("dev-b");
+        directory.add(&p("crew"), &ant).unwrap();
+        directory.add(&p("crew"), &stays).unwrap();
+        assert!(ants_daemon::teams::write(&kv, &directory, last).await.unwrap());
+
+        let approver = Approver::connect_signer(&server.url, &team, None, REPEAT).await.unwrap();
+        let signer_kv = ants_daemon::teams::open(approver.hub(), None).await.unwrap();
+        assert!(ants_daemon::teams::read_checked(&signer_kv).await.is_ok());
+        let mut denied = directory.clone();
+        denied.add(&p("crew"), &p("dev-c")).unwrap();
+        let write = tokio::time::timeout(
+            WAIT,
+            signer_kv.put(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&denied).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(write.is_err(), "the signer's own credentials cannot write the team directory");
+        assert_eq!(ants_daemon::teams::read_checked(&kv).await.unwrap().0, directory);
+
+        leave_team(&approver, &server.url, &ant).await.unwrap();
+        let (directory, last) = ants_daemon::teams::read_checked(&kv).await.unwrap();
+        assert!(directory.holder(&ant).is_none(), "the short-lived credentials removed dev-a");
+        assert_eq!(directory.team(&p("crew")).unwrap().members, [stays]);
+        leave_team(&approver, &server.url, &ant).await.unwrap();
+        assert_eq!(ants_daemon::teams::read_checked(&kv).await.unwrap().1, last, "no second change");
     }
 
     /// The signer renews the credentials of an added ant for the template's ttl while its config lists the manager,
@@ -1022,7 +1005,7 @@ mod tests {
     /// with what the signer did.
     async fn signing<T>(server: &Server, config: &Path, asking: impl Future<Output = T>) -> (T, Vec<(UserId, Event)>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let options = Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT, metrics: None };
+        let options = Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
         let report = move |r: &AntRequest, e: &Event| drop(tx.send((r.name.clone(), e.clone())));
         let team = server.dir().join("auth");
         let serving = Box::pin(serve(&server.url, &team, None, &options, report, pending()));
@@ -1152,68 +1135,51 @@ mod tests {
         assert!(denied(as_human.put(ACCOUNT_HOLDER_KEY, b"{}".to_vec())).await, "a human only reads it");
     }
 
-    /// The buckets held in memory, which a restart of nats-server drops, the signer creates again: a web page, whose
-    /// credentials create no bucket, has its presence stored once the server is back, and daemons their colony
-    /// entries.
+    /// The signer, holding the account key, answers none of what the keeper does: no reactions request, trail save,
+    /// team change or task change, and creates no bucket held in memory.
     #[tokio::test]
-    async fn the_signer_creates_the_buckets_a_restart_of_the_server_dropped() {
-        use ants_proto::{Following, PRESENCE_BUCKET, presence_key};
-        let Some(mut server) = Server::start_restartable() else { return };
-        let config = server.dir().join("config.toml");
-        std::fs::write(&config, "").unwrap();
-        let alice = p("alice");
-        let (mut page, device) = crate::test_support::presence::page(&server, &alice).await;
-        page.set_timeout(crate::test_support::ACROSS_RESTARTS);
-        let subject = format!("$KV.{PRESENCE_BUCKET}.{}", presence_key(&alice, &device, Following::Inbox));
-        let put = async || match page.publish(subject.clone(), "{}".into()).await {
-            Ok(ack) => ack.await.is_ok(),
-            Err(_) => false,
+    async fn the_signer_answers_no_reactions_trail_team_or_task_request() {
+        use ants_proto::{
+            Envelope, ReactionChange, ReactionsRequest, SaveTrailRequest, TaskChange, TaskOp, TaskRequest,
+            TeamAdminRequest, TeamOp, TrailChange,
         };
-        assert!(!put().await, "no bucket, and a page creates none");
-
-        let options =
-            Options { config: &config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT, metrics: None };
-        let (url, team) = (server.url.clone(), server.dir().join("auth"));
-        let serving = Box::pin(serve(&url, &team, None, &options, |_, _| {}, pending()));
-        let check = async {
-            crate::test_support::eventually("the page's presence stored", put).await;
-            server.stop();
-            server.start_again();
-            let restarted = "the page's presence stored after the restart";
-            ants_test_support::eventually_within(WAIT, restarted, put).await;
-            let (_, h_js) = server.connect_as(&alice, Role::Human).await;
-            let colony = h_js.get_key_value(ants_proto::COLONY_BUCKET).await;
-            assert!(colony.is_ok(), "the colony bucket is back: {:?}", colony.err());
-        };
-        tokio::select! {
-            r = serving => panic!("the signer stopped: {r:?}"),
-            () = check => {}
-        }
-    }
-
-    #[tokio::test]
-    async fn the_signer_changes_and_lists_the_reactions_of_ants_to_the_messages_they_read() {
-        use ants_proto::{Envelope, ReactionChange, ReactionsOutcome, ReactionsRequest};
         let Some(server) = Server::start() else { return };
         let config = templates(&server, 1);
         let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
         let (_, h_js) = server.connect_as(&human, Role::Human).await;
         bus::ensure_stream(&h_js).await.unwrap();
         h_js.create_stream(ants_daemon::hub::reactions_config()).await.unwrap();
+        h_js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
         let to_a = Envelope::new(human, dev_a.clone(), "for dev-a");
         bus::publish(&h_js, &to_a).await.unwrap();
         let (a_client, _) = server.connect_as(&dev_a, Role::Ant).await;
+        let wait = Duration::from_secs(2);
 
-        let change = ReactionChange::new("eyes".parse().unwrap(), false);
-        let (outcomes, _) = signing(&server, &config, async {
-            let changed =
-                reactions::request(&a_client, &ReactionsRequest::change(dev_a.clone(), to_a.id, change)).await;
-            (changed.unwrap(), reactions::ask(&a_client, &dev_a, to_a.id).await.unwrap())
+        let (answers, _) = signing(&server, &config, async {
+            let change = ReactionChange::new("eyes".parse().unwrap(), false);
+            let reaction = ReactionsRequest::change(dev_a.clone(), to_a.id, change);
+            let reaction = ants_daemon::records::reactions::request_within(&a_client, &reaction, wait).await;
+            let team = TeamAdminRequest::new(dev_a.clone(), p("no-team"), vec![TeamOp::ClearDescription], 0);
+            let team = ants_daemon::teams::keeper::request_within(&a_client, &team, wait).await;
+            let trail = TrailChange::Remove { name: "no-trail".parse().unwrap(), last: 0 };
+            let trail = SaveTrailRequest::new(dev_a.clone(), trail);
+            let trail = ants_daemon::trail::keeper::request_within(&a_client, &trail, wait).await;
+            let op = TaskOp::Change {
+                task: "none-1".parse().unwrap(),
+                change: TaskChange::Noted { note: "a note".to_owned() },
+            };
+            let task = TaskRequest::new(&ants_proto::Requester::Ant(dev_a.clone()), op);
+            let task = ants_daemon::tasks::keeper::request_within(&a_client, &task, wait).await;
+            (
+                reaction.ok().flatten().is_none(),
+                team.ok().flatten().is_none(),
+                trail.ok().flatten().is_none(),
+                task.ok().flatten().is_none(),
+            )
         })
         .await;
-        assert_eq!(outcomes.0, Some(ReactionsOutcome::Applied { changed: true }));
-        let reacted = ants_proto::Reacted::new("eyes".parse().unwrap(), vec![dev_a]);
-        assert_eq!(outcomes.1, Some(ReactionsOutcome::Listed { reactions: vec![reacted] }));
+        assert_eq!(answers, (true, true, true, true), "no answer to a reaction, team, trail or task request");
+        assert!(h_js.get_key_value(ants_proto::COLONY_BUCKET).await.is_err(), "no bucket held in memory made");
     }
 
     #[tokio::test]

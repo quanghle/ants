@@ -4,7 +4,7 @@
 //! ant is named, and a message to a team goes to its lead ([`Envelope::team`]): its own, else the lead of the nearest
 //! team above it that has one ([`TeamDirectory::lead_of`]).
 //!
-//! Humans write the directory by compare-and-set; ants read it, and change it only through `ants signer`
+//! Humans write the directory by compare-and-set; ants read it, and change it only through `ants keeper`
 //! ([`TeamAdminRequest`]), within what a lead may change of the teams it manages ([`TeamDirectory::apply_for_ant`]).
 
 use std::collections::{BTreeSet, HashMap};

@@ -41,7 +41,7 @@ mod trust;
 
 pub(super) use trust::{UntrustedAttempt, WriterTrust};
 
-/// Where the task tools read the tasks and ask for their changes: the keeper in `ants signer` for a daemon with
+/// Where the task tools read the tasks and ask for their changes: `ants keeper` for a daemon with
 /// credentials, else the daemon's own keeper, opened at the first change asked and shared with its dispatcher
 /// ([`Keeping`]).
 #[derive(Clone)]
@@ -84,9 +84,9 @@ impl TaskAccess {
         Self { questions: Some(reads), ..self }
     }
 
-    /// Reading `stores` and asking `ants signer` on `client`.
-    pub fn signer(stores: Stores, client: async_nats::Client) -> Self {
-        Self::new(stores, Keeping::signer(client))
+    /// Reading `stores` and asking `ants keeper` on `client`.
+    pub fn keeper(stores: Stores, client: async_nats::Client) -> Self {
+        Self::new(stores, Keeping::keeper(client))
     }
 
     /// Reading `stores` and keeping the log of `js` itself, as a daemon without credentials does.

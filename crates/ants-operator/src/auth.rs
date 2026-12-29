@@ -38,6 +38,8 @@ pub(crate) use self::files::xseed;
 pub use self::files::{creds_jwt, read_creds, read_seed, replace_creds, write_creds, write_seed};
 pub use self::files::{replace_secret, seed, write_secret};
 pub(crate) use self::issuing::device_key;
+#[cfg(test)]
+pub(crate) use self::issuing::issue_keeper_with;
 pub use self::issuing::{
     Issue, Registered, issue_builtin, issue_channel_manager, issue_host, issue_keeper, sign_added, sign_builtin,
     sign_channel_manager, sign_host, sign_keeper, sign_ordered, sign_server, sign_user, sign_with,

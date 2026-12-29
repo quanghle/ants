@@ -1,6 +1,6 @@
-//! What an ant asks of `ants signer` to change the teams it manages ([`TeamAdminRequest`]): the directory is one entry
+//! What an ant asks of `ants-server keeper` to change the teams it manages ([`TeamAdminRequest`]): the directory is one entry
 //! for every team, so no subject ties a change to a team, and ant credentials write nothing of [`TEAMS_BUCKET`]; the
-//! signer writes for the ant, on the subject naming it, only what the ant may ([`TeamDirectory::apply_for_ant`]).
+//! keeper writes for the ant, on the subject naming it, only what the ant may ([`TeamDirectory::apply_for_ant`]).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -96,11 +96,11 @@ impl TeamOp {
     }
 }
 
-/// An ant's request to change a team it manages, on [`subject::teamadm`]: core NATS, not stored. Only `ants signer`
+/// An ant's request to change a team it manages, on [`subject::teamadm`]: core NATS, not stored. Only `ants-server keeper`
 /// answers, on [`subject::teamadm_reply`], which only the ant reads, and writes [`TEAMS_BUCKET`] for the ant only when
 /// the directory is still the one the ant read (at stream sequence `last`), else answers
 /// [`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives
-/// ([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer. The public service also takes this type
+/// ([`TEAMADM_REPEAT`]); the keeper answers a repeat with its first answer. The public service also takes this type
 /// from a human's device, including the owner and repair operations ants cannot perform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TeamAdminRequest {

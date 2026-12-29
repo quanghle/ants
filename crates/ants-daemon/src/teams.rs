@@ -1,4 +1,4 @@
-//! The team directory as daemons, `ants signer` and the CLI read and write it: the one entry of [`TEAMS_BUCKET`],
+//! The team directory as daemons, `ants keeper` and the CLI read and write it: the one entry of [`TEAMS_BUCKET`],
 //! read by direct gets naming no subject past a message a stream relayed onto its key, and written by compare-and-set
 //! on the stream sequence of the key's last message. Who changed it tells observers what it changed, on its own status
 //! ([`tell`]).

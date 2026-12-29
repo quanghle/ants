@@ -5,6 +5,7 @@
 pub(crate) mod colony;
 pub(crate) mod github;
 pub(crate) mod hostile;
+pub(crate) mod keeper;
 pub(crate) mod live;
 pub(crate) mod orders;
 pub(crate) mod presence;
@@ -25,6 +26,7 @@ pub(crate) use ants_test_support::eventually;
 use anyhow::Result;
 use async_nats::{Client, Event, jetstream};
 use chrono::{DateTime, Utc};
+pub(crate) use keeper::Keeper;
 use tokio::sync::mpsc;
 
 use crate::auth::{Issue, SERVER_CONF, init, issue_leaf, members};

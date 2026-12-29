@@ -1,4 +1,5 @@
-//! Fixtures of admin orders: the host connection of a machine, and `ants signer` answering orders.
+//! Fixtures of admin orders: the host connection of a machine, `ants signer` answering orders, and `ants keeper` beside
+//! it.
 
 use std::time::Duration;
 
@@ -109,7 +110,6 @@ pub(crate) async fn with_signer_at<T>(
         approval_timeout: SIGNED,
         reconnect: SIGNED * 3,
         tick: Duration::from_millis(200),
-        metrics: None,
     };
     let team = dir.join("auth");
     let serving = crate::signing::signer::serve(url, &team, js_domain, &options, |_, _| {}, std::future::pending());

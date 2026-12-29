@@ -1,7 +1,8 @@
 //! `ants setup`: bring up ants on a single machine, step by step, each step left alone when already done: the
 //! harness of a new config file ([`pick`]), a local nats-server with JetStream and its service ([`nats`]), the hub's
 //! stream and buckets (`ants init`), the config file with the messenger and optionally one ant ([`config`]), the
-//! harness check, the machine's host credentials, the daemon service, the shell completions, and last `ants doctor`.
+//! harness check, the machine's host credentials, the daemon and keeper services, the shell completions, and last
+//! `ants doctor`.
 //! It never overwrites a file: one already there is reported and kept.
 //!
 //! The daemon is the nats-server's only owner when the config file names `[nats_server]`; `--managed-nats` also adds
@@ -128,6 +129,8 @@ struct Paths {
     leaf_conf: PathBuf,
     /// The configuration of the local nats-server set up otherwise.
     nats_conf: PathBuf,
+    /// The auth directory, holding the account keys on the machine that holds them.
+    auth: PathBuf,
 }
 
 /// What the steps share: the report they add to, the flags, the server, the machine's services and the paths.
@@ -197,8 +200,9 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
         None => ants_daemon::config::default_path()?,
     };
     let leaf_conf = crate::node::leaf::default_path()?;
-    let nats_conf = auth::default_dir()?.with_file_name("nats.conf");
-    let paths = Paths { home, config, leaf_conf, nats_conf };
+    let auth = auth::default_dir()?;
+    let nats_conf = auth.with_file_name("nats.conf");
+    let paths = Paths { home, config, leaf_conf, nats_conf, auth };
     let human = args.human.clone().or_else(|| connection.human.cloned()).or_else(login_name).context(
         "no default human: name one with --human NAME (lowercase letters, digits and '-'), as the login name is no \
          user name",
@@ -259,6 +263,11 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
         }
         steps.init(listen.as_deref(), true).await;
     }
+    if std::env::current_exe()
+        .is_ok_and(|exe| exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ants-server")))
+    {
+        steps.keeper_service(listen.is_some() && !paths.leaf_conf.exists());
+    }
     steps.shell_completions();
 
     if args.dry_run {
@@ -275,6 +284,54 @@ impl Steps<'_> {
         self.values_for(&std::env::current_exe()?, false)
     }
 
+    /// Issue keeper credentials on a hub holding account keys and install their keyless service.
+    fn keeper_service(&mut self, local_hub: bool) {
+        let step = "keeper service";
+        let dir = &self.paths.auth;
+        if !local_hub {
+            return self.report.step(
+                Mark::Skip,
+                step,
+                "no local hub: issue keeper credentials where the account keys are, then run \
+                 scripts/install-units.sh --keeper-only CREDS",
+            );
+        }
+        if !auth::holds_colony(dir) {
+            return self.report.step(
+                Mark::Skip,
+                step,
+                format!(
+                    "no account keys in {}: issue keeper credentials on the machine holding them, then \
+                     scripts/install-units.sh --keeper-only CREDS",
+                    dir.display()
+                ),
+            );
+        }
+        let creds = dir.join("keeper.creds");
+        if self.args.no_services {
+            return self.report.step(
+                Mark::Skip,
+                step,
+                format!("--no-services; run it: ants-server --creds {} keeper", creds.display()),
+            );
+        }
+        if !creds.exists() {
+            if self.args.dry_run {
+                self.report.step(Mark::Done, "keeper credentials", format!("issue {}", creds.display()));
+            } else if let Err(error) = auth::issue_keeper(dir, self.connection.js_domain, &creds) {
+                return self.report.step(Mark::Fail, "keeper credentials", format!("{error:#}"));
+            } else {
+                self.report.step(Mark::Done, "keeper credentials", creds.display());
+            }
+        }
+        let values = match self.values() {
+            Ok(values) => values,
+            Err(error) => return self.report.step(Mark::Fail, step, format!("{error:#}")),
+        };
+        let installed = self.services.install(Service::Keeper, &creds, &values, self.args.dry_run);
+        self.installed(step, installed, Service::Keeper, None);
+    }
+
     fn values_for(&self, exe: &Path, daemon: bool) -> Result<Values> {
         let nats_server = match &self.args.nats_server {
             Some(path) => std::path::absolute(path)?,
@@ -286,7 +343,7 @@ impl Steps<'_> {
         } else {
             exe.to_owned()
         };
-        Ok(Values { ants, nats_server, path })
+        Ok(Values { ants, nats_server, path, keeper_config: Some(self.paths.config.clone()) })
     }
 
     fn server_service(&mut self, exe: &Path) -> bool {
@@ -573,17 +630,27 @@ impl Steps<'_> {
 
     /// Report what [`Services::install`] did; returns whether it started the service.
     fn installed(&mut self, step: &str, installed: Installed, service: Service, expected: Option<&Path>) -> bool {
+        let isolation = if service == Service::Keeper {
+            "; ants doctor warns when this user can read the account keys: run the keeper as an OS user that cannot \
+             read them (scripts/install-units.sh --keeper-only CREDS)"
+        } else {
+            ""
+        };
         match installed {
             Installed::New(unit, command) => {
-                self.report.step(Mark::Done, step, format!("installed {} and started it ({command})", unit.display()));
+                self.report.step(
+                    Mark::Done,
+                    step,
+                    format!("installed {} and started it ({command}){isolation}", unit.display()),
+                );
                 true
             }
             Installed::Started(command) => {
-                self.report.step(Mark::Done, step, format!("installed already, started: {command}"));
+                self.report.step(Mark::Done, step, format!("installed already, started: {command}{isolation}"));
                 true
             }
             Installed::Running => {
-                self.report.step(Mark::Exists, step, "installed and running");
+                self.report.step(Mark::Exists, step, format!("installed and running{isolation}"));
                 false
             }
             Installed::Other(unit) => {
@@ -627,6 +694,9 @@ impl Steps<'_> {
     }
 
     fn switch_command(&self, service: Service, expected: Option<&Path>) -> String {
+        if service == Service::Keeper {
+            return "scripts/install-units.sh --keeper-only CREDS".to_owned();
+        }
         use std::fmt::Write as _;
         let binary = match service {
             Service::Daemon => expected.map_or_else(|| "ants-node".to_owned(), service::shell_path),
@@ -892,7 +962,41 @@ mod tests {
             config: home.join("config.toml"),
             leaf_conf: home.join("leaf.conf"),
             nats_conf: home.join("nats.conf"),
+            auth: home.join("auth"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_hub_s_setup_issues_the_keeper_s_credentials_and_installs_its_service() {
+        let home = ants_test_support::scratch_dir("setup-keeper").canonicalize().unwrap();
+        let paths = paths(&home);
+        let args = SetupArgs { managed_nats: false, ..managed_args(Some("/bin/nats-server")) };
+        let mut steps = steps(&args, &paths);
+        steps.keeper_service(true);
+        assert!(steps.report.lines.iter().any(|line| line.contains("scripts/install-units.sh --keeper-only CREDS")));
+        assert!(!paths.auth.exists());
+        auth::init(&paths.auth).unwrap();
+        steps.services = Services::answering(&home, |command| service::Ran {
+            ok: command == "id -u" || !command.starts_with("launchctl print") && !command.contains("is-active"),
+            stdout: if command == "id -u" { "501\n".to_owned() } else { String::new() },
+            stderr: String::new(),
+        });
+        steps.keeper_service(false);
+        assert!(!paths.auth.join("keeper.creds").exists());
+        assert!(steps.report.lines.iter().any(|line| line.contains("scripts/install-units.sh --keeper-only CREDS")));
+        steps.keeper_service(true);
+        let creds = paths.auth.join("keeper.creds");
+        assert_eq!(ants_daemon::secrets::creds::check(&creds).unwrap().kind, ants_daemon::secrets::creds::Kind::Keeper);
+        let unit = steps.services.unit(Service::Keeper).unwrap();
+        assert_eq!(unit.flag("--creds"), Some(creds.to_str().unwrap()));
+        assert_eq!(unit.args.get(1).map(String::as_str), Some("keeper"));
+        assert!(steps.report.lines.iter().any(|line| line.contains("scripts/install-units.sh --keeper-only CREDS")));
+        let issued = std::fs::read(&creds).unwrap();
+        steps.keeper_service(true);
+        assert_eq!(std::fs::read(&creds).unwrap(), issued);
+        assert_eq!(steps.report.failed, 0);
+        ants_test_support::remove_scratch(&home);
     }
 
     /// The steps of a setup with `args` on `paths`, at the default server, nothing reported yet.
@@ -1213,6 +1317,22 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn an_existing_keeper_unit_names_its_isolated_install_command() {
+        let dir = ants_test_support::scratch_dir("setup-keeper-other");
+        let paths = paths(&dir);
+        let args = managed_args(None);
+        let mut steps = steps(&args, &paths);
+        let expected = dir.join("ants-server");
+        let mismatch = Installed::Different { unit: dir.join("unit"), program: None, expected: expected.clone() };
+        assert!(!steps.installed("keeper", mismatch, Service::Keeper, Some(&expected)));
+        assert!(!steps.installed("keeper", Installed::Other(dir.join("unit")), Service::Keeper, None));
+        let hint = "scripts/install-units.sh --keeper-only CREDS";
+        assert!(steps.report.lines.iter().all(|line| line.contains(hint)), "{:?}", steps.report.lines);
+        assert!(!steps.switch_command(Service::Keeper, None).contains("setup --config"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_daemon_unit_for_another_config_prints_removal_and_setup_without_leaf_conf() {
@@ -1344,8 +1464,12 @@ mod tests {
                 if layout == "remote without local config" {
                     steps.connection = &REMOTE;
                 }
-                let values =
-                    Values { ants: expected.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+                let values = Values {
+                    ants: expected.clone(),
+                    nats_server: "/bin/nats-server".into(),
+                    path: "/bin".into(),
+                    keeper_config: None,
+                };
                 let mismatch = steps.services.install(service, &paths.config, &values, false);
                 assert!(matches!(&mismatch, Installed::Different { .. }), "{mismatch:?}");
                 assert!(!steps.installed("test", mismatch, service, Some(&expected)));

@@ -23,7 +23,7 @@ async fn a_fresh_hub_is_missing_its_stream_until_init() {
     let rights = Rights::from_creds(setup.creds.as_deref()).unwrap();
     hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
     let checks = Box::pin(run(&setup)).await;
-    // No `ants signer` runs the keeper here, so the human's task changes go unanswered; all else is sound.
+    // No `ants keeper` runs here, so the human's task changes go unanswered; all else is sound.
     let (keeper, rest): (Vec<_>, Vec<_>) = checks.iter().partition(|c| c.check == "task changes");
     assert!(rest.iter().all(|c| matches!(c.status, Status::Ok | Status::Skip)), "{checks:#?}");
     assert!(keeper.iter().all(|c| c.detail.starts_with("nothing answers the human's task changes")), "{keeper:#?}");
@@ -244,6 +244,15 @@ async fn the_versions_check_waits_for_every_component_to_allow_renewal() {
     let key = ants_proto::channel_manager_serving_key();
     published.put(&key, versions::serving().await).await.expect("the channel manager publishes its version");
 
+    let keeper = UserId::keeper();
+    let creds = server.dir().join("keeper.creds");
+    auth::issue_keeper(&server.dir().join("auth"), None, &creds).unwrap();
+    let (_, k_js) = bus::connect(&server.url, Some(&creds), None, &keeper, "test").await.unwrap();
+    let published =
+        ants_daemon::records::direct_kv::DirectKv::new(&k_js, None, ants_proto::WEBHOOKS_BUCKET).await.unwrap();
+    let key = ants_proto::keeper_serving_key();
+    published.put(&key, versions::serving().await).await.expect("the keeper publishes its version");
+
     let hook = "github".parse::<UserId>().unwrap();
     let creds = server.dir().join("github.creds");
     let to = [ants_proto::Destination::Ant(dev_a.clone())];
@@ -268,7 +277,8 @@ async fn the_versions_check_waits_for_every_component_to_allow_renewal() {
     })
     .await;
     let running = running.unwrap();
-    assert_eq!(running.components.len(), 3, "{running:?}");
+    assert_eq!(running.components.len(), 4, "{running:?}");
+    assert!(running.components.iter().any(|c| c.what.starts_with("the keeper")), "{running:?}");
     assert!(running.unseen.is_empty(), "{running:?}");
     let check = versions().await;
     assert_eq!(check.status, Status::Warn, "{check}");
@@ -276,6 +286,7 @@ async fn the_versions_check_waits_for_every_component_to_allow_renewal() {
     assert!(check.detail.starts_with(&format!("older than permissions version {PERMISSIONS_VERSION}: {old}")));
     assert!(check.detail.contains("mixed: "), "{check}");
     assert!(!check.detail.contains("the channel manager on") && !check.detail.contains("webhook github on"));
+    assert!(!check.detail.contains("the keeper on"), "{check}");
     assert!(check.fix[0].starts_with("renew or reissue their credentials into staged files"), "{check}");
     assert!(check.fix[0].contains("together and restart it"), "{check}");
 
@@ -284,7 +295,7 @@ async fn the_versions_check_waits_for_every_component_to_allow_renewal() {
     colony.put("dev-a", serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
     let check = versions().await;
     assert_eq!(check.status, Status::Ok, "{check}");
-    assert!(check.detail.starts_with("3 running components"), "{check}");
+    assert!(check.detail.starts_with("4 running components"), "{check}");
 }
 
 #[tokio::test]

@@ -148,7 +148,7 @@ async fn react_takes_the_current_message_or_a_named_one_and_removes() {
     let (ok, text) = call(&client, "react", named(unread)).await;
     assert!(!ok && text.contains("none this ant reads") && text.contains("nothing changed"), "{text}");
     let (ok, text) = call(&client, "react", named(silent)).await;
-    assert!(!ok && text.contains("ants signer"), "{text}");
+    assert!(!ok && text.contains("ants keeper"), "{text}");
 }
 
 #[tokio::test]
@@ -194,7 +194,7 @@ async fn list_reactions_shows_those_to_the_current_message_or_a_named_one() {
     let (ok, text) = call(&client, "list_reactions", named(unread)).await;
     assert!(ok && text.contains("none this ant reads"), "{text}");
     let (ok, text) = call(&client, "list_reactions", named(silent)).await;
-    assert!(!ok && text.contains("ants signer") && text.contains("ants webhook serve"), "{text}");
+    assert!(!ok && text.contains("ants keeper") && text.contains("ants webhook serve"), "{text}");
     let (ok, text) = call(&client, "list_reactions", serde_json::json!({"message_id": "nope"})).await;
     assert!(!ok && text.contains("message_id"), "{text}");
 }

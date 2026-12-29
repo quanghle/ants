@@ -5,7 +5,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use ants_proto::{JsDomain, Permissions, UserId};
+use ants_proto::subject::kv_stream;
+use ants_proto::{IDENTITIES_BUCKET, JsDomain, Permissions, TEAMS_BUCKET, UserId};
 use anyhow::{Context as _, Result, bail};
 use nkeys::KeyPair;
 use serde_json::json;
@@ -63,28 +64,24 @@ pub fn approver_creds(dir: &Path, js_domain: Option<&JsDomain>) -> Result<String
     short_lived_creds(dir, js_domain, Permissions::for_enroll_approver())
 }
 
-/// [`approver_creds`] for `ants signer`, which also answers ants' reactions requests
-/// ([`Permissions::for_reactions_responder`]), trail saves ([`Permissions::for_trail_keeper`]), team changes
-/// ([`Permissions::for_team_keeper`]), and humans' registration requests ([`Permissions::for_registrar`]), and keeps
-/// the buckets held in memory ([`Permissions::for_bucket_keeper`]).
+/// [`approver_creds`] for `ants signer`, which also answers humans' registration requests
+/// ([`Permissions::for_registrar`]). It answers no reactions, trail, team or task request and keeps no bucket: the
+/// keeper (`ants keeper`) does, holding no account key.
 pub fn signer_creds(dir: &Path, js_domain: Option<&JsDomain>) -> Result<String> {
     let mut permissions = signer_permissions();
-    // Registration and keeping the buckets happen on the hub only: a leaf uplink with signer_permissions never carries
-    // them.
+    // Registration happens on the hub only: a leaf uplink with signer_permissions never carries it.
     merge(&mut permissions, Permissions::for_registrar());
-    merge(&mut permissions, Permissions::for_bucket_keeper());
     short_lived_creds_tagged(dir, js_domain, permissions, Some(ants_proto::SIGNER_TAG))
 }
 
 /// What `ants enroll` and `ants signer` need: [`Permissions::for_enroll_approver`],
-/// [`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`],
-/// and [`Permissions::for_account_holder`].
+/// [`Permissions::for_account_holder`], and the direct gets of the team directory and the ants' identity records, to
+/// refuse the name of a team for an ant and to read the record of an ant moved.
 pub(super) fn signer_permissions() -> Permissions {
     let mut permissions = Permissions::for_enroll_approver();
-    merge(&mut permissions, Permissions::for_reactions_responder());
-    merge(&mut permissions, Permissions::for_trail_keeper());
-    merge(&mut permissions, Permissions::for_team_keeper());
     merge(&mut permissions, Permissions::for_account_holder());
+    let reads = [TEAMS_BUCKET, IDENTITIES_BUCKET].map(|bucket| format!("$JS.API.DIRECT.GET.{}", kv_stream(bucket)));
+    merge(&mut permissions, Permissions { publish: reads.to_vec(), subscribe: Vec::new() });
     permissions
 }
 

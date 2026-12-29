@@ -162,7 +162,8 @@ fn renewed_credentials_keep_what_they_are_for_a_new_key() {
     check_leaf(&account_key(&team).unwrap(), &leaf.jwt, &m1).unwrap();
     let uplink = allowed(&verified_body(&leaf.jwt).unwrap().1);
     let react = subject::ALL_REACT_REQUESTS.to_owned();
-    assert!(uplink.subscribe.contains(&react), "`ants signer` on the machine answers ants' reactions requests");
+    assert!(!uplink.subscribe.contains(&react), "`ants signer` answers no reactions request: `ants keeper` does");
+    assert!(uplink.subscribe.contains(&subject::ALL_ENROLL_REQUESTS.to_owned()), "`ants enroll` on the machine");
     let kept = crate::node::members::issued(&team, &m1).unwrap().unwrap();
     assert_eq!(
         kept,
@@ -177,6 +178,62 @@ fn renewed_credentials_keep_what_they_are_for_a_new_key() {
     let expiring = user_jwt(&account, &key, "dev-c", ant, json!({}), Some(now().unwrap() + 3600)).unwrap();
     let exp = verified(&renew(&team, &expiring, &KeyPair::new_user().public_key(), None).unwrap().jwt).unwrap().exp;
     assert!(exp.is_some_and(|exp| exp.abs_diff(now().unwrap() + 3600) <= 2), "{exp:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `ants signer`'s own credentials hold the rights of signing work only: none of the keeper's, which `ants keeper`
+/// holds with no account key, and no bucket kept in memory; an enrollment uplink also carries the narrow team
+/// retirement write and its short-lived credentials' inbox.
+#[test]
+fn the_signer_s_credentials_carry_none_of_the_keeper_s_rights() {
+    use crate::node::members::Members;
+    let dir = ants_test_support::scratch_dir("signer-rights");
+    let team = dir.join("auth");
+    init(&team).unwrap();
+    let signer_file = dir.join("signer.creds");
+    std::fs::write(&signer_file, signer_creds(&team, None).unwrap()).unwrap();
+    let signer = allowed(&verified_body(&read_creds(&signer_file).unwrap().0).unwrap().1);
+    let (m1, out): (Machine, _) = ("m1".parse().unwrap(), team.join("leaf-m1.creds"));
+    let uplink = |enroll_approver| {
+        let members = Members { ants: vec![p("dev-a")], enroll_approver, ..Default::default() };
+        issue_leaf_for(&team, &m1, &members, None, &out).unwrap();
+        allowed(&verified_body(&read_creds(&out).unwrap().0).unwrap().1)
+    };
+    // What --enroll-approver adds to an uplink.
+    let (bare, mut uplink) = (uplink(false), uplink(true));
+    uplink.publish.retain(|s| !bare.publish.contains(s));
+    uplink.subscribe.retain(|s| !bare.subscribe.contains(s));
+    let mut keeper = Permissions::for_keeper(true);
+    for ours in [Permissions::for_enroll_approver(), Permissions::for_account_holder()] {
+        keeper.publish.retain(|s| !ours.publish.contains(s));
+        keeper.subscribe.retain(|s| !ours.subscribe.contains(s));
+    }
+    let shared = [ants_proto::TEAMS_BUCKET, ants_proto::IDENTITIES_BUCKET]
+        .map(|bucket| format!("$JS.API.DIRECT.GET.{}", subject::kv_stream(bucket)));
+    let team_write = subject::kv(ants_proto::TEAMS_BUCKET, ants_proto::TEAM_DIRECTORY_KEY);
+    let inbox = format!("{}.>", ants_proto::KEEPER_INBOX);
+    for (rights, retirement) in [(&signer, false), (&uplink, true)] {
+        let held: Vec<&String> = keeper
+            .publish
+            .iter()
+            .filter(|s| !shared.contains(s))
+            .filter(|s| !retirement || *s != &team_write)
+            .filter(|s| rights.publish.contains(s))
+            .chain(
+                keeper
+                    .subscribe
+                    .iter()
+                    .filter(|s| !retirement || *s != &inbox)
+                    .filter(|s| rights.subscribe.contains(s)),
+            )
+            .collect();
+        assert!(held.is_empty(), "the keeper's rights held: {held:?}");
+    }
+    assert!(!signer.publish.contains(&team_write) && !signer.subscribe.contains(&inbox));
+    assert!(uplink.publish.contains(&team_write) && uplink.subscribe.contains(&inbox));
+    assert!(signer.subscribe.contains(&subject::ALL_ANT_REQUESTS.to_owned()), "it still hears ant requests");
+    assert!(signer.subscribe.contains(&subject::ALL_LOGIN_REQUESTS.to_owned()), "and registrations, on the hub");
+    assert!(!uplink.subscribe.contains(&subject::ALL_LOGIN_REQUESTS.to_owned()), "not through a leaf");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

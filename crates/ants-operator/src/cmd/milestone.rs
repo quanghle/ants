@@ -4,7 +4,8 @@
 //! (`docs/design/milestones.md` §10). Each subcommand turns into one keeper request ([`Ask`]): a change
 //! ([`TaskOp::Milestone`], [`TaskOp::BoardFocus`]) or a read ([`TaskReadOp`]), whose answer [`render`] prints.
 //!
-//! A change is asked of the keeper in `ants signer` as `ants task` asks its own ([`crate::tasks::asker`]); a read goes
+//! A change is asked of the keeper in `ants-server serve` or `ants-server keeper` as `ants task` asks its own
+//! ([`crate::tasks::asker`]); a read goes
 //! through the shared client ([`crate::shared::client`]) on the human CLI's read subject, as `ants chat` reads its
 //! Milestones view. A removal the keeper refuses because its preview changed since it was approved is previewed again:
 //! on a terminal the new preview is shown and its digest approved with y, which asks again; otherwise, and with

@@ -1,5 +1,6 @@
-//! Tests of the doctor's credentials checks: the backup of the keys issued, host credentials, stored seeds and
-//! encryption keys, and web credentials, which the CLI's other commands refuse.
+//! Tests of the doctor's credentials checks: the backup of the keys issued, the keeper's isolation from the account
+//! keys, host credentials, stored seeds and encryption keys, and web credentials, which the CLI's other commands
+//! refuse.
 
 use super::*;
 
@@ -19,6 +20,47 @@ fn the_backup_check_warns_until_a_backup_holds_every_key_issued() {
     let check = check_backup(&team).unwrap();
     assert_eq!(check.status, Status::Warn, "{check}");
     assert!(check.detail.contains("predates 1 issued.jsonl entry"), "{check}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The keeper's key isolation warns while the keeper service's user reads account.nk or store.nk, or the keeper's
+/// credentials lie beside keys this user reads, passes once it reads neither, and is skipped without a keeper service
+/// or credentials here or left out without the colony's keys.
+#[cfg(unix)]
+#[test]
+fn the_keeper_key_isolation_warns_while_the_keeper_s_user_reads_the_account_keys() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = ants_test_support::scratch_dir("doctor-keeper-isolation");
+    let team = root.join("auth");
+    assert_eq!(check_keeper_isolation(&team, true), None, "no account keys here");
+    auth::init(&team).unwrap();
+    let skipped = check_keeper_isolation(&team, false).unwrap();
+    assert_eq!((skipped.check.as_str(), skipped.status), ("keeper key isolation", Status::Skip), "{skipped}");
+    // The keeper's credentials beside the keys this user reads warn without a service, as `ants keeper` run by hand
+    // or after `ants setup --no-services` would read them as this user.
+    std::fs::write(team.join("keeper.creds"), "").unwrap();
+    let beside = check_keeper_isolation(&team, false).unwrap();
+    assert_eq!(beside.status, Status::Warn, "{beside}");
+    assert!(beside.detail.contains("keeper.creds") && beside.detail.contains("account.nk"), "{beside}");
+    std::fs::remove_file(team.join("keeper.creds")).unwrap();
+
+    let check = check_keeper_isolation(&team, true).unwrap();
+    assert_eq!(check.status, Status::Warn, "{check}");
+    assert!(check.detail.contains("account.nk") && check.detail.contains("store.nk"), "{check}");
+    assert!(check.fix[0].contains("scripts/install-units.sh --no-daemon --no-nats --keeper CREDS"), "{check}");
+
+    let account = team.join("account.nk");
+    std::fs::set_permissions(&account, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&account).is_err() {
+        let check = check_keeper_isolation(&team, true).unwrap();
+        assert_eq!(check.status, Status::Warn, "store.nk still read: {check}");
+        assert!(!check.detail.contains("account.nk") && check.detail.contains("store.nk"), "{check}");
+        let store = team.join("store.nk");
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(check_keeper_isolation(&team, true).unwrap().status, Status::Ok);
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::set_permissions(&account, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

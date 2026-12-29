@@ -25,7 +25,7 @@ pub(super) fn forest() -> TeamDirectory {
     directory
 }
 
-/// The teams in memory, changed for dev-a as `ants signer` would, any name an ant of the bus; with `silent` no signer
+/// The teams in memory, changed for dev-a as `ants keeper` would, any name an ant of the bus; with `silent` no keeper
 /// answers.
 pub(super) fn memory_teams(directory: TeamDirectory, silent: bool) -> (TeamAccess, Arc<StdMutex<TeamDirectory>>) {
     let shared = Arc::new(StdMutex::new(directory));
@@ -214,7 +214,7 @@ async fn manage_team_asks_for_the_changes_of_a_team_the_ant_manages() {
 }
 
 #[tokio::test]
-async fn manage_team_tells_when_no_signer_answers() {
+async fn manage_team_tells_when_no_keeper_answers() {
     let home = home("team-silent");
     let (mcp, _sent) = start(&home).await;
     mcp.with_teams(memory_teams(forest(), true).0);
@@ -223,5 +223,5 @@ async fn manage_team_tells_when_no_signer_answers() {
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
     let (ok, text) = call(&client, "manage_team", serde_json::json!({"team": "backend", "add": ["dev-c"]})).await;
-    assert!(!ok && text.starts_with("no signer answered in 10s (start `ants signer`)"), "{text}");
+    assert!(!ok && text.starts_with("no keeper answered in 10s (start `ants keeper`)"), "{text}");
 }

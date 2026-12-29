@@ -1,5 +1,5 @@
 //! Tests of serving webhooks: delivery once, the trail runs events start, channel mentions, the untrusted tasks a
-//! board's webhook creates by the signer's keeper under real credentials, reloads, refusals without the hub, timeouts
+//! board's webhook creates through `ants keeper` under real credentials, reloads, refusals without the hub, timeouts
 //! and stops.
 
 use super::*;
@@ -336,7 +336,7 @@ async fn answer_or_closed(mut stream: TcpStream) -> Option<String> {
 }
 
 #[tokio::test]
-async fn a_board_s_webhook_has_the_signer_s_keeper_create_one_untrusted_task_per_event_for_the_lead_to_accept() {
+async fn a_board_s_webhook_has_ants_keeper_create_one_untrusted_task_per_event_for_the_lead_to_accept() {
     use ants_daemon::tasks::{Stores, keeper};
     use ants_proto::{
         AntIdentity, BOARDS_BUCKET, Board, HUMANS_BUCKET, HumanEntry, IDENTITIES_BUCKET, Requester, TEAM_DIRECTORY_KEY,

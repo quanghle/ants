@@ -42,8 +42,7 @@ pub fn issue_leaf(
 /// ([`Permissions::for_leaf`]), plus what the credentials of `webhooks` allow, for an `ants webhook serve` on the
 /// machine (`webhook_permissions`), what a forge on that leaf needs, what a keeper on it needs ([`Permissions::for_keeper`], without the buckets held in
 /// memory), and what `ants enroll` and `ants signer` on the machine
-/// need ([`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`],
-/// [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`]), and connect
+/// need ([`Permissions::for_enroll_approver`], [`Permissions::for_account_holder`]), and connect
 /// only as a leaf node, not as a client. Also writes the store account credentials of the leaf's second uplink beside them
 /// ([`leaf_store_creds`]), and the system account credentials of its third ([`leaf_system_creds`]), both recorded and
 /// revoked with them under the same name and with the same lifetime. A colony on a shared cluster ([`holds_operator`]
@@ -184,6 +183,14 @@ pub(super) fn check_uplink_size(jwt: &str, machine: &Machine) -> Result<()> {
 pub(super) fn merge_services(permissions: &mut Permissions, enroll_approver: bool, forge: bool, keeper: bool) {
     if enroll_approver {
         merge(permissions, signer_permissions());
+        // The signer's short-lived retirement credentials write the team directory, not its own credentials.
+        merge(
+            permissions,
+            Permissions {
+                publish: vec![ants_proto::subject::kv(ants_proto::TEAMS_BUCKET, ants_proto::TEAM_DIRECTORY_KEY)],
+                subscribe: vec![format!("{}.>", ants_proto::KEEPER_INBOX)],
+            },
+        );
     }
     if forge {
         merge(permissions, Permissions::for_forge());
@@ -191,7 +198,7 @@ pub(super) fn merge_services(permissions: &mut Permissions, enroll_approver: boo
     if keeper {
         merge(permissions, Permissions::for_keeper(false));
     }
-    if enroll_approver || keeper {
+    if keeper {
         // Keep the inbox import across bus account updates even without an ant or human.
         // This literal is already covered by ants.inbox.*.keeper.
         permissions.publish.push(ants_proto::subject::inbox(&UserId::keeper(), &UserId::keeper()));

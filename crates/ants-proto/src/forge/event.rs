@@ -1,5 +1,5 @@
 //! What a bus forge publishes on the stream [`FORGE_STREAM`](crate::FORGE_STREAM) for ants to read: the edge events of
-//! a pull request or of a repository's main branch, from which the keeper of `ants signer` links a task's pull request
+//! a pull request or of a repository's main branch, from which `ants keeper` links a task's pull request
 //! and tells the task's thread.
 //!
 //! - The subject ([`ForgeSubject`]): `ants.forge.ACCOUNT.REPO.main` or `ants.forge.ACCOUNT.REPO.pull.N`.

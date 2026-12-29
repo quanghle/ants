@@ -1,4 +1,5 @@
-//! Tests of the doctor's service checks: the hub service of `ants setup` and the nats-server the daemon runs.
+//! Tests of the doctor's service checks: the hub service of `ants setup`, the nats-server the daemon runs, and
+//! the keeper's isolation from the account keys.
 
 #[cfg(unix)]
 use super::*;
@@ -160,4 +161,131 @@ fn a_nats_server_run_by_the_daemon_has_the_daemon_service_as_its_one_owner() {
     };
     assert_eq!(two.fix, [remove, format!("or remove {table}")]);
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_keeper_service_fix_keeps_it_apart_from_the_keys_and_installs_no_daemon() {
+    let home = ants_test_support::scratch_dir("doctor-keeper-service").canonicalize().unwrap();
+    let team = home.join("auth");
+    let hub = home.join("nats.conf");
+    let creds = team.join("keeper.creds");
+    let mut setup = Setup {
+        nats: "nats://127.0.0.1:4222".to_owned(),
+        creds: None,
+        js_domain: None,
+        human: None,
+        config: home.join("config.toml"),
+        leaf_config: home.join("leaf.conf"),
+        hub_config: hub.clone(),
+        nats_conf: None,
+        harnesses: false,
+        team: team.clone(),
+        webhooks: home.join("no-webhooks.toml"),
+        home: Some(home.clone()),
+        worker: None,
+    };
+    let services = |uid| {
+        Services::answering(&home, move |command| {
+            let (ok, stdout) = match command {
+                "id -u" => (uid, "501\n"),
+                c if c.starts_with("launchctl print") => (false, ""),
+                _ => (false, ""),
+            };
+            crate::service::Ran { ok, stdout: stdout.to_owned(), stderr: String::new() }
+        })
+    };
+    auth::init(&team).unwrap();
+    std::fs::write(&hub, "").unwrap();
+    let checks = check_services(&setup, &mut services(true), None);
+    let keeper = one(&checks, "keeper service");
+    assert_eq!(keeper.status, Status::Skip, "no credentials: {keeper}");
+    assert!(keeper.detail.contains("keeper.creds"), "{keeper}");
+    std::fs::write(&creds, "").unwrap();
+    let checks = check_services(&setup, &mut services(true), None);
+    let keeper = one(&checks, "keeper service");
+    assert_eq!(keeper.status, Status::Warn, "{keeper}");
+    assert!(keeper.detail.contains("OS user that cannot read"), "{keeper}");
+    assert_eq!(keeper.fix, check_keeper_isolation(&team, true).unwrap().fix);
+    assert!(keeper.fix[0].contains("--no-daemon --no-nats --keeper CREDS"), "{keeper}");
+    assert!(keeper.fix[0].contains("as that user"), "{keeper}");
+    assert!(!keeper.fix[0].contains("--no-tasks"), "{keeper}");
+
+    setup.team = home.join("no-team");
+    let checks = check_services(&setup, &mut services(true), None);
+    assert!(named(&checks, "keeper service").is_empty(), "no unit or local keys: {checks:#?}");
+    if install_units(&home, &["--keeper", creds.to_str().unwrap()]) {
+        let checks = check_services(&setup, &mut services(false), None);
+        let keeper = one(&checks, "keeper service");
+        if cfg!(target_os = "macos") {
+            assert_eq!(keeper.status, Status::Warn, "{keeper}");
+            assert_eq!(
+                keeper.fix,
+                [format!("scripts/install-units.sh --no-daemon --no-nats --keeper {}", creds.display())]
+            );
+        } else {
+            assert_eq!(keeper.status, Status::Fail, "{keeper}");
+            assert!(keeper.detail.contains("not running"), "{keeper}");
+        }
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_warns_when_a_standalone_keeper_could_also_answer_the_services_tasks() {
+    let home = ants_test_support::scratch_dir("doctor-task-owner").canonicalize().unwrap();
+    let config = home.join("config.toml");
+    let creds = home.join("keeper.creds");
+    std::fs::write(&config, "[server]\nnats = 'nats://hub'\ncreds = 'server.creds'\n").unwrap();
+    std::fs::write(&creds, "").unwrap();
+    let team = home.join("auth");
+    auth::init(&team).unwrap();
+    std::fs::write(team.join("keeper.creds"), "").unwrap();
+    let setup = Setup {
+        nats: "nats://127.0.0.1:4222".to_owned(),
+        creds: None,
+        js_domain: None,
+        human: None,
+        config: config.clone(),
+        leaf_config: home.join("leaf.conf"),
+        hub_config: home.join("nats.conf"),
+        nats_conf: None,
+        harnesses: false,
+        team,
+        webhooks: home.join("no-webhooks.toml"),
+        home: Some(home.clone()),
+        worker: None,
+    };
+    std::fs::write(&setup.hub_config, "").unwrap();
+    let checks = check_services(&setup, &mut running(&home), None);
+    let keeper = one(&checks, "keeper service");
+    assert!(keeper.fix[0].contains("--no-daemon --no-nats --keeper CREDS --no-tasks"), "{keeper}");
+    let isolation =
+        super::super::credentials::check_keeper_isolation_for_config(&setup.team, true, Some(&setup.config)).unwrap();
+    assert!(isolation.fix[0].contains("--no-daemon --no-nats --keeper CREDS --no-tasks"), "{isolation}");
+    if install_units(&home, &["--keeper", creds.to_str().unwrap(), "--config", config.to_str().unwrap()]) {
+        let checks = check_services(&setup, &mut running(&home), None);
+        assert!(named(&checks, "task keeper ownership").is_empty(), "{checks:#?}");
+        let unit = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents/ants.keeper.plist")
+        } else {
+            home.join(".config/systemd/user/ants-keeper.service")
+        };
+        let text = std::fs::read_to_string(&unit).unwrap();
+        let text = if cfg!(target_os = "macos") {
+            text.lines()
+                .filter(|line| !line.contains("--config") && !line.contains(config.to_str().unwrap()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            text.replace(&format!(" --config \"{}\"", config.display()), "")
+        };
+        std::fs::write(&unit, text).unwrap();
+        let checks = check_services(&setup, &mut running(&home), None);
+        let ownership = one(&checks, "task keeper ownership");
+        assert_eq!(ownership.status, Status::Warn, "{ownership}");
+        assert!(ownership.fix[0].contains("--no-tasks"), "{ownership}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }

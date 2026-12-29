@@ -84,7 +84,7 @@ pub(super) async fn with_board(
 }
 
 /// The keeper of `server`, with its own credentials, serving until aborted.
-pub(super) async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+pub(super) async fn task_keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let (client, js) = keeper_bus(server).await;
     tokio::spawn(async move { keeper::serve(client, js, None, None).await })
 }
@@ -96,8 +96,8 @@ async fn keeper_bus(server: &Server) -> (Client, jetstream::Context) {
     bus::connect(&server.url, Some(&creds), None, &UserId::keeper(), "test").await.unwrap()
 }
 
-/// [`signer_keeper`], reading the forge events of a source that announced no account after `grace`.
-async fn signer_keeper_graced(server: &Server, grace: Duration) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+/// [`task_keeper`], reading the forge events of a source that announced no account after `grace`.
+async fn task_keeper_graced(server: &Server, grace: Duration) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let (client, js) = keeper_bus(server).await;
     tokio::spawn(async move { keeper::serve_awaiting_announcements(client, js, None, None, grace).await })
 }
@@ -119,7 +119,7 @@ async fn channel_manager(server: &Server, human: &UserId) -> tokio::task::JoinHa
 }
 
 #[tokio::test]
-async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
+async fn the_keeper_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
     let (h_client, h_js) = server.connect(&human).await;
@@ -128,7 +128,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     // A human sets up the bus, with a team led by dev-a and its board; dev-a writes its own identity record.
     with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone())).await;
 
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let (a_stores, h_stores) = (Stores::open(&a_js, None).await.unwrap(), Stores::open(&h_js, None).await.unwrap());
 
     // The human asks for a task for dev-a and one for itself: each is due to its assignee.
@@ -248,7 +248,7 @@ async fn store_forge(js: &jetstream::Context, event: &serde_json::Value) -> bool
 }
 
 pub(super) async fn publish_forge(js: &jetstream::Context, event: &serde_json::Value) {
-    assert!(store_forge(js, event).await, "the signer must see new event {}", event["id"]);
+    assert!(store_forge(js, event).await, "the keeper must see new event {}", event["id"]);
 }
 
 async fn replay_forge(js: &jetstream::Context, event: &serde_json::Value) {
@@ -275,7 +275,7 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
 
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let mut draft = TaskDraft::new("Fix checks", 2);
     draft.assignee = Some(Assignee::Ant { ant: ant.clone() });
     let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
@@ -323,7 +323,7 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
     ready["sequence"] = json!(110);
     ready["base"] = failure["sha"].clone();
     publish_forge(&js, &ready).await;
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     for text in [
         "> CI check test failed on macmini64.\n> error[E0308]: mismatched types",
         "> Handle an unknown kind.",
@@ -354,7 +354,7 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
     bad_main["sequence"] = land["sequence"].clone();
     publish_forge(&js, &bad_main).await;
     publish_forge(&js, &land).await;
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let wake = next_in_inbox(&mut inbox).await;
     assert!(wake.text.contains("was merged"), "{}", wake.text);
     assert_eq!(wake.thread_id, thread);
@@ -419,7 +419,7 @@ async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_noti
     with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let (task, thread) = task_in_attempt(&h_client, &a_client, &ant).await;
     let stream = bus::open_stream(&a_js, &ant).await.unwrap();
     let mut inbox = bus::inbox_consumer(&stream, &ant, WAIT, 5, 2).await.unwrap();
@@ -449,8 +449,8 @@ async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_noti
     push["author"] = json!(format!("quang/{ant}"));
     push["actor"] = json!(format!("old/{ant}"));
     publish_forge(&js, &push).await;
-    let (_, signer_js) = keeper_bus(&server).await;
-    read_forge(&signer_js, FORGE_SOURCE, 101).await;
+    let (_, keeper_js) = keeper_bus(&server).await;
+    read_forge(&keeper_js, FORGE_SOURCE, 101).await;
     let pushed = links_of(&a_js, &task).await;
     let wait = WaitSpec {
         review_target: None,
@@ -466,7 +466,7 @@ async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_noti
     for event in [&checks, &review, &comment, &land] {
         publish_forge(&js, event).await;
     }
-    read_forge(&signer_js, FORGE_SOURCE, 112).await;
+    read_forge(&keeper_js, FORGE_SOURCE, 112).await;
     let recorded = links_of(&a_js, &task).await;
     let [Link::PullRequest { url: saved, merged: Some(merged), .. }] = &recorded[..] else { panic!("{recorded:?}") };
     assert_eq!(pushed, [link]);
@@ -489,9 +489,9 @@ async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_the
     with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     // The cursors are the keeper's to read.
-    let (_, signer_js) = keeper_bus(&server).await;
+    let (_, keeper_js) = keeper_bus(&server).await;
     let (announced, silent) = (FORGE_SOURCE, "src-without-announcement");
 
     let event = |source: &str, sequence: u64, task: &TaskId, thread: &ants_proto::ThreadId, who: &str| -> Value {
@@ -502,7 +502,7 @@ async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_the
             "branch": format!("ants/{ant}/{thread}"), "author": who, "actor": who,
         })
     };
-    let read = |source, sequence| read_forge(&signer_js, source, sequence);
+    let read = |source, sequence| read_forge(&keeper_js, source, sequence);
 
     // An author of another account with the name of the task's ant is no one the board knows: the event is read
     // and acked, and links nothing.
@@ -537,7 +537,7 @@ async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_the
     let (task, thread) = task_in_attempt(&h_client, &a_client, &ant).await;
     publish_forge(&js, &event(silent, 1, &task, &thread, &format!("quang/{ant}"))).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(forge_cursor(&signer_js, silent).await, 0, "the event is not read");
+    assert_eq!(forge_cursor(&keeper_js, silent).await, 0, "the event is not read");
     assert_eq!(links_of(&a_js, &task).await, [], "nor does it link the task");
     let meta = json!({"base_url": "https://anthub.quangle.net", "covered": "2026-12-10T08:00:00Z", "account": "quang"});
     let announce = format!("$KV.ants_forge_state.meta.{silent}");
@@ -558,8 +558,8 @@ async fn an_event_of_a_source_that_never_announces_is_acked_unlinked_after_its_g
     with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
-    let serving = signer_keeper_graced(&server, Duration::from_secs(2)).await;
-    let (_, signer_js) = keeper_bus(&server).await;
+    let serving = task_keeper_graced(&server, Duration::from_secs(2)).await;
+    let (_, keeper_js) = keeper_bus(&server).await;
 
     let push = |source: &str, task: &TaskId, thread: &ants_proto::ThreadId| -> Value {
         json!({
@@ -577,16 +577,16 @@ async fn an_event_of_a_source_that_never_announces_is_acked_unlinked_after_its_g
 
     // The announced source's event comes after the silent one's, which holds it until its grace has passed.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(forge_cursor(&signer_js, FORGE_SOURCE).await, 0, "the silent source's event holds the other's back");
-    assert_eq!(forge_cursor(&signer_js, silent).await, 0, "as it waits for its announcement");
+    assert_eq!(forge_cursor(&keeper_js, FORGE_SOURCE).await, 0, "the silent source's event holds the other's back");
+    assert_eq!(forge_cursor(&keeper_js, silent).await, 0, "as it waits for its announcement");
     timeout(Duration::from_secs(30), async {
-        while forge_cursor(&signer_js, FORGE_SOURCE).await < 1 {
+        while forge_cursor(&keeper_js, FORGE_SOURCE).await < 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .expect("the event of the announced source to be read");
-    assert_eq!(forge_cursor(&signer_js, silent).await, 1, "the silent source's event was acked");
+    assert_eq!(forge_cursor(&keeper_js, silent).await, 1, "the silent source's event was acked");
     assert_eq!(links_of(&a_js, &silent_task).await, [], "with no link and no notice");
     assert_eq!(links_of(&a_js, &task).await.len(), 1, "the announced source's event links its task");
     serving.abort();
@@ -620,7 +620,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
     with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
     bus::init_own_buckets(&h_js).await.unwrap();
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let h_stores = Stores::open(&h_js, None).await.unwrap();
 
     // The human's channel #ops, dev-a listed in the colony by its own credentials, and the channel manager with its
@@ -637,7 +637,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
     let mut room = h_client.subscribe(subject::chan_room(&ops)).await.unwrap();
     subscribed(&h_js, &human).await;
 
-    // dev-a's daemon, with dev-a's credentials: its stores, the signer keeping the log, its own wakes sent to its
+    // dev-a's daemon, with dev-a's credentials: its stores, the keeper keeping the log, its own wakes sent to its
     // inbox, and its dispatcher pulling pool tasks of area rust.
     let stores = Stores::served(&a_js, None, &dev_a).await.expect("a bus keeping the task queue");
     let marks = bus::ensure_attempts(&a_js, None, &dev_a).await.unwrap();
@@ -648,7 +648,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         js: &a_js,
         reading: ants_daemon::stream::reading::Reading::daemon(false),
         stores: stores.clone(),
-        keeping: keeper::Keeping::signer(a_client.clone()),
+        keeping: keeper::Keeping::keeper(a_client.clone()),
         machine: "m1".parse().unwrap(),
         settings: Settings { capabilities: vec!["rust".to_owned()], ..Settings::default() },
         pause: Pause::new(false),
@@ -880,7 +880,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
     with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
     bus::init_own_buckets(&h_js).await.unwrap();
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
 
     let by_human = Requester::Human(human.clone());
     let assigned = |title: &str| {
@@ -906,7 +906,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
     let branch = Branch { name: "ants/dev-a/fields".to_owned(), unpushed: true };
     applied(&a_client, &change(&lost, TaskChange::AttemptBranch { branch }, Some(fence))).await;
 
-    // dev-a's daemon on m1 again, with dev-a's credentials and the signer keeping the log.
+    // dev-a's daemon on m1 again, with dev-a's credentials and the keeper keeping the log.
     let stores = Stores::served(&a_js, None, &dev_a).await.expect("a bus keeping the task queue");
     let marks = bus::ensure_attempts(&a_js, None, &dev_a).await.unwrap();
     let outbox = ants_daemon::mcp::jetstream_outbox(a_js.clone());
@@ -932,7 +932,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
     let kept = Attempts {
         ant: &dev_a,
         stores: stores.clone(),
-        keeping: keeper::Keeping::signer(a_client.clone()),
+        keeping: keeper::Keeping::keeper(a_client.clone()),
         machine: "m1".parse().unwrap(),
         wakes,
         pool: &pool,
@@ -1113,7 +1113,7 @@ async fn a_credentialed_lead_uses_the_keeper_for_the_blocker_ledger() {
     let (a_client, a_js) = server.connect(&lead).await;
     with_board(&h_js, &human, (&a_js, &lead), Team::new(p("backend"), lead.clone(), human.clone())).await;
     apply(&h_js, &Finding { object: Object::ForgeCursors, problem: Problem::Missing }).await.unwrap();
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let requester = Requester::Ant(lead.clone());
     let ask = async |op| keeper::request(&a_client, &TaskRequest::new(&requester, op)).await.unwrap().unwrap();
     let board = "sq".parse::<ants_proto::BoardPrefix>().unwrap();

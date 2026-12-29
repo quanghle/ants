@@ -94,7 +94,7 @@ async fn the_keeper_changes_only_the_teams_an_ant_manages() {
     let identities = DirectKv::whole(&js, None, IDENTITIES_BUCKET).await.unwrap();
     let humans = DirectKv::new(&js, None, HUMANS_BUCKET).await.unwrap();
     let (identities, humans) = (Some(identities), Some(humans));
-    let changer = Changer { client: a.clone(), kv: kv.clone(), identities, humans, signer: false };
+    let changer = Changer { client: a.clone(), kv: kv.clone(), identities, humans, keeper: false };
     let mut status = a.subscribe(subject::status_of(&p("boss"))).await.unwrap();
     a.flush().await.unwrap();
     let create = vec![TeamOp::CreateTeam { team: p("db"), lead: Some(p("dev-b")), description: None, owner: None }];
@@ -150,12 +150,12 @@ async fn a_team_created_under_the_name_of_an_ant_a_human_or_a_reserved_name_is_r
         kv: kv.clone(),
         identities: Some(identities),
         humans: Some(humans),
-        signer: false,
+        keeper: false,
     };
-    let through_signer = Changer { signer: true, ..itself.clone() };
+    let through_keeper = Changer { keeper: true, ..itself.clone() };
 
     let create = |team: &str| vec![TeamOp::CreateTeam { team: p(team), lead: None, description: None, owner: None }];
-    for changer in [&through_signer, &itself] {
+    for changer in [&through_keeper, &itself] {
         for name in ["alice", "loner", "system-messenger", "signer"] {
             let outcome = changer.change(&p("dev-a"), &p("backend"), create(name), None).await.unwrap();
             assert_eq!(refusal(outcome), TeamRefusal::NameTaken { name: p(name) }, "{name}");
@@ -164,7 +164,7 @@ async fn a_team_created_under_the_name_of_an_ant_a_human_or_a_reserved_name_is_r
     let (directory, _) = super::super::read_checked(&kv).await.unwrap();
     let teams: Vec<&str> = directory.teams.iter().map(|t| t.team.as_str()).collect();
     assert_eq!(teams, ["eng", "backend"], "nothing was created");
-    let outcome = through_signer.change(&p("dev-a"), &p("backend"), create("db"), None).await.unwrap();
+    let outcome = through_keeper.change(&p("dev-a"), &p("backend"), create("db"), None).await.unwrap();
     assert!(matches!(outcome, Some(TeamAdminOutcome::Applied { .. })), "{outcome:?}");
 
     let blind = Changer { humans: None, ..itself.clone() };

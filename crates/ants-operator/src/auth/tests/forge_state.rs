@@ -1,4 +1,4 @@
-//! The signer's keeper and the forge's state in `ants_forge_state`: it judges a wait on a pull request from what the
+//! The task keeper and the forge's state in `ants_forge_state`: it judges a wait on a pull request from what the
 //! forge puts, closes the task the merge finishes and leaves out the forge notices the wait already delivers.
 
 use std::time::Duration;
@@ -17,7 +17,7 @@ use ants_proto::{
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::tasks::{FORGE_SOURCE, applied, forge_publisher, next_in_inbox, publish_forge, signer_keeper, with_board};
+use super::tasks::{FORGE_SOURCE, applied, forge_publisher, next_in_inbox, publish_forge, task_keeper, with_board};
 use super::*;
 
 const BASE: &str = "https://anthub.quangle.net";
@@ -51,7 +51,7 @@ async fn until_task(stores: &Stores, task: &TaskId, what: &str, check: impl Fn(&
 }
 
 #[tokio::test]
-async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_notices_they_deliver() {
+async fn the_keeper_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_notices_they_deliver() {
     let Some(server) = Server::start() else { return };
     let (human, ant) = (ants_test_support::human(), p("dev-a"));
     let (h_client, h_js) = server.connect(&human).await;
@@ -59,7 +59,7 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
     with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let stores = Stores::open(&a_js, None).await.unwrap();
 
     let mut draft = TaskDraft::new("Fix checks", 2);
@@ -167,7 +167,7 @@ async fn an_ant_fires_a_review_wait_on_two_links_without_reading_forge_state() {
     bus::ensure_stream(&h_js).await.unwrap();
     bus::init_own_buckets(&h_js).await.unwrap();
     let forge = forge_publisher(&server, &h_js).await;
-    let serving = signer_keeper(&server).await;
+    let serving = task_keeper(&server).await;
     let mut board = Stores::open(&h_js, None).await.unwrap().board(&"sq".parse().unwrap()).await.unwrap().unwrap();
     board.reviews =
         vec![ReviewRule { aspect: "code".into(), by: Assignee::Human { human: human.clone() }, alternate: None }];
@@ -276,7 +276,7 @@ async fn check_review(
     let attempts = Attempts {
         ant,
         stores,
-        keeping: Keeping::signer(client),
+        keeping: Keeping::keeper(client),
         machine: "m1".parse().unwrap(),
         wakes,
         pool: &pool,

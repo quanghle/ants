@@ -3,7 +3,7 @@
 //! serve` pushes nothing to that device's push targets that it shows already ([`Present`]), and `ants chat` shows which
 //! humans have a device following ([`Online`]). Only a human's credentials name a device, so only those keep a
 //! presence. The bucket is held in memory: after a restart of nats-server, a following CLI creates it again at its
-//! next heartbeat, and `ants signer` on the hub at its next beat, for web pages, whose credentials create no bucket.
+//! next heartbeat, and `ants keeper` on the hub at its next beat, for web pages, whose credentials create no bucket.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};

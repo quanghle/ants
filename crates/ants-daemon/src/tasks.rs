@@ -1,7 +1,7 @@
-//! The tasks as daemons, the CLI and `ants signer` read and change them: the task log ([`TASKS_BUCKET`]), the boards
+//! The tasks as daemons, the CLI and `ants keeper` read and change them: the task log ([`TASKS_BUCKET`]), the boards
 //! ([`BOARDS_BUCKET`]) and what is due to whom ([`TASK_QUEUE_BUCKET`]), each read by batched direct gets naming no
 //! subject past the messages a stream relayed ([`Stores`]), a board's tasks and the keeper's first view of the log by
-//! the last message of each key alone, as the log keeps every record; a change asked of the keeper in `ants signer`
+//! the last message of each key alone, as the log keeps every record; a change asked of `ants keeper`
 //! ([`keeper::request`]), or made by a daemon without credentials itself, with the same checks ([`keeper::Asker`]).
 //! The keeper writes the log by compare-and-set on the whole stream's last message, so each change is decided on
 //! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]). The first prompt of each

@@ -26,13 +26,15 @@ pub enum Service {
     Bridge,
     /// `ants bridge serve`, on the hub machine.
     BridgeServe,
+    /// `ants keeper --creds FILE`: the colony's keeper, holding no account key.
+    Keeper,
 }
 
 impl Service {
-    /// Whether one machine runs a service of this kind for each colony it serves: the daemon and the nats-server
-    /// ([`Services::colony`]). The others are the machine's.
+    /// Whether one machine runs a service of this kind for each colony it serves: the daemon, the nats-server and the
+    /// keeper ([`Services::colony`]). The others are the machine's.
     fn per_colony(self) -> bool {
-        matches!(self, Service::Daemon | Service::Nats)
+        matches!(self, Service::Daemon | Service::Nats | Service::Keeper)
     }
 
     /// The launchd label: `ants.daemon`, and `ants.daemon.<colony>` of the daemon of a colony named.
@@ -61,6 +63,7 @@ impl Service {
             Service::DevTunnelHost => "ants.devtunnel-host",
             Service::Bridge => "ants.bridge",
             Service::BridgeServe => "ants.bridge-serve",
+            Service::Keeper => "ants.keeper",
         }
     }
 
@@ -74,6 +77,7 @@ impl Service {
             Service::DevTunnelHost => "ants-devtunnel-host",
             Service::Bridge => "ants-bridge",
             Service::BridgeServe => "ants-bridge-serve",
+            Service::Keeper => "ants-keeper",
         }
     }
 }
@@ -220,7 +224,12 @@ impl Services {
     /// the config `file`, with no manager command run for real.
     #[cfg(all(test, unix))]
     pub(crate) fn install_for_test(home: &Path, colony: Option<&str>, service: Service, ants: &str, file: &Path) {
-        let values = Values { ants: ants.into(), nats_server: "/bin/nats-server".into(), path: "/bin:/usr/bin".into() };
+        let values = Values {
+            ants: ants.into(),
+            nats_server: "/bin/nats-server".into(),
+            path: "/bin:/usr/bin".into(),
+            keeper_config: None,
+        };
         let installed = Self::running_under(home, colony).install(service, file, &values, false);
         assert!(matches!(installed, Installed::New(..)), "{installed:?}");
     }
@@ -409,6 +418,8 @@ pub struct Values {
     pub nats_server: PathBuf,
     /// The daemon's `PATH`, on which it finds harnesses and tools.
     pub path: String,
+    /// The keeper's config: task ownership follows `[server]` in this file.
+    pub keeper_config: Option<PathBuf>,
 }
 
 /// What came of [`Services::install`].
@@ -559,13 +570,16 @@ fn template(manager: Manager, service: Service) -> Option<&'static str> {
         (Manager::Systemd, Service::Daemon) => include_str!("../../../contrib/systemd/ants-daemon.service"),
         (Manager::Systemd, Service::Server) => include_str!("../../../contrib/systemd/ants-server.service"),
         (Manager::Systemd, Service::Nats) => include_str!("../../../contrib/systemd/ants-nats.service"),
+        (Manager::Launchd, Service::Keeper) => include_str!("../../../contrib/launchd/ants.keeper.plist"),
+        (Manager::Systemd, Service::Keeper) => include_str!("../../../contrib/systemd/ants-keeper.service"),
         _ => return None,
     })
 }
 
 /// `template` with its placeholders filled in as scripts/install-units.sh fills them, for a unit of `service` running
-/// `file` (the daemon's config file, or nats-server's configuration), as the unit of the `colony` named: its label or
-/// unit name, and the unit of the nats-server it waits for, carrying the colony's name.
+/// `file` (the daemon's config file, nats-server's configuration, or the keeper's credentials), as the unit of the
+/// `colony` named: its label or unit name, and the unit of the nats-server it waits for, carrying the colony's name,
+/// and the lines marked for a colony (`@IF_COLONY@`) kept, those for none (`@IF_NO_COLONY@`) dropped.
 fn render(
     manager: Manager,
     (service, colony): (Service, Option<&str>),
@@ -578,27 +592,70 @@ fn render(
         Manager::Launchd => value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
         Manager::Systemd => value.replace('%', "%%"),
     };
+    let colony = colony.filter(|_| service.per_colony());
     let file = file.to_string_lossy();
     let values = [
         ("@ANTS@", values.ants.to_string_lossy()),
         ("@NATS_SERVER@", values.nats_server.to_string_lossy()),
         ("@NATS_CONF@", file.clone()),
-        ("@CONFIG@", file),
+        ("@CONFIG@", file.clone()),
+        (
+            "@KEEPER_CONFIG@",
+            values
+                .keeper_config
+                .clone()
+                .or_else(|| ants_daemon::config::default_path().ok())
+                .unwrap_or_else(|| PathBuf::from(".ants/config.toml"))
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+        ),
+        ("@KEEPER_TASKS@", "".into()),
+        ("@CREDS@", file),
+        ("@COLONY@", colony.unwrap_or_default().into()),
         ("@PATH@", values.path.as_str().into()),
         ("@LOGS@", logs.to_string_lossy()),
     ];
-    let text =
-        values.iter().fold(template.to_owned(), |text, (placeholder, value)| text.replace(placeholder, &escape(value)));
-    let Some(colony) = colony.filter(|_| service.per_colony()) else { return text };
+    let template = colony_lines(template, colony.is_some());
+    let text = values.iter().fold(template, |text, (placeholder, value)| text.replace(placeholder, &escape(value)));
+    let Some(colony) = colony else { return text };
     match manager {
         Manager::Launchd => text.replace(
             &format!("<string>{}</string>", service.label()),
             &format!("<string>{}</string>", service.label_of(Some(colony))),
         ),
-        Manager::Systemd => [Service::Nats, Service::Daemon].into_iter().fold(text, |text, of| {
+        Manager::Systemd => [Service::Nats, Service::Daemon, Service::Keeper].into_iter().fold(text, |text, of| {
             text.replace(&format!("{}.service", of.unit()), &format!("{}.service", of.unit_of(Some(colony))))
         }),
     }
+}
+
+/// The lines of `template` for a unit of a colony named (`colony`) or of the machine's one: a line marked
+/// `@IF_COLONY@` kept only for the first, one marked `@IF_NO_COLONY@` only for the second, the marker removed, as
+/// scripts/install-units.sh does.
+fn colony_lines(template: &str, colony: bool) -> String {
+    let mut out = String::with_capacity(template.len());
+    for line in template.split_inclusive('\n') {
+        let (keep, marker) = if line.contains("@IF_COLONY@") {
+            (colony, "@IF_COLONY@")
+        } else if line.contains("@IF_NO_COLONY@") {
+            (!colony, "@IF_NO_COLONY@")
+        } else {
+            (true, "")
+        };
+        if !keep {
+            continue;
+        }
+        if marker.is_empty() {
+            out.push_str(line);
+        } else if let Some(at) = line.find(&format!("<!-- {marker} -->")) {
+            out.push_str(line[..at].trim_end());
+            out.push_str(&line[at + marker.len() + 9..]);
+        } else {
+            out.push_str(&line.replacen(marker, "", 1));
+        }
+    }
+    out
 }
 
 /// `outcome` of a failed command, as the start of a message.

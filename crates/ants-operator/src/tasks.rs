@@ -1,6 +1,6 @@
 //! Tasks as humans run them from the command line (`ants task`, `ants board`): the tasks read from the log and the
 //! boards ([`ants_daemon::tasks::Stores`]), which tasks are ready and why the others are not computed with
-//! [`TaskSet`], the one rule every reader shares; a change asked of the keeper in `ants signer` with a human's
+//! [`TaskSet`], the one rule every reader shares; a change asked of `ants keeper` with a human's
 //! credentials, or kept by the CLI itself on an open server ([`asker`]); each refusal the keeper answers said as a
 //! sentence telling what to do ([`refusal`]); and the tasks printed as lines and tables. The board as `ants board show`
 //! prints it is [`board::BoardView`].
@@ -133,7 +133,7 @@ pub async fn review_blockers(
             _ => None,
         }
     } else {
-        let keeping = ants_daemon::tasks::keeper::Keeping::signer(client.clone());
+        let keeping = ants_daemon::tasks::keeper::Keeping::keeper(client.clone());
         ants_daemon::tasks::blockers::reviews(&keeping, &nats.me.id, board, task).await.ok()
     }
 }
@@ -179,22 +179,22 @@ pub fn unknown_text(detector: &UnknownDetector) -> String {
     format!("  [{}] {status}: {}", detector.kind.as_str(), detector.detail)
 }
 
-/// Where the CLI asks for a change of the tasks: of `ants signer` with a human's credentials, which write nothing of
-/// the log; on an open server, without credentials, of a keeper of its own, which checks as the signer does. Refused
+/// Where the CLI asks for a change of the tasks: of `ants keeper` with a human's credentials, which write nothing of
+/// the log; on an open server, without credentials, of a keeper of its own, which checks as `ants keeper` does. Refused
 /// with an ant's credentials, naming the MCP tools through which an ant changes tasks.
 pub async fn asker(nats: &Nats<'_>, client: &async_nats::Client, js: &async_nats::jetstream::Context) -> Result<Asker> {
     if !nats.me.role.is_human() {
         bail!(
             "changing tasks with `ants task` needs a human's credentials; those of {} are an ant's: an ant changes tasks \
-             through the MCP tools `task`, `task_wait`, `task_done` and `task_release`, which ask the keeper in `ants \
-             signer` as the ant",
+             through the MCP tools `task`, `task_wait`, `task_done` and `task_release`, which ask the keeper in \
+             `ants-server serve` or `ants-server keeper` as the ant",
             nats.me.id
         );
     }
     if nats.creds.is_none() {
         return Asker::local(client.clone(), js, nats.domain).await;
     }
-    Ok(Asker::signer(client.clone()))
+    Ok(Asker::keeper(client.clone()))
 }
 
 /// Ask `asker` for `op` as the human `me`: the task changed and the stream sequence of its record, or why not, said as
@@ -215,8 +215,8 @@ pub fn outcome(outcome: Option<TaskOutcome>) -> Result<(TaskId, u64)> {
         Some(TaskOutcome::Refused { refusal: r }) => bail!(refusal(&r)),
         Some(_) => bail!("unexpected blocker ledger answer to a task change"),
         None => bail!(
-            "nothing answered within {}: the keeper in `ants signer` changes the tasks, and `ants doctor` checks \
-             whether it answers",
+            "nothing answered within {}: `ants keeper` changes the tasks, and `ants doctor` checks whether it \
+             answers",
             short(TASKADM_WAIT)
         ),
     }
@@ -254,7 +254,7 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
             refusal.to_string()
         }
         TaskRefusal::Expired => "the request expired before the keeper took it: check that the clocks of this machine \
-                                 and of the one running `ants signer` agree, then ask again"
+                                 and of the one running `ants keeper` agree, then ask again"
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and ask again"),
         TaskRefusal::BoardPaused { board, .. } => format!("{refusal}: `ants board resume {board}` resumes it"),

@@ -1937,7 +1937,7 @@ impl Colony {
             let requests = tokio::spawn(async move { serve_requests(&serving, &keeper).await.unwrap() });
             tokio::task::yield_now().await;
             self.client.flush().await.unwrap();
-            (js, stores, Keeping::signer(client.clone()), Some(requests))
+            (js, stores, Keeping::keeper(client.clone()), Some(requests))
         } else {
             (&self.js, self.stores.clone(), Keeping::local(self.client.clone(), self.js.clone(), None), None)
         };

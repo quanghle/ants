@@ -313,7 +313,7 @@ async fn senders_store_their_own_attachments_and_ants_read_those_of_the_messages
 }
 
 #[tokio::test]
-async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_ants_signer() {
+async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_ants_keeper() {
     use ants_daemon::records::reactions::{self, Answering, Reacted};
     use ants_proto::{ReactionChange, ReactionsOutcome, ReactionsRequest};
 
@@ -356,14 +356,12 @@ async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_an
     let quiet = timeout(Duration::from_millis(300), heard.next()).await;
     assert!(quiet.is_err(), "a reaction is no message: {quiet:?}");
 
-    // `ants signer`'s credentials answer an ant's requests, for the messages it reads only.
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
+    // `ants keeper`'s credentials answer an ant's requests, for the messages it reads only.
+    let as_keeper =
+        crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, WAIT).await.unwrap();
     let serving = tokio::spawn(reactions::serve(
-        approver.client.clone(),
-        approver.hub().clone(),
+        as_keeper.client.clone(),
+        as_keeper.hub().clone(),
         None,
         Answering::ListsAndChanges,
     ));
@@ -391,7 +389,7 @@ async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_an
 }
 
 #[tokio::test]
-async fn signer_metrics_count_live_human_thumbs_on_ant_replies_only() {
+async fn keeper_metrics_count_live_human_thumbs_on_ant_replies_only() {
     use ants_daemon::records::reactions;
     use ants_proto::{HumanEntry, Reaction, ReactionChange, ReactionsRequest, Role};
     use ants_test_support::{eventually_within, free_port};
@@ -423,19 +421,11 @@ async fn signer_metrics_count_live_human_thumbs_on_ant_replies_only() {
     assert!(reactions::add(&h_js, None, &human, &old.id, &up).await.unwrap());
 
     let metrics = ([127, 0, 0, 1], free_port()).into();
-    let config = server.dir().join("signer.toml");
-    let team = server.dir().join("auth");
-    std::fs::write(&config, "").unwrap();
-    let options = crate::signing::signer::Options {
-        config: &config,
-        approval_timeout: WAIT,
-        reconnect: WAIT * 6,
-        tick: WAIT,
-        metrics: Some(metrics),
-    };
-    let serving = crate::signing::signer::serve(&server.url, &team, None, &options, |_, _| {}, std::future::pending());
+    let creds = crate::test_support::keeper::creds(&server.dir().join("auth"), None).unwrap();
+    let options = crate::keeper::Options { metrics: Some(metrics), ..crate::keeper::Options::default() };
+    let serving = crate::keeper::serve(&server.url, Some(&creds), None, &options, std::future::pending());
     let test = async {
-        eventually_within(WAIT, "the signer reaction watch bound and healthy", async || {
+        eventually_within(WAIT, "the keeper reaction watch bound and healthy", async || {
             scrape(metrics, "/healthz").await.is_ok_and(|(status, _)| status == 200)
         })
         .await;
@@ -466,14 +456,14 @@ async fn signer_metrics_count_live_human_thumbs_on_ant_replies_only() {
         assert_eq!(exposition.lines().filter(|l| l.starts_with("ants_")).collect::<Vec<_>>(), expected);
     };
     tokio::select! {
-        result = serving => panic!("the signer stopped: {result:?}"),
+        result = serving => panic!("the keeper stopped: {result:?}"),
         () = test => {}
     }
 }
 
-/// `ants signer` reads every run's records, to check the run an ant names as a trail's source, and writes none.
+/// `ants keeper` reads every run's records, to check the run an ant names as a trail's source, and writes none.
 #[tokio::test]
-async fn ants_signer_reads_the_runs_ants_save_trails_from() {
+async fn ants_keeper_reads_the_runs_ants_save_trails_from() {
     use ants_proto::{RunId, TRAIL_RUNS_BUCKET, trail_session_key};
     let Some(server) = Server::start() else { return };
     let dev_a = p("dev-a");
@@ -482,13 +472,11 @@ async fn ants_signer_reads_the_runs_ants_save_trails_from() {
     h_js.create_stream(ants_daemon::hub::trail_runs_config()).await.unwrap();
     let key = trail_session_key(&dev_a, &RunId::generate());
     DirectKv::new(&a_js, None, TRAIL_RUNS_BUCKET).await.unwrap().put(&key, b"{}".to_vec()).await.unwrap();
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    let keeper = DirectKv::whole(approver.hub(), None, TRAIL_RUNS_BUCKET).await.unwrap().past_relays();
+    let as_keeper =
+        crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, WAIT).await.unwrap();
+    let keeper = DirectKv::whole(as_keeper.hub(), None, TRAIL_RUNS_BUCKET).await.unwrap().past_relays();
     assert_eq!(keeper.get(&key).await.unwrap().as_deref(), Some(&b"{}"[..]));
-    assert!(denied(keeper.put(&key, b"{}".to_vec())).await, "the signer writes no run");
+    assert!(denied(keeper.put(&key, b"{}".to_vec())).await, "the keeper writes no run");
 }
 
 /// Revoking the last key of a conductor no daemon serves ends its unfinished runs, each owner told why on the run's
@@ -770,7 +758,7 @@ async fn js_put(js: &jetstream::Context, bucket: &str, key: &str) {
 }
 
 #[tokio::test]
-async fn humans_and_the_signer_write_the_team_directory_and_ants_read_it() {
+async fn humans_and_the_keeper_write_the_team_directory_and_ants_read_it() {
     use ants_daemon::records::direct_kv::Lookup;
     use ants_proto::{TEAM_DIRECTORY_KEY, TEAMS_BUCKET, Team, TeamDirectory};
     let Some(server) = Server::start() else { return };
@@ -792,18 +780,16 @@ async fn humans_and_the_signer_write_the_team_directory_and_ants_read_it() {
     assert!(denied(read.update(TEAM_DIRECTORY_KEY, b"{}".to_vec(), last)).await, "an ant's credentials write none");
     assert!(denied(read.put("other", b"{}".to_vec())).await, "nor another key");
 
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    let keeper = DirectKv::whole(approver.hub(), None, TEAMS_BUCKET).await.unwrap().past_relays();
+    let as_keeper =
+        crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, WAIT).await.unwrap();
+    let keeper = DirectKv::whole(as_keeper.hub(), None, TEAMS_BUCKET).await.unwrap().past_relays();
     assert!(keeper.update(TEAM_DIRECTORY_KEY, serde_json::to_vec(&directory).unwrap(), last).await.unwrap());
     assert!(!written.update(TEAM_DIRECTORY_KEY, b"{}".to_vec(), last).await.unwrap(), "compare-and-set");
 
-    // The signer reads a human's entry, which the name of a team a lead creates must not be.
+    // The keeper reads a human's entry, which the name of a team a lead creates must not be.
     let humans = h_js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
     let entry = ants_proto::HumanEntry::new(human.clone());
     humans.put(human.as_str(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
-    let entries = DirectKv::new(approver.hub(), None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let entries = DirectKv::new(as_keeper.hub(), None, ants_proto::HUMANS_BUCKET).await.unwrap();
     assert!(matches!(entries.lookup(human.as_str()).await.unwrap(), Lookup::Value(_)));
 }

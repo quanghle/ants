@@ -23,6 +23,7 @@ pub(crate) use ants_tui::text;
 
 // Channels, teams, tasks and tool requests.
 mod channel;
+mod keeper;
 mod tasks;
 pub mod teams;
 mod tools;
@@ -125,7 +126,7 @@ pub fn service_args(args: Vec<String>) -> Result<()> {
     if command == Some("channel") && nested(&mut options) != Some("serve") {
         anyhow::bail!("channel: only channel serve is an ants-server command");
     }
-    if matches!(command, Some("serve" | "keeper" | "db")) {
+    if matches!(command, Some("serve" | "db")) {
         anyhow::bail!("{}: the service implementation is owned by a later service task", command.unwrap());
     }
     let service_doctor = command == Some("doctor");

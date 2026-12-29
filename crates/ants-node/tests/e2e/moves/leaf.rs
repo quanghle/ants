@@ -65,6 +65,7 @@ pub fn an_ant_moves_between_leaf_machines_and_back() {
         docs.0,
     );
     let mut signer = team.signer(&format!("{CONFIG}{template}"));
+    let _keeper = team.keeper();
     let ants = [
         ("lead", format!("{{ {TOOLS_ENV} = \"1\" }}")),
         ("dev-b", format!("{{ ANTS_TEST_PROMPT_GATE = {:?} }}", busy.0)),

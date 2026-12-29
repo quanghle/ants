@@ -12,7 +12,7 @@ use futures::StreamExt as _;
 use crate::cmd::{
     ant::AntCommand, assistant::AssistantCommand, attachment::AttachmentCommand, auth::AuthCommand,
     board::BoardCommand, bridge::BridgeCommand, channel::ChannelCommand, colony::ColonyCommand, dead::DeadCommand,
-    doctor, enroll::EnrollCommand, harness::HarnessCommand, hook::HookCommand, inbox, keys::KeysCommand,
+    doctor, enroll::EnrollCommand, harness::HarnessCommand, hook::HookCommand, inbox, keeper, keys::KeysCommand,
     leaf::LeafCommand, login, milestone::MilestoneArgs, notify::NotifyCommand, remind::RemindCommand, renew,
     schedule::ScheduleCommand, send, setup, signer, spend::SpendArgs, task::TaskCommand, team::TeamCommand,
     thread::ThreadCommand, tools::ToolsCommand, trail::TrailCommand, webhook::WebhookCommand,
@@ -48,6 +48,7 @@ pub(crate) fn operator(command: clap::Command) -> clap::Command {
             matches!(
                 sub.get_name(),
                 "signer"
+                    | "keeper"
                     | "init"
                     | "setup"
                     | "auth"
@@ -182,8 +183,8 @@ pub(crate) enum Command {
     /// @TEAM`). Each ant and each team is on one team at most, so teams form a forest.
     #[command(subcommand)]
     Team(TeamCommand),
-    /// Tasks: the work of a board, each assigned to an ant, a team, a human or none, changed through the keeper in
-    /// `ants signer` with a human's credentials. Which tasks are ready, and why the others are not, is read from the task
+    /// Tasks: the work of a board, each assigned to an ant, a team, a human or none, changed through
+    /// `ants keeper` with a human's credentials. Which tasks are ready, and why the others are not, is read from the task
     /// log, the same for every reader. How tasks start, wait and stall: docs/tasks.md.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -192,7 +193,7 @@ pub(crate) enum Command {
     #[command(subcommand)]
     Board(BoardCommand),
     /// Milestones: a release goal over the tasks of one or more boards, each board consenting, with its own target
-    /// and candidate, changed through the keeper in `ants signer` by a board's lead or a human. `--release-version`
+    /// and candidate, changed through the keeper by a board's lead or a human. `--release-version`
     /// names the release a milestone or a board aims at, publishing nothing; `ants --version` is the CLI's version.
     /// How milestones scope, hold, freeze and complete: docs/design/milestones.md.
     Milestone(MilestoneArgs),
@@ -417,13 +418,19 @@ pub(crate) enum Command {
     /// `request_ant` tool), until stopped: at once for a request within the policy of the [[ant_template]] tables of
     /// --config (the template lists the manager, has room under its max_ants among the live keys the bus issued,
     /// and bounds the request), on a human's approval of a tool request of the manager otherwise (`ants tools`, ntfy,
-    /// Slack, Telegram). Names taken, ants added by added ants and forged requests are refused. Also answers ants'
-    /// reactions requests (their `react` and `list_reactions` tools, `ants react` with an ant's credentials) for the
-    /// messages each ant reads, and the renewal requests (`ants renew`) of devices registered with `ants login`,
+    /// Slack, Telegram). Names taken, ants added by added ants and forged requests are refused. Also answers the
+    /// renewal requests (`ants renew`) of devices registered with `ants login`,
     /// renewing them while their grant holds; every [registration] sweep, revokes those whose GitHub users left the
     /// policy's organizations and teams.
     #[expect(rustdoc::broken_intra_doc_links, reason = "clap help text: brackets name config tables")]
     Signer(signer::SignerArgs),
+    /// Keep the colony's tasks, teams, saved trails and reactions for its ants, holding no account key, until stopped:
+    /// answer ants' task changes, team changes (`manage_team`), trail saves (`save_trail`, `remove_trail`) and
+    /// reactions requests (`react`, `list_reactions`), and put the version it runs for `ants doctor`. Connect with
+    /// the credentials of `ants auth keeper` as --creds on the hub, which also create the buckets held in memory again
+    /// after a restart of nats-server; behind a leaf node whose uplink carries `ants auth leaf --keeper`, without
+    /// credentials. Run one per colony, on a machine whose user cannot read the auth directory.
+    Keeper(keeper::KeeperArgs),
     /// Register a device of a human with a GitHub sign-in: generate its NKey here, ask `ants signer` on the hub with
     /// the bus's bootstrap credentials, show GitHub's device login page and the code to enter there, and wait for
     /// the credentials or a refusal (repeating the request every 5 s, for up to 15 min, until Ctrl-C). Then write

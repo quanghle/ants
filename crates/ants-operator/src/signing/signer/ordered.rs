@@ -323,7 +323,7 @@ async fn retire(
     if push_error.is_none() {
         crate::signing::retire::clean_consumers(url, approver.js_domain(), dir, ant).await;
     }
-    let (leaf_jwt, leaf_error) = match leave_team(approver, ant).await {
+    let (leaf_jwt, leaf_error) = match leave_team(approver, url, ant).await {
         Ok(()) => leave_leaf(approver, request, machine, asked, revoked).await,
         Err(e) => (None, Some(format!("{e:#}"))),
     };

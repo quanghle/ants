@@ -108,7 +108,7 @@ async fn identities(js: &jetstream::Context, ants: &[&str]) {
 }
 
 #[tokio::test]
-async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
+async fn a_human_runs_a_board_and_its_tasks_through_ants_keeper() {
     let Some(server) = Server::start() else { return };
     let creds = server.creds_as(&p("alice"), Role::Human);
     let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
@@ -123,7 +123,7 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     };
     Box::pin(team(&nats, squid)).await.unwrap();
     let (client, keeper_js) = server.keeper().await;
-    let signer = tokio::spawn(ants_daemon::tasks::keeper::serve(client, keeper_js, None, None));
+    let serving = tokio::spawn(ants_daemon::tasks::keeper::serve(client, keeper_js, None, None));
 
     // A board first: the keeper refuses a task of none, saying how to make it.
     let refused = run_task(&nats, "create 'Port the button' --board sq").await.unwrap_err();
@@ -212,7 +212,7 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     references_with_human_credentials(&nats, &ship).await;
     dependencies_with_human_credentials(&nats).await;
     supply_input_with_human_credentials(&nats, &as_ant).await;
-    signer.abort();
+    serving.abort();
 }
 
 /// A board's channel has to exist; naming it adds the ants under the board's team, those not members yet, and
@@ -308,7 +308,7 @@ async fn dependencies_with_human_credentials(nats: &Nats<'_>) {
 async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>) {
     let waiting = created(&run_task(nats, "create 'Use the SVG' --board sq --assign dev-a").await.unwrap());
     let (client, js) = as_ant.connect("test").await.unwrap();
-    let ask = keeper::Asker::signer(client);
+    let ask = keeper::Asker::keeper(client);
     let change = |change, fence| {
         let mut request =
             TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: waiting.parse().unwrap(), change });
@@ -426,7 +426,7 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
     };
     Box::pin(team(&nats, squid)).await.unwrap();
     let (client, keeper_js) = server.keeper().await;
-    let signer = tokio::spawn(keeper::serve(client, keeper_js, None, None));
+    let serving = tokio::spawn(keeper::serve(client, keeper_js, None, None));
     run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
     let button = created(&run_task(&nats, "create 'Port the button' --board sq --assign dev-a").await.unwrap());
     let (a_client, _) = server.connect(&p("dev-a")).await;
@@ -504,7 +504,7 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
     assert!(run_board(&nats, "show sq").await.unwrap().contains("triage: none"));
     let ready = run_task(&nats, "ready --board sq --unassigned").await.unwrap();
     assert!(ready.contains(task.as_str()), "accepted, it is ready for the team: {ready}");
-    signer.abort();
+    serving.abort();
 }
 
 #[tokio::test]
@@ -573,7 +573,7 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
     Box::pin(team(&nats, create("squid", Some("zelda"), "dev-a"))).await.unwrap();
     Box::pin(team(&nats, create("loose", None, "dev-c"))).await.unwrap();
     let (client, keeper_js) = server.keeper().await;
-    let signer = tokio::spawn(keeper::serve(client, keeper_js, None, None));
+    let serving = tokio::spawn(keeper::serve(client, keeper_js, None, None));
     run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
     run_board(&nats, "create ot --title 'Odd tasks' --team loose").await.unwrap();
 
@@ -739,5 +739,5 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
     let why: serde_json::Value =
         serde_json::from_str(&run_task(&nats, &format!("why {held} --json")).await.unwrap()).unwrap();
     assert!(!why["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "focus_hold"), "{why}");
-    signer.abort();
+    serving.abort();
 }

@@ -42,6 +42,7 @@ pub(crate) mod harness;
 pub(crate) mod hook;
 pub(crate) mod inbox;
 pub(crate) mod init;
+pub(crate) mod keeper;
 pub(crate) mod keys;
 pub(crate) mod leaf;
 pub(crate) mod login;
@@ -143,6 +144,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Renew(args) => renew::run(&conn, args).await,
         Command::Keys(command) => keys::run(&conn, command).await,
         Command::Signer(args) => signer::run(&conn, args).await,
+        Command::Keeper(args) => keeper::run(&conn, args).await,
         Command::Enroll(command) => enroll::run(&conn, command).await,
         Command::Leaf(command) => leaf::run(&conn, command).await,
         Command::Bridge(command) => bridge::run(command).await,

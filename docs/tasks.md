@@ -88,8 +88,9 @@ the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or
   is assigned to may release it, with a reason, to the requester's lead (for a human's request, back to the pool).
 - **Attempts** are the daemon's: only the attempt's ant starts and changes it (its branch, its waits); a lead may also
   end it as lost. Only the named person, a lead of the board, the board's owner or an admin from a device carrying
-  the admin role can supply missing input to an `input` wait; an admin's proof is refused until the keeper's
-  permissions grant the revocation reads ([admin proofs](auth.md#admin-proofs-on-task-waits)).
+  the admin role can supply missing input to an `input` wait; an admin's proof is refused when the keeper's
+  credentials do not grant the revocation reads, or it has no bus account (version 9 grants the standalone keeper
+  those reads; [admin proofs](auth.md#admin-proofs-on-task-waits)).
 - **The board's owner** answers a `person` or `input` wait at any task of the board, whoever it names
   ([what ends a person wait](#what-ends-a-person-wait), [supplying missing input](#supplying-missing-input)). The
   task's log records who answered for whom, and the person named still answers their own wait.
@@ -145,7 +146,7 @@ task's board (its owner with no lead), on the board's notice thread.
 
 `ANTS_REQUIRE_TOOLS=1 cargo test -p ants-node --test e2e -- a_shared_milestone` (about two and a half minutes, needs
 `nats-server`) runs milestones in a throwaway colony (`crates/ants-node/tests/e2e/milestones.rs`). The colony has boards
-`ants`, `hub` and `web`, a lead and a worker ant on each, `ants signer` and stub harnesses. It has no forge and no
+`ants`, `hub` and `web`, a lead and a worker ant on each, `ants signer`, `ants-server serve` (the task keeper) and stub harnesses. It has no forge and no
 remote, so nothing is tagged, published or deployed. A human uses `ants milestone` and `ants task`; the leads use the
 `milestone` tool. The scenario checks the following:
 
@@ -160,7 +161,7 @@ remote, so nothing is tagged, published or deployed. A human uses `ants mileston
   are held until their board turns backlog or spillover on.
 - A prerequisite reached through two blockers starts once, ahead of a higher-priority backlog task.
 - A task waiting on a person is carried over with its attempt and wait unchanged.
-- After the signer and a daemon restart, the CLI and the tool read the same milestone as before.
+- After the signer, HTTP service (task keeper) and a daemon restart, the CLI and the tool read the same milestone as before.
 - The freeze holds a feature until an exception, but not a bug in any milestone or none.
 - Each board's candidate is recorded, verified and signed off, and completion clears every focus.
 - The counts are exact, and every task is started exactly once.
@@ -393,7 +394,7 @@ deploys a release. Publishing each release stays its project's own act, before o
   read subjects `ants.taskread.*` ([auth.md](auth.md#wire-acls-and-verification-invariants)), rights of permissions
   version 5, which v0.16.0 and earlier releases lack. Moving from version 4 takes `ants auth push` first (the new
   `ants.kv` export and import), then every credential renewed or reissued into staged files installed with the new
-  release's clients, `ants signer`, whose keeper answers the reads, among them, then `ants init` with a human's
+  release's clients, `ants-server serve` or `ants-server keeper`, whose keeper answers the reads, among them, then `ants init` with a human's
   current credentials ([Credentials across upgrades](auth.md#credentials-across-upgrades)). Credentials without
   these rights read nothing: `ants milestone` fails naming `ants renew`, `ants task why` prints no keeper line, the
   tool's `why` says `focus hold: not read`, and the Milestones view of `ants chat` stays out of the nav.
@@ -835,7 +836,7 @@ filter still describe ownership.
 
 A pull request of the colony's own forge (`BASE/ACCOUNT/REPO#N`) and its check runs (`BASE/ACCOUNT/REPO/runs/ID`), `BASE` the forge's
 base URL as its announcement gives it (scheme, host and port: `http://127.0.0.1:14840` for a forge served so), need no
-trail and no polling: the forge puts what it holds into the bucket `ants_forge_state`, and the keeper (`ants signer`)
+trail and no polling: the forge puts what it holds into the bucket `ants_forge_state`, and the keeper (`ants keeper`)
 judges every armed `pull_request` and `ci_run` wait on them from the latest value of its key, in a pass at each change, at
 each append to the task log, at its start and every minute. The ant's own daemon does not check such a wait.
 
@@ -1189,7 +1190,7 @@ or a related one), each in a line with its kind, task, owner, elapsed time, caus
 detectors that could not judge the colony or the task's board. It reads with the ant's credentials, as the CLI does,
 but only what could name the task: the histories of the wait cycles through it and the queue entries of the ants
 holding it, within the tool's 3-second budget (`blockers: not read (timed out)` past it). Tasks are named by id
-alone, never by title; the signer supplies just stack parent, state and conflict evidence, so an ant reads no forge
+alone, never by title; the keeper supplies just stack parent, state and conflict evidence, so an ant reads no forge
 state. Missing-review evidence is read through the keeper, not from the forge bucket.
 The public task read `review_blockers` takes an optional `board` and `task`; its `review_blockers` outcome carries
 `reviews`, each with `task`, optional `episode`, `pull_request`, `head`, `verified_nanos`, `status`, `cause_code`, `cause`

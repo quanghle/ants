@@ -53,11 +53,11 @@ fn attachment_rights(user: &UserId, role: Role) -> Vec<String> {
     ]
 }
 
-/// What an ant asks `ants signer` for, each on a subject naming it: an ant added from a template, should it manage one;
-/// the reactions to a message it reads, and adding or removing its own; saving a trail as its own or removing one it
-/// saved; changing a team it manages; changing the tasks, which the keeper in `ants signer` checks; and reading the
-/// milestones, removal previews and why a task waits, which the keeper answers.
-fn signer_requests(user: &UserId) -> [String; 7] {
+/// What an ant asks of the colony's services, each on a subject naming it: of `ants signer`, an ant added from a
+/// template, should it manage one; of `ants keeper`, the reactions to a message it reads, and adding or removing its
+/// own; saving a trail as its own or removing one it saved; changing a team it manages; and changing the tasks, which
+/// `ants keeper` checks, and reading milestones, removal previews and why a task waits, which the keeper answers.
+fn service_requests(user: &UserId) -> [String; 7] {
     [
         subject::antreq(user),
         subject::reactions(user),
@@ -133,7 +133,7 @@ impl Permissions {
     ///
     /// Every ant and human reads the saved trails ([`TRAILS_BUCKET`]) by direct gets naming no subject, and a human puts
     /// and deletes any. A trail's key is its name, so no subject can name its saver: an ant writes none, but asks
-    /// `ants signer` to save a trail as its own or remove one it saved ([`crate::SaveTrailRequest`], on
+    /// `ants keeper` to save a trail as its own or remove one it saved ([`crate::SaveTrailRequest`], on
     /// [`subject::save_trail`]), which writes only new trails and replaces or removes only those the ant saved
     /// ([`crate::Saver`], [`Permissions::for_trail_keeper`]). An ant gets, puts and deletes only the records of the trail runs it conducts
     /// ([`subject::trail_runs`]), and reads one back past messages a stream relayed onto it through its own consumer
@@ -154,12 +154,12 @@ impl Permissions {
     /// creates the bucket and puts the directory by compare-and-set (`team_rights`), telling what it changed on its own
     /// status subjects ([`subject::status_of`]), as an ant tells its progress. The directory is one entry for
     /// every team, so no subject can hold an ant to the teams it manages: an ant writes none of it, but asks
-    /// `ants signer` to change a team it manages ([`crate::TeamAdminRequest`], on [`subject::teamadm`],
+    /// `ants keeper` to change a team it manages ([`crate::TeamAdminRequest`], on [`subject::teamadm`],
     /// [`Permissions::for_team_keeper`]).
     ///
     /// Every ant and human reads the task log ([`TASKS_BUCKET`]), the boards ([`BOARDS_BUCKET`]) and what is due to
     /// whom ([`TASK_QUEUE_BUCKET`]) by direct gets naming no subject. No subject ties a task to its assignee or creator,
-    /// so neither writes the log: an ant asks the keeper in `ants signer` on its own subject ([`subject::taskadm`]), a
+    /// so neither writes the log: an ant asks `ants keeper` on its own subject ([`subject::taskadm`]), a
     /// human on its own a token longer ([`subject::taskadm_human`]), which no ant's credentials carry, and the keeper
     /// writes once it checked who may make the change ([`crate::TaskRequest`], [`Permissions::for_task_keeper`]). An
     /// ant follows the queue by ordered consumers, for what is due to it and to its teams. A human also creates the
@@ -426,7 +426,7 @@ impl Permissions {
         ]);
         publish.extend(Self::done_rights(user));
         publish.extend(Self::task_queue_rights());
-        publish.extend(signer_requests(user));
+        publish.extend(service_requests(user));
         // Deleting its channel consumer as its retirement stops it, so it does not keep piling up, and where that one
         // stands, as `ants queue` lists it.
         publish.extend([

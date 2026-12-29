@@ -3,7 +3,7 @@
 //! keepers one is stored and the other answered `changed` or decided again; it answers a repeat with its first answer
 //! and stores it once, a keeper started on a log too, drops a request on another's subject, keeps what is due to whom
 //! and what each ant holds from the log, and a daemon without credentials keeps the log itself with the same checks,
-//! writing the queue again from it as the signer does; it makes the review tasks a board's policy names, and keeps
+//! writing the queue again from it as the keeper does; it makes the review tasks a board's policy names, and keeps
 //! the trail rule of an attempt.
 
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::bus::{self, relayed};
 /// Share the local keeper with MCP after the forge has announced its origin.
 pub(crate) fn announced(asker: &Asker, origin: &str) -> Keeping {
     asker.local.as_ref().unwrap().set_forge(Some(origin.to_owned()));
-    Keeping(Way::Signer(asker.clone()))
+    Keeping(Way::Keeper(asker.clone()))
 }
 
 /// eng (lead `boss`) holding backend (lead `dev-a`, with dev-b).
@@ -216,7 +216,7 @@ fn thread() -> ants_proto::ThreadId {
 }
 
 #[tokio::test]
-async fn the_keeper_checks_each_change_and_answers_through_the_signer() {
+async fn the_keeper_checks_each_change_and_answers_through_the_keeper() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
     let serving = tokio::spawn(serve(client, js.clone(), None, None));
@@ -534,7 +534,7 @@ async fn a_daemon_without_credentials_keeps_the_log_with_the_same_checks() {
 }
 
 #[tokio::test]
-async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_signer_does() {
+async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_keeper_does() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
     let every = Duration::from_millis(50);
@@ -579,7 +579,7 @@ async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_
     let raise = change(&human(), &epic, TaskChange::Prioritized { priority: 0 });
     let Ok(TaskOutcome::Applied { last, .. }) = first.answer(&raise).await else { panic!() };
 
-    // A keeper started afterwards, as `ants signer` does on reconnecting, holds the log from its last records.
+    // A keeper started afterwards, as `ants keeper` does on reconnecting, holds the log from its last records.
     let second = Keeper::open(&js, None).await.unwrap();
     assert_eq!(second.answer(&raise).await.unwrap(), TaskOutcome::Applied { task: epic.clone(), last }, "a repeat");
     assert_eq!(second.stores().task(&epic).await.unwrap().unwrap().events.len(), 2, "stored once");

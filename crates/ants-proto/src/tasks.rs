@@ -3,7 +3,7 @@
 //!
 //! Every change of a task is a [`TaskEvent`] in the task log, [`TASKS_BUCKET`], one key per task
 //! ([`TaskId::key`]), each message a [`TaskRecord`] holding the event and the task as it left it, so a task's state is
-//! the fold of its events ([`Task::fold`]) and its last record. Only the keeper in `ants signer` writes the log, by
+//! the fold of its events ([`Task::fold`]) and its last record. Only `ants keeper` writes the log, by
 //! compare-and-set on the key's last message, once it checked the change ([`TaskRequest`]): who may make it
 //! ([`Rights`]), its dependencies ([`TaskSet::check_write`]) and at most one live [`Attempt`] ([`Task::apply`]). Which
 //! tasks are ready, in which order, and why the others are not, is the same pure rule for every reader

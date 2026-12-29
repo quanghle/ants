@@ -551,7 +551,7 @@ pub const IN_MEMORY: [Object; 2] = [Object::Colony, Object::Presence];
 
 /// Create each bucket of [`IN_MEMORY`] that is missing, as [`ensure_unseen_bucket`] does, so that the heartbeats of
 /// daemons, CLIs and web pages are stored again after a restart of nats-server: what a human's CLI does when its
-/// presence cannot be put, and `ants signer` on the hub at every beat. One already there costs one request, answered
+/// presence cannot be put, and `ants keeper` on the hub at every beat. One already there costs one request, answered
 /// without an error, and stays as it is. Fails with the first error, after trying each.
 pub async fn ensure_in_memory(js: &jetstream::Context) -> Result<()> {
     let mut first = None;
@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(sequence, seq);
     }
 
-    /// `ants signer` creates the buckets held in memory every few seconds: those already there answer no error, and one
+    /// `ants keeper` creates the buckets held in memory every few seconds: those already there answer no error, and one
     /// a KV client created allowing rollups gets them denied.
     #[tokio::test]
     async fn creating_the_buckets_held_in_memory_again_fails_no_request() {

@@ -2,7 +2,7 @@
 //! the messages, each under its reactor's key ([`reaction_key`]), so credentials let each user add and remove only its
 //! own. A reaction is no message: it reaches no inbox, wakes no ant, marks nothing read and ends no wait for a reply.
 //! Humans read them all ([`load`], [`watch`]) and add and remove their own ([`add`], [`remove`]). Ants read those to the
-//! messages they read, and add and remove their own, by asking ([`ask`], [`request`]): `ants signer`, or for a list a
+//! messages they read, and add and remove their own, by asking ([`ask`], [`request`]): `ants keeper`, or for a list a
 //! human's `ants webhook serve`, answers ([`serve`]) once it found the ant reads the message ([`readable`]); a daemon
 //! on a server without credentials answers its ants itself ([`answer`]).
 

@@ -33,7 +33,7 @@ flowchart LR
     end
     subgraph hub["ants-e2e-hub (machine hub)"]
         hnats["nats-server<br/>JetStream domain hub<br/>leaf port 7422"]
-        hsvc["ants signer · ants channel serve"]
+        hsvc["ants signer · ants keeper<br/>ants channel serve"]
         hd["ants daemon<br/>hub-ant · sage-ant · system-messenger"]
         bob["ants CLI<br/>human bob"]
     end
@@ -650,7 +650,7 @@ hub ants --creds /demo/home/.config/ants/auth/hub-ant.creds react "$M" rocket
 
 **Expect** `thread show` prints `reacted thumbs-up: alice` and `reacted eyes: alice` under the reply (the second by a
 prefix); after `--remove` only `eyes` is stored (`reactions` in `--json`). Nothing starts: the count of `ended:` lines
-is the same 30 s later, and the reply is still unread in alice's inbox. With `leaf-ant`'s credentials the signer
+is the same 30 s later, and the reply is still unread in alice's inbox. With `leaf-ant`'s credentials the keeper
 applies `rocket` (`reacted rocket: leaf-ant`) and takes it away; `hub-ant`, which does not read the thread, is refused
 (`none hub-ant reads`).
 
@@ -1176,7 +1176,7 @@ alice team list --json
 
 **Expect** the add order is `refused`, naming `the name crew-$t is taken by a team`, and no ant `crew-$t` joins the
 colony; `team create leaf-ant` fails naming `the name leaf-ant is taken by an ant or a human`; `hub-ant`'s reply
-holds the signer's refusal, `the name alice is taken by an ant or a human`, and the directory holds no team `alice`.
+holds the keeper's refusal, `the name alice is taken by an ant or a human`, and the directory holds no team `alice`.
 
 ### G5 · A post mentioning a team wakes its lead; a team is no channel member (P2, 1 prompt)
 

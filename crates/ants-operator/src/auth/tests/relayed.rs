@@ -136,7 +136,7 @@ async fn a_message_a_stream_relayed_onto_a_subject_an_ant_may_not_publish_is_ref
     let heard = timeout(WAIT, requests.next()).await.unwrap().unwrap();
     assert!(!relayed::heard_relayed(&heard), "a human's request is heard as published");
 
-    // The signer's requests: a relayed request to remove dev-b's trail changes nothing.
+    // The keeper's requests: a relayed request to remove dev-b's trail changes nothing.
     let serving = tokio::spawn(keeper::serve(h.clone(), h_js.clone(), None));
     let theirs = trail("agent('build')", Saver::Ant { user: dev_b.clone() });
     saved.put("deploy", serde_json::to_vec(&theirs).unwrap()).await.unwrap();
@@ -148,7 +148,7 @@ async fn a_message_a_stream_relayed_onto_a_subject_an_ant_may_not_publish_is_ref
         TrailChange::Save { trail: SavedTrail { name: "release".parse().unwrap(), ..theirs.clone() }, last: None },
     );
     b.publish(subject::save_trail(&dev_b), serde_json::to_vec(&renaming).unwrap().into()).await.unwrap();
-    crate::test_support::eventually("the signer saves dev-b's own request", async || {
+    crate::test_support::eventually("the keeper saves dev-b's own request", async || {
         saved.get("release").await.unwrap().is_some()
     })
     .await;

@@ -1,7 +1,7 @@
 //! The tasks as a human's client reads and changes them ([`crate::tasks`]): a task with its history, a board's tasks,
 //! the boards and what is due to a holder, each read by batched direct gets naming no subject, past the messages a
 //! stream relayed ([`Client::task`], [`Client::board_tasks`], [`Client::boards`], [`Client::due`]); and a change asked
-//! of the keeper in `ants signer` as the client's human, repeated while no answer comes ([`Client::ask_task`]).
+//! of `ants keeper` as the client's human, repeated while no answer comes ([`Client::ask_task`]).
 
 use ants_proto::{
     BOARDS_BUCKET, Board, BoardPrefix, Requester, TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKADM_WAIT, TASKS_BUCKET,
@@ -22,7 +22,7 @@ impl Client {
         TaskRequest::new(&Requester::Human(self.session.human.clone()), op)
     }
 
-    /// Ask the keeper in `ants signer` for `request`, a request of the client's human ([`Client::task_request`]),
+    /// Ask `ants keeper` for `request`, a request of the client's human ([`Client::task_request`]),
     /// repeating it every [`TASKADM_REPEAT`] while no answer comes: the answer, None when nothing answered within
     /// [`TASKADM_WAIT`].
     pub async fn ask_task(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>, Error> {

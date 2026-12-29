@@ -150,7 +150,7 @@ async fn the_forge_and_the_keeper_behind_a_leaf_node_reach_the_forge_state_on_th
 
     let machine: Machine = "forge".parse().unwrap();
     let uplink = team.join("leaf-forge.creds");
-    let members = Members { forge: true, enroll_approver: true, ..Default::default() };
+    let members = Members { forge: true, ..Default::default() };
     issue_leaf_for(&team, &machine, &members, Some(&domain), &uplink).unwrap();
     let (jwt, _) = read_creds(&uplink).unwrap();
     let carried = allowed(&verified_body(&jwt).unwrap().1);

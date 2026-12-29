@@ -281,16 +281,26 @@ pub fn sign_channel_manager(dir: &Path, js_domain: Option<&JsDomain>, public_key
 /// `.creds` file to `out`: it hears the requests of tasks, teams, trails and reactions, answers each, and keeps the
 /// buckets held in memory ([`Permissions::for_keeper`]).
 pub fn issue_keeper(dir: &Path, js_domain: Option<&JsDomain>, out: &Path) -> Result<()> {
+    issue_keeper_with(dir, js_domain, true, out)
+}
+
+/// [`issue_keeper`], keeping the buckets held in memory only with `hub_buckets`, as a keeper behind a leaf node does
+/// not.
+pub(crate) fn issue_keeper_with(dir: &Path, js_domain: Option<&JsDomain>, hub_buckets: bool, out: &Path) -> Result<()> {
     let key = KeyPair::new_user();
-    let jwt = sign_keeper(dir, js_domain, &key.public_key())?;
+    let jwt = sign_keeper_with(dir, js_domain, hub_buckets, &key.public_key())?;
     write_secret(out, &creds(&jwt, &seed(&key)?))
 }
 
 /// Sign the user JWT of the keeper for `public_key`, with the permissions [`issue_keeper`] gives, and record its key.
 pub fn sign_keeper(dir: &Path, js_domain: Option<&JsDomain>, public_key: &str) -> Result<String> {
+    sign_keeper_with(dir, js_domain, true, public_key)
+}
+
+fn sign_keeper_with(dir: &Path, js_domain: Option<&JsDomain>, hub_buckets: bool, public_key: &str) -> Result<String> {
     check_user_key(public_key)?;
     let account = load(&dir.join(ACCOUNT_SEED))?;
-    let permissions = Permissions::for_keeper(true).with_js_domain(js_domain);
+    let permissions = Permissions::for_keeper(hub_buckets).with_js_domain(js_domain);
     let name = UserId::keeper();
     let jwt = user_jwt(&account, public_key, name.as_str(), permissions, json!({}), None)?;
     issued::record(dir, &Issued::new(public_key, name.as_str(), Kind::Keeper, None)?)?;

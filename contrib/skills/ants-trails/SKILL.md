@@ -469,7 +469,7 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
   or another ant saved goes only by a human's `ants trail rm`.
 - Saving and removing are refused on a thread a webhook or schedule started, on a step of a run started there, and
   on the thread of an attempt, live or ended, at a task of untrusted origin.
-- With authentication, `ants signer` makes each save and removal for the ant: when it does not answer, saving and
+- With authentication, `ants keeper` makes each save and removal for the ant: when it does not answer, saving and
   removing fail until it runs again.
 - **From a dream.** A sage's `trail` finding outlines a trail (name, description, args with examples, phases) for an
   approach repeated across threads. First check `find_trails` with its description: when a saved trail already serves

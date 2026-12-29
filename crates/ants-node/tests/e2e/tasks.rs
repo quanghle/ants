@@ -1,12 +1,12 @@
 //! A task board under load, on a server with credentials: boards of three teams, their ants served by several daemons
 //! whose stub harnesses work each task through the task tools as its title plans it (done, failed, released, parked on
 //! a time, another task, background commands, a person or reviews), two humans assigning, deferring, closing and
-//! reopening tasks meanwhile and answering the waits on them, every daemon and `ants signer`, which keeps the log, each
-//! killed (SIGKILL) and restarted twice mid-run. Every task, the keeper's reviews too, ends closed, each change asked
-//! stored at most once and as its requester was answered; no two ants work one task at once; every fired wait reaches
-//! its ant; each task's log replays to its last record; the queue empties; and the keeper answers the humans within
-//! [`KEEPER_BOUND`] while it runs. Each daemon's private memory is sampled and reported (a debug build is no measure of
-//! the release footprint, so it is reported, not held to the 10 MB limit).
+//! reopening tasks meanwhile and answering the waits on them, every daemon and `ants keeper`, which keeps the log, each
+//! killed (SIGKILL) and restarted twice mid-run, `ants signer` running beside it. Every task, the keeper's reviews too,
+//! ends closed, each change asked stored at most once and as its requester was answered; no two ants work one task at
+//! once; every fired wait reaches its ant; each task's log replays to its last record; the queue empties; and the
+//! keeper answers the humans within [`KEEPER_BOUND`] while it runs. Each daemon's private memory is sampled and
+//! reported (a debug build is no measure of the release footprint, so it is reported, not held to the 10 MB limit).
 //!
 //! By default 12 ants on 2 daemons and 150 tasks, which runs in a few minutes. `ANTS_STRESS=N` serves 12×N ants on N+1
 //! daemons and creates 150×N tasks.
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,8 +65,10 @@ pub fn a_loaded_task_board_closes_each_task_once() {
         colony.ok(colony.base(&["auth", "user", ant, "--out", &colony.creds(ant)]));
     }
     colony.ok(colony.user("alice", &["init"]));
+    colony.ok(colony.base(&["auth", "keeper", "--out", &colony.creds("keeper")]));
 
-    let signer = Arc::new(Mutex::new(colony.signer(1)));
+    let signer = colony.signer(1);
+    let keeper = Arc::new(Mutex::new(colony.keeper(1)));
     let daemons: Arc<Mutex<Vec<Daemon>>> =
         Arc::new(Mutex::new((0..daemon_count).map(|d| colony.daemon(d, daemon_count, &ants, 1)).collect()));
     let logs = {
@@ -155,13 +157,13 @@ pub fn a_loaded_task_board_closes_each_task_once() {
         }));
     }
     let killer = {
-        let (colony, signer, daemons, windows, kills, ants) =
-            (colony.clone(), signer.clone(), daemons.clone(), windows.clone(), kills.clone(), ants.clone());
+        let (colony, keeper, daemons, windows, kills, ants) =
+            (colony.clone(), keeper.clone(), daemons.clone(), windows.clone(), kills.clone(), ants.clone());
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let alice = runtime.block_on(Human::connect(&colony, "alice"));
             let mut runs = vec![1; daemon_count];
-            let mut signer_run = 1;
+            let mut keeper_run = 1;
             for round in 0..2 {
                 for d in 0..daemon_count {
                     // The schedule of the kills, which are to land mid-run: the load goes on for this long between
@@ -175,12 +177,12 @@ pub fn a_loaded_task_board_closes_each_task_once() {
                     held[d] = colony.daemon(d, daemon_count, &ants, runs[d]);
                     drop(held);
                     if d == daemon_count / 2 {
-                        // The same schedule: the signer goes down while the daemon restarted is still catching up.
+                        // The same schedule: the keeper goes down while the daemon restarted is still catching up.
                         std::thread::sleep(Duration::from_secs(3));
                         let killed = stub::now_ms();
-                        signer.locked().kill();
-                        signer_run += 1;
-                        *signer.locked() = colony.signer(signer_run);
+                        keeper.locked().kill();
+                        keeper_run += 1;
+                        *keeper.locked() = colony.keeper(keeper_run);
                         probe_keeper(&runtime, &alice, Duration::from_secs(60));
                         windows.locked().push((killed, stub::now_ms()));
                     }
@@ -200,7 +202,7 @@ pub fn a_loaded_task_board_closes_each_task_once() {
         })
     };
     killer.join().unwrap();
-    // The load goes on this long after the last restart, which the daemons and the signer must take as they catch up.
+    // The load goes on this long after the last restart, which the daemons and the keeper must take as they catch up.
     std::thread::sleep(Duration::from_secs(5));
     stop_chaos.store(true, Ordering::Relaxed);
     println!("load and kills over at {:.1?}", started.elapsed());
@@ -257,7 +259,10 @@ pub fn a_loaded_task_board_closes_each_task_once() {
             problems.push(format!("daemon {d} exited"));
         }
     }
-    if !signer.locked().running() {
+    if !keeper.locked().running() {
+        problems.push("ants keeper exited".to_owned());
+    }
+    if !signer.running() {
         problems.push("ants signer exited".to_owned());
     }
     report(&histories, &turns, &asked, &windows, &counts.locked(), &footprint);
@@ -266,7 +271,8 @@ pub fn a_loaded_task_board_closes_each_task_once() {
     let _ = std::fs::remove_dir_all(&colony.dir);
 }
 
-/// The scenario's directory, auth directory and server: the `ants` commands of its humans, ants, daemons and signer.
+/// The scenario's directory, auth directory and server: the `ants` commands of its humans, ants, daemons, signer and
+/// keeper.
 #[derive(Clone)]
 pub(super) struct Colony {
     pub(super) dir: PathBuf,
@@ -326,20 +332,25 @@ impl Colony {
         std::fs::write(&config, "").unwrap();
         let mut command = self.base(&["signer", "--config", config.to_str().unwrap()]);
         command.env("ANTS_NATS_URL", &self.url).env("RUST_LOG", "info");
-        let signer = Daemon::spawn(&mut command, self.dir.join(format!("signer.{run}.log")));
+        Daemon::spawn(&mut command, self.dir.join(format!("signer.{run}.log")))
+    }
+
+    /// The service keeper for task reads, separate from the standalone keeper exercised by the stress scenario.
+    pub(super) fn service(&self, run: usize) -> Daemon {
         self.ok(self.base(&["auth", "server"]));
         let keys: serde_json::Value = serde_json::from_str(&self.ok(self.base(&["auth", "keys", "--json"]))).unwrap();
         let account = keys["bus"].as_str().unwrap();
         let service = self.dir.join("service.toml");
         std::fs::write(&service, format!("[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{account}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"", self.dir.join("service-state").display(), self.url, self.auth.join("server.creds").display())).unwrap();
         let log = self.dir.join(format!("service.{run}.log"));
-        let child = super::service_command(&service)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(log).unwrap())
-            .spawn()
-            .unwrap();
-        *signer.extra.borrow_mut() = Some(child);
-        signer
+        Daemon::spawn(&mut super::service_command(&service), log)
+    }
+
+    /// `ants keeper` with its own credentials and no auth directory, its log `keeper.RUN.log`.
+    fn keeper(&self, run: usize) -> Daemon {
+        let mut command = self.user("keeper", &["keeper"]);
+        command.env_remove("ANTS_AUTH_DIR").env("RUST_LOG", "info");
+        Daemon::spawn(&mut command, self.dir.join(format!("keeper.{run}.log")))
     }
 
     /// Daemon `d` of `count`, serving every `count`-th of `ants` from the `d`-th, its log `daemon-D.RUN.log`.
@@ -400,7 +411,7 @@ impl Colony {
             .collect()
     }
 
-    /// The last lines of every log of the daemons and the signer.
+    /// The last lines of every log of the daemons, the signer and the keeper.
     pub(super) fn logs(&self) -> String {
         let mut names: Vec<_> = std::fs::read_dir(&self.dir)
             .into_iter()

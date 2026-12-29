@@ -3,7 +3,7 @@
 //! ([`board_tasks_of`]), the boards of [`BOARDS_BUCKET`] ([`boards_of`]) and what is due to a holder in
 //! [`TASK_QUEUE_BUCKET`], with what each ant holds ([`due_of`]); and how a task stands with the trail rule, as every
 //! client says it ([`trail_text`], [`trail_mark`], [`trail_gate`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
-//! daemon's (`ants_daemon::tasks`) for an ant, the CLI and `ants signer`, both by batched direct gets naming no
+//! daemon's (`ants_daemon::tasks`) for an ant, the CLI and `ants keeper`, both by batched direct gets naming no
 //! subject, skipping the messages a stream relayed.
 
 use std::fmt::Write as _;

@@ -1,5 +1,5 @@
 //! Tests of the doctor's team checks: a team with no lead, nor any above it, a lead not live, an owner no human, an
-//! unknown member and a team taking the name of an ant or a human; and whether `ants signer` answers each ant's team
+//! unknown member and a team taking the name of an ant or a human; and whether `ants keeper` answers each ant's team
 //! changes.
 
 use std::collections::BTreeSet;
@@ -103,7 +103,7 @@ fn a_lead_unread_in_the_colony_is_not_warned_of() {
 }
 
 #[tokio::test]
-async fn the_team_changes_check_tells_whether_the_signer_answers() {
+async fn the_team_changes_check_tells_whether_the_keeper_answers() {
     let Some(server) = Server::start() else { return };
     let dev_a: UserId = "dev-a".parse().unwrap();
     let creds = server.creds_as(&dev_a, Role::Ant);
@@ -125,18 +125,17 @@ async fn the_team_changes_check_tells_whether_the_signer_answers() {
     let none = named(&checks, "ant dev-a team changes")[0];
     assert_eq!(none.status, Status::Warn, "{none}");
     assert!(none.detail.starts_with("nothing answers its team changes"), "{none}");
+    assert!(none.fix[0].contains("scripts/install-units.sh --keeper-only CREDS"), "{none}");
 
     let (human, js) = server.connect_as(&"alice".parse().unwrap(), Role::Human).await;
     js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
     drop(human);
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let keeping = ants_daemon::teams::keeper::serve(approver.client.clone(), approver.hub().clone(), None);
-    let signer = tokio::spawn(keeping);
+    let as_keeper =
+        crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, wait).await.unwrap();
+    let keeping = ants_daemon::teams::keeper::serve(as_keeper.client.clone(), as_keeper.hub().clone(), None);
+    let serving = tokio::spawn(keeping);
     let checks = check_team_changes(&loaded.ants, &setup, wait).await;
     let answered = named(&checks, "ant dev-a team changes")[0];
-    assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants signer answers manage_team"));
-    signer.abort();
+    assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants keeper answers manage_team"));
+    serving.abort();
 }

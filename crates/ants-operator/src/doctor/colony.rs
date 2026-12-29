@@ -8,8 +8,8 @@ use super::{Check, Identity, NETWORK_TIMEOUT};
 use crate::ants::avatars::{Depth, Faces};
 use crate::release::versions;
 
-/// The versions of ants every daemon, webhook, schedule and channel manager runs ([`versions::running`]), and whether
-/// credentials renewed with this ants suit them all.
+/// The versions of ants every daemon, webhook, schedule, channel manager and keeper runs ([`versions::running`]), and
+/// whether credentials renewed with this ants suit them all.
 pub(super) async fn check_versions(js: &jetstream::Context, identity: &Identity) -> Check {
     let check = "versions";
     if !identity.me.role.is_human() {
@@ -26,7 +26,7 @@ pub(super) async fn check_versions(js: &jetstream::Context, identity: &Identity)
         versions::mixed(&running.components).map(|v| format!("mixed: {v}")).into_iter().collect();
     notes.extend(running.unseen);
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
-    let renewing = "renewing ant, webhook, channel manager and leaf credentials";
+    let renewing = "renewing ant, webhook, channel manager, keeper and leaf credentials";
     match versions::renewal(&running.components) {
         versions::Renewal::Allowed => Check::ok(
             check,

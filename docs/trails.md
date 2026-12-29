@@ -268,7 +268,7 @@ Humans save and remove any trail. An ant saves one with `save_trail` ([Starting 
 or from a finished run of an inline script it conducted, under the same checks, and under a name neither the colony nor
 the conductor machine's `~/.ants/trails` has a trail of. It replaces only a trail it saved, and only with `replace`, and
 removes only one it saved, with `remove_trail`; it does neither from an untrusted thread ([Trust](#trust)). Ant
-credentials write no saved trail: with authentication, `ants signer` saves and removes them for ants, checking each is
+credentials write no saved trail: with authentication, `ants keeper` saves and removes them for ants, checking each is
 the ant's own and that the run it is saved from is a finished run of that script in the ant's own run records
 ([auth.md](auth.md)), so both tools need it running. A saved trail records who saved it, a human or an ant, and the run
 an ant saved it from; a human saving under a taken name replaces the trail, an ant's included, and

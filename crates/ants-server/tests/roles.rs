@@ -2,6 +2,65 @@
 
 use std::process::Command;
 
+#[cfg(unix)]
+mod keeper_bus {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    pub fn listener() -> TcpListener {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+    pub fn url(listener: &TcpListener) -> String {
+        format!("nats://{}", listener.local_addr().unwrap())
+    }
+    pub fn reached(listener: &TcpListener) -> bool {
+        match listener.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
+    pub fn wait(child: &mut Running, listener: &TcpListener) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(child.0.try_wait().unwrap().is_none(), "keeper stopped before reaching the bus");
+            if reached(listener) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "keeper did not reach {}", url(listener));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    pub fn start(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Running {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ants-server"));
+        command
+            .args(args)
+            .env("HOME", home)
+            .env_remove("ANTS_CONFIG")
+            .env_remove("ANTS_NATS_URL")
+            .env_remove("ANTS_JS_DOMAIN")
+            .env_remove("ANTS_CREDS")
+            .env_remove("ANTS_COLONY")
+            .stderr(Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        Running(command.spawn().unwrap())
+    }
+}
+
 #[test]
 fn service_help_and_operator_flags_keep_their_names() {
     let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ants-server")).args(args).output().unwrap();
@@ -18,6 +77,10 @@ fn service_help_and_operator_flags_keep_their_names() {
     let signer = run(&["signer", "--help"]);
     assert!(signer.status.success());
     assert!(String::from_utf8(signer.stdout).unwrap().contains("--config"));
+    let keeper = run(&["keeper", "--help"]);
+    assert!(keeper.status.success());
+    let keeper = String::from_utf8(keeper.stdout).unwrap();
+    assert!(keeper.contains("--colony") && keeper.contains("ANTS_COLONY") && keeper.contains("profile"), "{keeper}");
     let daemon = run(&["daemon", "--help"]);
     assert!(!daemon.status.success());
 }
@@ -44,6 +107,97 @@ fn channel_serve_accepts_nested_global_options() {
     let output = run(&["channel", "--nats", "nats://localhost:4222", "list", "--help"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("only channel serve"), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn keeper_reaches_the_bus_named_by_its_config_unless_a_flag_or_environment_sets_it() {
+    use keeper_bus::{listener, reached, start, url, wait};
+
+    let dir = ants_test_support::scratch_dir("keeper-config-bus");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".ants")).unwrap();
+    let default = listener();
+    let explicit = listener();
+    let config = dir.join("keeper.toml");
+    std::fs::write(home.join(".ants/config.toml"), format!("nats = '{}'\n", url(&default))).unwrap();
+    std::fs::write(&config, format!("nats = '{}'\n", url(&explicit))).unwrap();
+    let mut child = start(&home, &["keeper", "--config", config.to_str().unwrap()], &[]);
+    wait(&mut child, &explicit);
+    assert!(!reached(&default), "the keeper must not try the default config's bus");
+    drop(child);
+
+    let mut child = start(&home, &["--nats", &url(&default), "keeper", "--config", config.to_str().unwrap()], &[]);
+    wait(&mut child, &default);
+    assert!(!reached(&explicit), "the flag must override the keeper config");
+    drop(child);
+
+    let mut child =
+        start(&home, &["keeper", "--config", config.to_str().unwrap()], &[("ANTS_NATS_URL", &url(&default))]);
+    wait(&mut child, &default);
+    assert!(!reached(&explicit), "the environment must override the keeper config");
+    drop(child);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn keeper_reaches_its_named_colony_profile_bus_even_when_its_config_is_missing_or_names_another_bus() {
+    use keeper_bus::{listener, reached, start, url, wait};
+
+    let dir = ants_test_support::scratch_dir("keeper-colony-config-bus");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".ants")).unwrap();
+    let default = listener();
+    let work = listener();
+    let wrong = listener();
+    let config = dir.join("keeper.toml");
+    let auth = dir.join("auth");
+    let creds = home.join(".ants/keeper.creds");
+    ants_operator::auth::init(&auth).unwrap();
+    ants_operator::auth::issue_keeper(&auth, None, &creds).unwrap();
+    std::fs::write(
+        home.join(".ants/config.toml"),
+        format!(
+            "nats = '{}'\n[colonies.work]\nnats = '{}'\ncreds = 'keeper.creds'\njs_domain = 'work'\n",
+            url(&default),
+            url(&work)
+        ),
+    )
+    .unwrap();
+    let args = ["keeper", "--colony", "work", "--creds", creds.to_str().unwrap(), "--config", config.to_str().unwrap()];
+    for text in [Some(format!("nats = '{}'\n", url(&wrong))), Some(String::new()), None] {
+        if let Some(text) = text {
+            std::fs::write(&config, text).unwrap();
+        } else {
+            std::fs::remove_file(&config).unwrap();
+        }
+        let mut child = start(&home, &args, &[]);
+        wait(&mut child, &work);
+        assert!(!reached(&default), "a named colony must not try the machine's bus");
+        assert!(!reached(&wrong), "a named colony must not try the work config's bus");
+        drop(child);
+    }
+
+    let mut child = start(&home, &["keeper", "--config", config.to_str().unwrap()], &[("ANTS_COLONY", "work")]);
+    wait(&mut child, &work);
+    assert!(!reached(&default));
+    drop(child);
+
+    let mut child = start(
+        &home,
+        &["--nats", &url(&wrong), "keeper", "--colony", "work", "--config", config.to_str().unwrap()],
+        &[],
+    );
+    wait(&mut child, &wrong);
+    assert!(!reached(&work), "the flag must override the named colony profile");
+    drop(child);
+
+    let mut child = start(&home, &args, &[("ANTS_NATS_URL", &url(&wrong))]);
+    wait(&mut child, &wrong);
+    assert!(!reached(&work), "the environment must override the named colony profile");
+    drop(child);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

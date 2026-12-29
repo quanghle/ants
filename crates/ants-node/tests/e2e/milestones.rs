@@ -1,7 +1,7 @@
 //! Milestones in a throwaway colony: boards `ants`, `hub` and `web`, each of its own team with a lead ant and a worker
 //! ant, the leads served by one daemon whose stub harnesses call the `milestone` tool as asked, the workers by another
-//! whose stub harnesses work each task as its title plans it (`tasks/stub.rs`), and `ants signer` keeping the log. A
-//! human drives the CLI, the leads the MCP tool, against the same keeper.
+//! whose stub harnesses work each task as its title plans it (`tasks/stub.rs`), and `ants-server serve` keeping the
+//! log as the task keeper. A human drives the CLI, the leads the MCP tool, against the same keeper.
 //!
 //! Without a focus the workers start by priority (the control). Then, the workers' daemon down: a single-board
 //! non-release milestone on `web`, focused, and a shared release milestone of `ants` with `hub` and `web` taking part,
@@ -13,8 +13,8 @@
 //! prerequisite on `web` of a blocker on `hub` that two blockers on `ants` and `web` need started
 //! exactly once ahead of a competing higher-priority task. A task waiting on a person is carried over to the next
 //! milestone with its attempt and its wait unchanged; with a review of a done blocker and a prerequisite of a scoped
-//! task open, the signer and the workers' daemon are killed and restarted, the milestone, its pending review and the
-//! prerequisite's hold read the same before and after, by the CLI as by the tool, and the backlog's hold alike by
+//! task open, the signer, HTTP service (task keeper) and workers' daemon are killed and restarted, the milestone, its
+//! pending review and the prerequisite's hold read the same before and after, by the CLI as by the tool, and the backlog's hold alike by
 //! `task why` of both; the freeze holds a task but not a bug until an exception; each board's candidate is recorded,
 //! verified and signed off; completion clears the focus and the backlog starts, and tags or commits nothing in the
 //! ants' repositories. Every task is started exactly once.
@@ -69,6 +69,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     }
     let refs_before: Vec<String> = if git { repos.iter().map(|r| refs(r)).collect() } else { Vec::new() };
     let mut signer = c.colony.signer(1);
+    let mut service = c.colony.service(1);
     let leads: Vec<&str> = BOARDS.iter().map(|b| b.2).collect();
     let workers: Vec<&str> = BOARDS.iter().map(|b| b.3).collect();
     let tools = std::ffi::OsString::from("1");
@@ -268,7 +269,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     let fp = c.task_for("fp: done", "ants", 2, None, &["--milestone", &mn]);
     c.alice(&["task", "add-dependency", &ft, &fp]);
 
-    // Restart: the signer and the workers' daemon killed and started again read the same milestone, as the tool does.
+    // Restart: the signer, HTTP service (task keeper) and workers' daemon read the same milestone, as the tool does.
     let read = c.show(&ms);
     let counts = &read["overall"]["counts"];
     assert_eq!(
@@ -291,7 +292,9 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     assert_eq!(c.tool_hold(&ab), tool_held_ab, "the tool's why names the hold the CLI's does");
     drop(workers_daemon);
     drop(signer);
+    drop(service);
     signer = c.colony.signer(2);
+    service = c.colony.service(2);
     workers_daemon = serve_workers(6);
     let again = wait_until(LONG, LOOK, || c.try_show(&ms));
     assert_eq!(without(&again, &["as_of"]), without(&read, &["as_of"]), "the milestone replays as it was");
@@ -449,7 +452,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
             std::fs::write(dir.join(name), serde_json::to_string_pretty(&value).unwrap()).unwrap();
         }
     }
-    drop((workers_daemon, hub_daemon, signer));
+    drop((workers_daemon, hub_daemon, signer, service));
 }
 
 /// The colony as the scenario drives it.

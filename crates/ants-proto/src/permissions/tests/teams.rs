@@ -1,5 +1,5 @@
-//! Teams: humans write the team directory, ants and assistants read it and ask `ants signer` to change it, each on
-//! its own subject, and the signer reads the humans' entries that a new team's name must not be.
+//! Teams: humans write the team directory, ants and assistants read it and ask `ants keeper` to change it, each on
+//! its own subject, and the keeper reads the humans' entries that a new team's name must not be.
 
 use super::*;
 

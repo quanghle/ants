@@ -106,6 +106,7 @@ hub() {
     issue host-hub.creds ants auth host hub
     issue host-leaf.creds ants auth host leaf
     issue channel-manager.creds ants auth channel-manager
+    issue keeper.creds ants auth keeper
     issue bob.creds ants auth user bob --human
     issue alice.creds ants auth user alice --human --admin --label client
     issue leaf-leaf.creds ants auth leaf leaf --ant leaf-ant --ant gate-ant
@@ -175,6 +176,7 @@ EOF
     until ants init --creds "$auth/alice.creds" >>/demo/log/init.log 2>&1; do sleep 2; done
     keep github-stub python3 /usr/local/bin/ants-e2e-github-stub 8765
     keep signer ants signer --upgrade-check 0
+    keep keeper ants keeper --creds "$auth/keeper.creds" --upgrade-check 0
     keep channel ants channel serve --creds "$auth/channel-manager.creds" --upgrade-check 0
     keep daemon ants daemon --upgrade-check 0
 }

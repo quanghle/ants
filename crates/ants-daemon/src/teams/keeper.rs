@@ -1,5 +1,5 @@
 //! The team changes of ants ([`TeamAdminRequest`]): the directory is one entry for every team, so ant credentials
-//! write nothing of [`TEAMS_BUCKET`]; an ant asks ([`request`]) and `ants signer` answers ([`serve`]), writing for the
+//! write nothing of [`TEAMS_BUCKET`]; an ant asks ([`request`]) and `ants keeper` answers ([`serve`]), writing for the
 //! ant only what a lead may change of the teams it manages ([`TeamDirectory::apply_for_ant`]), on the directory as the
 //! ant read it. A daemon on a server without credentials answers its ant itself ([`answer`]).
 
@@ -108,7 +108,7 @@ pub async fn answer(
 }
 
 /// Answer the team changes of ants on `client`, in the queue group of every process that does, until the subscription
-/// ends: `ants signer`, with the credentials of [`Permissions::for_team_keeper`]. Each answer goes to the asking ant's
+/// ends: `ants keeper`, with the credentials of [`Permissions::for_team_keeper`]. Each answer goes to the asking ant's
 /// [`subject::teamadm_reply`] only, a request on another ant's subject goes unanswered, and a request repeated with the
 /// same id gets the first answer.
 ///
@@ -216,8 +216,8 @@ pub async fn request_within(
     Ok(None)
 }
 
-/// Where an ant's daemon changes the teams its ant manages: through `ants signer` on `client`, or on the directory
-/// itself, checking as the signer does, as a daemon without credentials does.
+/// Where an ant's daemon changes the teams its ant manages: through `ants keeper` on `client`, or on the directory
+/// itself, checking as the keeper does, as a daemon without credentials does.
 #[derive(Clone)]
 pub struct Changer {
     pub client: async_nats::Client,
@@ -225,13 +225,13 @@ pub struct Changer {
     pub identities: Option<DirectKv>,
     /// The humans' entries ([`HUMANS_BUCKET`]), which a team created must not be named after.
     pub humans: Option<DirectKv>,
-    /// Whether the signer writes: the daemon connected with credentials, which write nothing of [`TEAMS_BUCKET`].
-    pub signer: bool,
+    /// Whether the keeper writes: the daemon connected with credentials, which write nothing of [`TEAMS_BUCKET`].
+    pub keeper: bool,
 }
 
 impl Changer {
     /// Change the team `team` for `ant` with `ops`, read again and asked anew while the directory changes meanwhile,
-    /// telling observers what changed on the ant's status ([`super::tell`]). The outcome, None when no signer
+    /// telling observers what changed on the ant's status ([`super::tell`]). The outcome, None when no keeper
     /// answered.
     pub async fn change(
         &self,
@@ -245,7 +245,7 @@ impl Changer {
             let last = super::read(&self.kv).await?.map_or(0, |read| read.last);
             let mut ask = TeamAdminRequest::new(ant.clone(), team.clone(), ops.clone(), last);
             ask.thread_id.clone_from(&thread_id);
-            let outcome = if self.signer {
+            let outcome = if self.keeper {
                 request(&self.client, &ask).await?
             } else {
                 Some(answer(&self.kv, self.identities.as_ref(), self.humans.as_ref(), &ask).await?)

@@ -192,7 +192,7 @@ fn ants_store_and_read_back_only_their_own_timeline() {
 }
 
 /// The forge alone writes `ants_forge_state`, purging a key by a rollup of its subject without any right to purge the
-/// stream; `ants signer`'s task keeper reads and watches it; no ant, assistant or human writes it, and only a human
+/// stream; `ants keeper`'s task keeper reads and watches it; no ant, assistant or human writes it, and only a human
 /// (and the assistant acting for one) reads it, for `ants doctor`.
 #[test]
 fn only_the_forge_writes_its_state_and_the_task_keeper_reads_it() {

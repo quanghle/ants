@@ -1,6 +1,6 @@
-//! What an ant asks of `ants signer` to save a trail as its own or remove one it saved ([`SaveTrailRequest`]): a
+//! What an ant asks of `ants keeper` to save a trail as its own or remove one it saved ([`SaveTrailRequest`]): a
 //! trail's key is its name, which no subject ties to its saver, so ant credentials write nothing of
-//! [`TRAILS_BUCKET`] and the signer writes for the ant, on the subject naming it, only what the ant may.
+//! [`TRAILS_BUCKET`] and the keeper writes for the ant, on the subject naming it, only what the ant may.
 
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ pub const SAVE_TRAIL_REPEAT: Duration = Duration::from_secs(2);
 pub const SAVE_TRAIL_WAIT: Duration = Duration::from_secs(10);
 
 /// An ant's request to save a trail as its own or remove one it saved, on [`subject::save_trail`]: core NATS, not
-/// stored. Only `ants signer` answers, on [`subject::save_trail_reply`], which only the ant reads, writing
+/// stored. Only `ants keeper` answers, on [`subject::save_trail_reply`], which only the ant reads, writing
 /// [`TRAILS_BUCKET`] for the ant only when the entry is still the one the ant checked and is absent or saved by the
 /// ant. The ant repeats the request with the same id while no answer arrives ([`SAVE_TRAIL_REPEAT`]); a repeat of a
 /// change made already is answered [`SaveTrailOutcome::Done`].

@@ -140,6 +140,58 @@ fn storage_hub() -> Option<(NatsServer, u16)> {
     Some((hub, leaf_port))
 }
 
+#[tokio::test]
+async fn short_lived_retirement_credentials_remove_an_ant_through_the_enroll_approver_leaf() {
+    use ants_daemon::teams;
+    use ants_proto::{KEEPER_INBOX, TEAM_DIRECTORY_KEY, TEAMS_BUCKET};
+
+    let leaf_port = free_port();
+    let Some(hub) = crate::test_support::spawn_hub(leaf_port, "feature_flags { js_api_reply_v2: true }") else {
+        return;
+    };
+    let team = hub.dir().join("auth");
+    let domain: JsDomain = "hub".parse().unwrap();
+    let (human, ant, stays) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
+    let human_creds = team.join("human.creds");
+    issue(&team, &human, Role::Human, Some(&domain), &human_creds).unwrap();
+    let hub_js = connect_to(&hub.url, &human_creds, Some(&domain), &human).await;
+    crate::test_support::put_team(&hub_js, "crew").await;
+    let kv = teams::open(&hub_js, Some(&domain)).await.unwrap();
+    let (mut directory, last) = teams::read_checked(&kv).await.unwrap();
+    directory.add(&p("crew"), &ant).unwrap();
+    directory.add(&p("crew"), &stays).unwrap();
+    assert!(teams::write(&kv, &directory, last).await.unwrap());
+
+    let machine: Machine = "approver".parse().unwrap();
+    let leaf_creds = team.join("leaf-approver.creds");
+    issue_leaf(&team, &machine, &[(human.clone(), Role::Human)], &[], EnrollApprover::With, Some(&domain), &leaf_creds)
+        .unwrap();
+    let leaf = leaf_with_jetstream(leaf_port, &team, &machine, &domain, &leaf_creds);
+    let (_, js) = bus::connect(&leaf.url, Some(&human_creds), Some(&domain), &human, "leaf-ready").await.unwrap();
+    let ready = async || {
+        let kv = teams::open(&js, Some(&domain)).await.map_err(|e| e.to_string())?;
+        teams::read_checked(&kv).await.map_err(|e| e.to_string())
+    };
+    assert_eq!(answered("leaf reaches the hub team directory", ready).await.0, directory);
+
+    let short_lived = crate::teams::keeper(&leaf.url, Some(&domain), &team, Duration::from_secs(5)).await.unwrap();
+    let leaf_kv = teams::open(&short_lived, Some(&domain)).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), teams::read_checked(&leaf_kv)).await.unwrap().unwrap();
+    assert_eq!(read.0, directory);
+    let removed = crate::teams::drop_ant_or_say(&short_lived, Some(&domain), &ant).await;
+    assert_eq!(removed, Some(format!("took {ant} off team crew")));
+    let hub_read = teams::read_checked(&kv).await.unwrap();
+    assert!(hub_read.0.holder(&ant).is_none());
+    assert_eq!(hub_read.0.team(&p("crew")).unwrap().members, [stays]);
+    assert!(crate::teams::drop_ant_or_say(&short_lived, Some(&domain), &ant).await.is_none());
+    assert_eq!(teams::read_checked(&kv).await.unwrap().1, hub_read.1);
+
+    let rights = allowed(&verified_body(&read_creds(&leaf_creds).unwrap().0).unwrap().1);
+    assert!(rights.publish.contains(&format!("$JS.{domain}.API.{}", subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY))));
+    assert!(rights.subscribe.contains(&format!("{KEEPER_INBOX}.>")));
+    assert!(!rights.subscribe.contains(&subject::ALL_TEAMADM_REQUESTS.to_owned()));
+}
+
 async fn storage_watcher(
     js: &jetstream::Context,
     domain: &JsDomain,

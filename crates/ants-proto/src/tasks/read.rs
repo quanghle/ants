@@ -133,7 +133,7 @@ pub enum TaskReadOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<TaskId>,
     },
-    /// The required parent chain of linked result pull requests, from the forge state the signer may read.
+    /// The required parent chain of linked result pull requests, from the forge state the keeper may read.
     ResultStacks {
         urls: Vec<String>,
     },

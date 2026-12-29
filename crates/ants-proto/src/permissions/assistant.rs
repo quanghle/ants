@@ -44,8 +44,8 @@ impl Permissions {
     /// or banning edges and retiring places of the trail map ([`TRAIL_MAP_BUCKET`]), whose moves and credits it puts as itself of its own
     /// runs, or saving and removing
     /// trails itself ([`TRAILS_BUCKET`]), which no subject ties to their saver: it saves them as an ant does, asking
-    /// `ants signer`, which records it as their saver, never its human; nor writing the team directory
-    /// ([`TEAMS_BUCKET`]), whose teams it changes as an ant does, through `ants signer`, those it leads alone. Nor does it decide approval requests on [`subject::ALL_APPROVAL_DECISIONS`]: it decides one for its human in a message to
+    /// `ants keeper`, which records it as their saver, never its human; nor writing the team directory
+    /// ([`TEAMS_BUCKET`]), whose teams it changes as an ant does, through `ants keeper`, those it leads alone. Nor does it decide approval requests on [`subject::ALL_APPROVAL_DECISIONS`]: it decides one for its human in a message to
     /// the ant (`on_behalf_of`), which waits for its human's confirmation, as readers ignore a stored decision carrying
     /// `on_behalf_of` and one stored there would keep its human's own from being stored. It sends admin orders for its
     /// human (`on_behalf_of`), which daemons hold for the human's confirmation. Nor does it change the team: no entry of [`HUMANS_BUCKET`] (where its human's grant stands) or [`CHANNELS_BUCKET`],

@@ -507,7 +507,7 @@ async fn tell_unserved(human: &Human, bus: &HumanBus, watch: Option<Watch>) -> s
 }
 
 /// Answer the ants asking for the reactions to the messages they read, with the credentials of `human`, which read
-/// every reaction, while the process runs; `ants signer` alone changes an ant's reactions.
+/// every reaction, while the process runs; `ants keeper` alone changes an ant's reactions.
 async fn answer_reactions(human: &UserId, bus: &HumanBus) -> std::convert::Infallible {
     let mut delay = Duration::from_secs(1);
     loop {

@@ -1,4 +1,4 @@
-//! Tests of the doctor's task checks: whether the keeper in `ants signer` answers each ant's task changes, whether the
+//! Tests of the doctor's task checks: whether `ants keeper` answers each ant's task changes, whether the
 //! bus keeps the task log it writes, credentials lacking the board's rights told apart and named for renewal, and what
 //! the boards hold that nothing moves: a team with no lead, a channel named that does not exist, tasks of ants no
 //! daemon serves, stalled and overdue tasks;
@@ -190,7 +190,7 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     // The keeper answers on the bus, telling a bus without the task log.
     let (client, keeper_js) = server.keeper().await;
     let keeping = ants_daemon::tasks::keeper::serve(client, keeper_js, None, None);
-    let signer = tokio::spawn(keeping);
+    let keeping = tokio::spawn(keeping);
     let checks = check_task_changes(&loaded.ants, &setup, wait).await;
     let unlogged = named(&checks, "ant dev-a task changes")[0];
     assert_eq!(unlogged.status, Status::Warn, "{unlogged}");
@@ -202,7 +202,7 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     let checks = check_task_changes(&loaded.ants, &setup, wait).await;
     let answered = named(&checks, "ant dev-a task changes")[0];
     assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants-server answers task changes"));
-    signer.abort();
+    keeping.abort();
 }
 
 /// Task `id` of untrusted origin, closed done by `ant`'s attempt `minutes` ago under `trails`, giving `skip` as its

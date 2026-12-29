@@ -22,7 +22,7 @@ flowchart LR
 
     subgraph hub["Hub"]
         hserver["nats-server<br/>JetStream domain: hub<br/>stream ANTS · 29 KV · ants_files"]
-        services["ants-server signer<br/>ants-server channel serve<br/>ants-server webhook serve"]
+        services["ants-server signer<br/>ants-server keeper<br/>ants-server channel serve<br/>ants-server webhook serve"]
         services <--> hserver
     end
 

@@ -1,6 +1,6 @@
 //! A nats-server with credentials that dies and comes back, under a daemon connected to it or to a leaf node of it.
-//! Every connection of the daemon (its ants', an assistant's among them, and the machine's host's) and of `ants signer`
-//! takes up what it did, asking for nothing its credentials deny, and the ants answer on. When the server lost the
+//! Every connection of the daemon (its ants', an assistant's among them, and the machine's host's), of `ants signer`
+//! and of `ants keeper` takes up what it did, asking for nothing its credentials deny, and the ants answer on. When the server lost the
 //! consumers the ants' messages come through, the daemon creates them again, and each message is answered once: those
 //! answered before, those sent while the consumers were gone and those sent after.
 
@@ -85,7 +85,8 @@ fn consumers_lost(name: &str, behind_leaf: bool) {
     colony.remove();
 }
 
-/// A hub with credentials, and a daemon of the ant dev-a and the assistant pa, and `ants signer`, connected to it.
+/// A hub with credentials, and a daemon of the ant dev-a and the assistant pa, `ants signer` and `ants keeper`,
+/// connected to it.
 struct Colony {
     dir: PathBuf,
     users: Users,
@@ -127,6 +128,7 @@ impl Colony {
         ok(self.users.base(&["auth", "user", "dev-a", "--out", &self.creds("dev-a")]));
         ok(self.users.base(&["auth", "user", "pa", "--assistant-of", "alice", "--out", &self.creds("pa")]));
         ok(self.users.base(&["auth", "host", "m1", "--out", &self.creds("host")]));
+        ok(self.users.base(&["auth", "keeper", "--out", &self.creds("keeper")]));
         ok(self.alice(&["init"]));
     }
 
@@ -148,7 +150,7 @@ impl Colony {
         Killed(leaf.spawn().unwrap())
     }
 
-    /// Start `ants signer` on the hub and the daemon connected to `url`.
+    /// Start `ants signer` and `ants keeper` on the hub and the daemon connected to `url`.
     fn serve(&mut self, url: &str) {
         let mut config = format!(
             "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"alice\"\nmachine = \"m1\"\n\
@@ -171,6 +173,13 @@ impl Colony {
             command.env("ANTS_NATS_URL", url).env("PATH", &bin).env("HOME", &self.dir).env("RUST_LOG", "info");
             self.serving.push(Daemon::spawn(&mut command, self.dir.join(format!("{what}.log"))));
         }
+        let mut keeper = self.users.base(&["--creds", &self.creds("keeper"), "keeper"]);
+        keeper
+            .env_remove("ANTS_AUTH_DIR")
+            .env("ANTS_NATS_URL", &self.hub.url)
+            .env("HOME", &self.dir)
+            .env("RUST_LOG", "info");
+        self.serving.push(Daemon::spawn(&mut keeper, self.dir.join("keeper.log")));
     }
 
     /// `ants` as alice, on the hub.

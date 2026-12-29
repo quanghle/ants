@@ -23,7 +23,7 @@ use super::keeper::{Keeping, read_of};
 /// How many holders' queues are read at once.
 const HOLDER_READS: usize = 8;
 
-/// The latest linked result URLs, bounded as the signer's read accepts them.
+/// The latest linked result URLs, bounded as the keeper's read accepts them.
 pub(crate) fn result_urls(set: &TaskSet) -> Vec<String> {
     set.result_urls()
 }
@@ -36,7 +36,7 @@ pub async fn forge(stores: &Stores, urls: &[String]) -> Forge {
     }
 }
 
-/// An ant asks the signer for just the safe parent/conflict fields, never reading the forge state itself.
+/// An ant asks the keeper for just the safe parent/conflict fields, never reading the forge state itself.
 pub(crate) async fn stacks(keeping: &Keeping, by: &UserId, urls: Vec<String>) -> Forge {
     if urls.is_empty() {
         return Forge::None;

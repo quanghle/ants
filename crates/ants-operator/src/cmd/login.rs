@@ -1019,13 +1019,8 @@ mod tests {
         let (http, service) = registration_http(&server, &team, &account).await;
         let (serving_url, serving_team, serving_config) = (server.url.clone(), team.clone(), config.clone());
         let serving = tokio::spawn(async move {
-            let options = signer::Options {
-                config: &serving_config,
-                approval_timeout: WAIT,
-                reconnect: WAIT * 3,
-                tick: REPEAT,
-                metrics: None,
-            };
+            let options =
+                signer::Options { config: &serving_config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
             Box::pin(signer::serve(&serving_url, &serving_team, None, &options, |_, _| {}, pending())).await.unwrap();
         });
         registration_ready(&http, &account).await;
@@ -1134,13 +1129,8 @@ mod tests {
             repeat: REPEAT,
         };
 
-        let options = signer::Options {
-            config: &signer_config,
-            approval_timeout: WAIT,
-            reconnect: WAIT * 3,
-            tick: REPEAT,
-            metrics: None,
-        };
+        let options =
+            signer::Options { config: &signer_config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
         let serving = Box::pin(signer::serve(&server.url, &team, None, &options, |_, _| {}, pending()));
         let asking = Box::pin(async {
             registration_ready(&http, &account).await;

@@ -1,5 +1,5 @@
 //! The saves and removals of ants' trails ([`SaveTrailRequest`]): ant credentials write nothing of [`TRAILS_BUCKET`],
-//! a trail's key naming no saver, so an ant asks ([`request`]) and `ants signer` answers ([`serve`]), writing for the
+//! a trail's key naming no saver, so an ant asks ([`request`]) and `ants keeper` answers ([`serve`]), writing for the
 //! ant only a trail it saves as its own, under a new name or over one it saved, and removing only one it saved, and
 //! recording a run as the trail's source only from the ant's own record of that run in [`TRAIL_RUNS_BUCKET`]. A daemon
 //! on a server without credentials answers its ant itself ([`answer`]).
@@ -130,7 +130,7 @@ pub async fn answer(kv: &DirectKv, runs: Option<&DirectKv>, request: &SaveTrailR
 }
 
 /// Answer the trail saves of ants on `client`, in the queue group of every process that does, until the subscription
-/// ends: `ants signer`, with the credentials of [`Permissions::for_trail_keeper`], reading the runs named as trails'
+/// ends: `ants keeper`, with the credentials of [`Permissions::for_trail_keeper`], reading the runs named as trails'
 /// sources by direct gets of [`TRAIL_RUNS_BUCKET`] naming no subject. Each answer goes to the asking ant's
 /// [`subject::save_trail_reply`] only, and a request on another ant's subject goes unanswered.
 ///

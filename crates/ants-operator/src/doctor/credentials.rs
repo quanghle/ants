@@ -248,3 +248,63 @@ pub(super) fn check_backup(team: &Path) -> Option<Check> {
         }
     })
 }
+
+/// Whether the keeper (`ants keeper`), which holds no account key, runs as a user that reads none, on the machine
+/// holding the colony's keys in `team`: with a keeper service installed for this user (`keeper_installed`), which it
+/// runs as, or the keeper's credentials (`keeper.creds`) beside the keys, which `ants keeper` run by hand or with no
+/// service reads as this user, warned when this user reads `account.nk` or `store.nk`, as one compromised keeper could
+/// then sign any credentials. Nothing where the keys are not.
+pub(super) fn check_keeper_isolation(team: &Path, keeper_installed: bool) -> Option<Check> {
+    let check = "keeper key isolation";
+    if !crate::auth::holds_colony(team) {
+        return None;
+    }
+    let creds = team.join("keeper.creds");
+    let creds_here = creds.exists();
+    if !keeper_installed && !creds_here {
+        return Some(Check::skip(check, "no keeper service installed here for this user, nor keeper.creds"));
+    }
+    let readable: Vec<String> = [crate::auth::ACCOUNT_SEED, crate::auth::STORE_SEED]
+        .into_iter()
+        .filter(|seed| std::fs::File::open(team.join(seed)).is_ok())
+        .map(|seed| team.join(seed).display().to_string())
+        .collect();
+    if readable.is_empty() {
+        return Some(Check::ok(check, format!("the keeper's user reads no account key in {}", team.display())));
+    }
+    let runs = if keeper_installed {
+        "the keeper service runs as this user".to_owned()
+    } else {
+        format!("the keeper's credentials, {}, lie beside the keys of this user", creds.display())
+    };
+    Some(Check::warn(
+        check,
+        format!("{runs}, who reads {}: a compromised keeper could sign any credentials", readable.join(" and ")),
+        vec![keeper_isolation_fix_for_config(team, None)],
+    ))
+}
+
+/// The key-isolation check with the configuration that may leave tasks to the HTTP service.
+pub(super) fn check_keeper_isolation_for_config(
+    team: &Path,
+    keeper_installed: bool,
+    config: Option<&Path>,
+) -> Option<Check> {
+    let mut check = check_keeper_isolation(team, keeper_installed)?;
+    if check.status == Status::Warn {
+        check.fix = vec![keeper_isolation_fix_for_config(team, config)];
+    }
+    Some(check)
+}
+
+/// The command installing a keeper that cannot read the account keys in `team`.
+pub(super) fn keeper_isolation_fix_for_config(team: &Path, config: Option<&Path>) -> String {
+    let no_tasks = config.is_some_and(|path| crate::keeper::service_tasks(path).is_ok_and(|tasks| tasks));
+    format!(
+        "run the keeper as an OS user that cannot read {}: copy its credentials there and run \
+         scripts/install-units.sh --no-daemon --no-nats --keeper CREDS{} as that user, then remove this user's \
+         keeper service and keeper.creds here",
+        team.display(),
+        if no_tasks { " --no-tasks" } else { "" }
+    )
+}

@@ -132,9 +132,9 @@ pub(super) async fn trails(bus: Bus<'_>, services: &Services, cancels: super::Ca
         attempts: services.attempts_kv.clone(),
         workers: config.pooling.trail_workers,
         notes: services.notes.clone(),
-        // Without credentials the server is open, with no `ants signer` to answer.
+        // Without credentials the server is open, with no `ants keeper` to answer.
         saves: match config.connection.creds {
-            Some(_) => crate::trail::SaveThrough::Signer,
+            Some(_) => crate::trail::SaveThrough::Keeper,
             None => crate::trail::SaveThrough::Bucket,
         },
         pause: config.pause.clone(),
@@ -534,7 +534,7 @@ async fn connect_mcp(mcp: &mut Mcp, bus: Bus<'_>, redactor: &std::sync::Arc<Reda
     mcp.with_files(crate::mcp::jetstream_files(js.clone()), config.harness.workdir.clone());
     mcp.with_redactor(redactor.clone());
     mcp.with_max_payload(bus::max_payload(client));
-    // Without credentials the server is open, with no `ants signer` to answer, and the daemon reads what it would.
+    // Without credentials the server is open, with no `ants keeper` to answer, and the daemon reads what it would.
     mcp.with_reaction_asker(match config.connection.creds {
         Some(_) => crate::mcp::nats_reaction_asker(client.clone()),
         None => crate::mcp::local_reaction_asker(js.clone(), config.connection.js_domain.clone()),
@@ -553,7 +553,7 @@ async fn connect_mcp(mcp: &mut Mcp, bus: Bus<'_>, redactor: &std::sync::Arc<Reda
     Ok(tasks)
 }
 
-/// Serve the team tools on `mcp`, changing teams through `ants signer` when the daemon connected with credentials, else
+/// Serve the team tools on `mcp`, changing teams through `ants keeper` when the daemon connected with credentials, else
 /// as it would; with a warning, none when the team directory cannot be named.
 async fn teams(mcp: &Mcp, bus: Bus<'_>) {
     let Bus { config, client, js, .. } = bus;
@@ -565,15 +565,15 @@ async fn teams(mcp: &Mcp, bus: Bus<'_>) {
             return;
         }
     };
-    let signer = config.connection.creds.is_some();
-    let (identities, humans) = if signer {
+    let keeper = config.connection.creds.is_some();
+    let (identities, humans) = if keeper {
         (None, None)
     } else {
         use crate::records::direct_kv::DirectKv;
         let identities = DirectKv::whole(js, domain, ants_proto::IDENTITIES_BUCKET).await.ok();
         (identities, DirectKv::new(js, domain, ants_proto::HUMANS_BUCKET).await.ok())
     };
-    let changer = crate::teams::keeper::Changer { client: client.clone(), kv, identities, humans, signer };
+    let changer = crate::teams::keeper::Changer { client: client.clone(), kv, identities, humans, keeper };
     mcp.with_teams(crate::mcp::nats_teams(changer, config.ant.clone()));
 }
 
@@ -590,7 +590,7 @@ pub(super) struct Tasks {
     pub(super) colony: Option<crate::colony::settings::Reader>,
 }
 
-/// Serve the task tools on `mcp`, asking the keeper in `ants signer` for changes when the daemon connected with
+/// Serve the task tools on `mcp`, asking `ants keeper` for changes when the daemon connected with
 /// credentials, else keeping the task log itself from the first change asked; none on a bus without the task board
 /// ([`crate::tasks::Stores::served`]). Returns the board, which the dispatcher shares.
 async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
@@ -601,7 +601,7 @@ async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
     let colony = crate::colony::settings::Reader::open(js, domain.as_ref()).await;
     let colony = colony.inspect_err(|e| tracing::warn!(error = format!("{e:#}"), "naming the colony's settings")).ok();
     let keeping = if config.connection.creds.is_some() {
-        Keeping::signer(client.clone())
+        Keeping::keeper(client.clone())
     } else {
         Keeping::local(client.clone(), js.clone(), domain)
     };

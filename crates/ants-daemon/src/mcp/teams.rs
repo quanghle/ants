@@ -1,5 +1,5 @@
 //! The team tools: `list_teams` shows the forest of teams, or one team with its members and their colony state, and
-//! `manage_team` changes a team the ant manages, its own or one beneath it, through `ants signer`
+//! `manage_team` changes a team the ant manages, its own or one beneath it, through `ants keeper`
 //! ([`crate::teams::keeper`]). A message to a team goes to its lead ([`Hub::addressed`]), a post's @mention of a team
 //! mentions its lead ([`Hub::through_teams`]), and `list_ants` and `route`
 //! keep to a team's ants, through its member teams, when given one ([`Hub::team_ants`]).
@@ -29,7 +29,7 @@ use crate::teams::{READ_TIMEOUT, Read};
 /// Reads the team directory: None when the bus keeps no teams.
 pub type TeamReader = Arc<dyn Fn() -> BoxFuture<'static, Result<Option<Read>>> + Send + Sync>;
 
-/// Changes a team for the ant: the team, the changes and the thread asking; None when no signer answered.
+/// Changes a team for the ant: the team, the changes and the thread asking; None when no keeper answered.
 pub type TeamWriter = Arc<
     dyn Fn(UserId, Vec<TeamOp>, Option<ThreadId>) -> BoxFuture<'static, Result<Option<TeamAdminOutcome>>> + Send + Sync,
 >;
@@ -41,7 +41,7 @@ pub struct TeamAccess {
     pub change: TeamWriter,
 }
 
-/// Reads the directory of `changer` and changes it for `ant` through it: through `ants signer`, or as it would.
+/// Reads the directory of `changer` and changes it for `ant` through it: through `ants keeper`, or as it would.
 pub fn nats_teams(changer: Changer, ant: UserId) -> TeamAccess {
     let kv = changer.kv.clone();
     TeamAccess {
@@ -217,7 +217,7 @@ impl Hub {
         Ok(text.trim_end().to_owned())
     }
 
-    /// What `manage_team` does: list the teams the ant manages, show one, or ask `ants signer` to change one, from
+    /// What `manage_team` does: list the teams the ant manages, show one, or ask `ants keeper` to change one, from
     /// a trusted `thread` only ([`Hub::writer_trust`]).
     async fn manage_team(&self, thread: &ThreadId, args: ManageTeam) -> Result<String, String> {
         let access = self.teams.get().ok_or("teams cannot be managed from this daemon")?;
@@ -251,7 +251,7 @@ impl Hub {
             .map_err(|e| format!("team {team} was not changed: {e:#}"))?;
         let Some(outcome) = outcome else {
             return Err(format!(
-                "no signer answered in {}s (start `ants signer`), so the change may not have been made; a human can \
+                "no keeper answered in {}s (start `ants keeper`), so the change may not have been made; a human can \
                  make it with `ants team`",
                 TEAMADM_WAIT.as_secs()
             ));
@@ -426,7 +426,7 @@ impl Tools {
         members out (a lead removed leaves its team without one), `lead` hands the lead to a direct ant member \
         (`clear_lead` clears it, the team then taking the nearest lead above it), `description` sets what the team is for (`clear_description` \
         clears it) and `delete` deletes a team that is a member of `team`. The changes apply in that order, all \
-        or none. `ants signer` makes them, checking that this ant manages the team; the owner and the teams above \
+        or none. `ants keeper` makes them, checking that this ant manages the team; the owner and the teams above \
         are a human's to change. Refused on a thread a webhook or schedule started, or one a live attempt at a task \
         of untrusted origin works on. With only `team` it shows the \
         team; with nothing it lists the teams this ant manages.")]

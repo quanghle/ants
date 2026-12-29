@@ -503,6 +503,15 @@ pub fn account(path: &Path) -> Result<String> {
         .with_context(|| format!("credentials {} without an issuer", path.display()))
 }
 
+/// The subjects the credentials file at `path` allows publishing to.
+pub fn publish_allowed(path: &Path) -> Result<Vec<String>> {
+    let text = file::read(path)?;
+    let jwt = creds_jwt(&text).with_context(|| format!("credentials {} without a user JWT", path.display()))?;
+    let claims = claims(jwt).with_context(|| format!("credentials {}", path.display()))?;
+    let allowed = claims["nats"]["pub"]["allow"].as_array().into_iter().flatten();
+    Ok(allowed.filter_map(|s| s.as_str().map(str::to_owned)).collect())
+}
+
 /// The claims of a user JWT.
 fn claims(jwt: &str) -> Result<Value> {
     let payload = jwt.trim().split('.').nth(1).context("a malformed user JWT")?;

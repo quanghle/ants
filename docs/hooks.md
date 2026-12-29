@@ -247,7 +247,7 @@ order to an ant whose inbox the machine does not serve then (an `add`, a `retire
 #### Teams changed
 
 Each change of a team is told as a `team_changed` update on the status of whoever made it, on the thread the team
-names: the ant whose daemon changed a team it manages (`manage_team`, through `ants signer`), or the human running
+names: the ant whose daemon changed a team it manages (`manage_team`, through `ants keeper`), or the human running
 `ants team`. A change of `team` that creates or deletes a member team tells that team's `created` or `deleted` too.
 
 ```json

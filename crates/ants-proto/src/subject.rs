@@ -181,7 +181,7 @@ pub fn reactions(ant: &UserId) -> String {
 }
 
 /// Where `ant` asks to add or remove its own reaction to a message ([`ReactionsRequest`](super::ReactionsRequest) with
-/// a change; core NATS, not stored). Only the ant publishes here, and only `ants signer` answers: no ant writes the
+/// a change; core NATS, not stored). Only the ant publishes here, and only `ants keeper` answers: no ant writes the
 /// reactions bucket itself.
 pub fn react(ant: &UserId) -> String {
     format!("ants.reactions.{ant}.react")
@@ -189,7 +189,7 @@ pub fn react(ant: &UserId) -> String {
 
 /// Where the answer to a reactions request of `ant` goes ([`ReactionsReply`](super::ReactionsReply); core NATS): under
 /// the ant's reply inboxes ([`inbox_prefix`](super::inbox_prefix)), which only it reads, so a leaf uplink carries it
-/// down with no subject of its own. Only humans and `ants signer` answer.
+/// down with no subject of its own. Only humans and `ants keeper` answer.
 pub fn reactions_reply(ant: &UserId) -> String {
     format!("{}.reactions", super::inbox_prefix(ant))
 }
@@ -537,16 +537,16 @@ pub fn trail(ant: &UserId) -> String {
 /// Every trail request, of all ants.
 pub const ALL_TRAIL_REQUESTS: &str = "ants.trail.*";
 
-/// Where `ant` asks `ants signer` to save a trail as its own or remove one it saved
+/// Where `ant` asks `ants keeper` to save a trail as its own or remove one it saved
 /// ([`SaveTrailRequest`](super::SaveTrailRequest); core NATS, not stored). Only the ant publishes here, and only
-/// `ants signer` answers: no ant writes the saved trails itself.
+/// `ants keeper` answers: no ant writes the saved trails itself.
 pub fn save_trail(ant: &UserId) -> String {
     format!("ants.savetrail.{ant}")
 }
 
 /// Where the answer to a trail save request of `ant` goes ([`SaveTrailReply`](super::SaveTrailReply); core NATS):
 /// under the ant's reply inboxes ([`inbox_prefix`](super::inbox_prefix)), which only it reads, so a leaf uplink
-/// carries it down with no subject of its own. Only `ants signer` answers.
+/// carries it down with no subject of its own. Only `ants keeper` answers.
 pub fn save_trail_reply(ant: &UserId) -> String {
     format!("{}.savetrail", super::inbox_prefix(ant))
 }
@@ -556,14 +556,14 @@ pub const ALL_SAVE_TRAIL_REQUESTS: &str = "ants.savetrail.*";
 /// Every answer to a trail save request.
 pub const ALL_SAVE_TRAIL_REPLIES: &str = "_INBOX.*.savetrail";
 
-/// Where `ant` asks `ants signer` to change a team it manages ([`TeamAdminRequest`](super::TeamAdminRequest); core
-/// NATS, not stored). Only the ant publishes here, and only `ants signer` answers: no ant writes the teams itself.
+/// Where `ant` asks `ants keeper` to change a team it manages ([`TeamAdminRequest`](super::TeamAdminRequest); core
+/// NATS, not stored). Only the ant publishes here, and only `ants keeper` answers: no ant writes the teams itself.
 pub fn teamadm(ant: &UserId) -> String {
     format!("ants.teamadm.{ant}")
 }
 
 /// Where the answer to a team change request of `ant` goes ([`TeamAdminReply`](super::TeamAdminReply); core NATS):
-/// under the ant's reply inboxes ([`inbox_prefix`](super::inbox_prefix)), which only it reads. Only `ants signer`
+/// under the ant's reply inboxes ([`inbox_prefix`](super::inbox_prefix)), which only it reads. Only `ants keeper`
 /// answers.
 pub fn teamadm_reply(ant: &UserId) -> String {
     format!("{}.teamadm", super::inbox_prefix(ant))
@@ -577,7 +577,7 @@ pub const ALL_TEAMADM_REPLIES: &str = "_INBOX.*.teamadm";
 /// Last token of the subject a human asks the keeper for a change of the tasks on ([`taskadm_human`]).
 pub const HUMAN: &str = "person";
 
-/// Where `ant`, or a human's assistant, asks the keeper in `ants signer` for a change of the tasks
+/// Where `ant`, or a human's assistant, asks `ants keeper` for a change of the tasks
 /// ([`TaskRequest`](super::TaskRequest); core NATS, not stored). Only the ant publishes here, and only the keeper
 /// answers: no ant writes the task log itself.
 pub fn taskadm(ant: &UserId) -> String {

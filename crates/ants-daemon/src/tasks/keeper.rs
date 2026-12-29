@@ -1,5 +1,5 @@
 //! The keeper of the task log ([`Keeper`]): it checks each change ants and humans ask for ([`TaskRequest`]) and
-//! appends it to the log, then keeps what is due to whom from the log. `ants signer` serves it to every requester
+//! appends it to the log, then keeps what is due to whom from the log. `ants keeper` serves it to every requester
 //! ([`serve`]), in the queue group [`QUEUE`]; an ant, the CLI or a daemon asks it ([`request`], [`Asker`]), and a
 //! daemon without credentials keeps the log itself, with the same checks ([`Asker::local`]).
 //!
@@ -55,7 +55,7 @@ pub use read::MilestoneReplay;
 
 /// Queue group of the processes answering task changes: one of them takes each request.
 pub const QUEUE: &str = "taskadm";
-/// How often `ants signer` writes the queue again from the log: what a lost write left wrong is repaired. A task
+/// How often `ants keeper` writes the queue again from the log: what a lost write left wrong is repaired. A task
 /// deferred to a time is made due at that time, by a repair then ([`Keeper::next_undeferred`]).
 pub const REPAIR: Duration = Duration::from_secs(60);
 /// Answers remembered for requests repeated with the same id; the oldest are forgotten first.
@@ -294,7 +294,7 @@ impl Keeper {
         }
     }
 
-    /// Append `change` to task `id` as the signer, under the attempt of `fence` if any, as the view holds the log, then
+    /// Append `change` to task `id` as the keeper, under the attempt of `fence` if any, as the view holds the log, then
     /// write the queue and keep the reviews of what it changed: the keeper's own decisions, as a wait on the forge
     /// fired or a review closed by what the forge records.
     async fn sign(&self, view: &mut View, id: &TaskId, fence: Option<u64>, change: TaskChange) -> Result<Signed> {
@@ -1890,7 +1890,7 @@ fn base36(bits: u64) -> String {
 }
 
 /// Answer the task changes of ants, humans and webhooks on `client`, in the queue group [`QUEUE`] of every process that does,
-/// until the subscriptions end, writing the whole queue from the log first and every [`REPAIR`]: `ants signer`, with
+/// until the subscriptions end, writing the whole queue from the log first and every [`REPAIR`]: `ants keeper`, with
 /// the credentials of [`Permissions::for_task_keeper`]. Each answer goes to the requester's
 /// [`subject::taskadm_reply`] only, and a request on another's subject goes unanswered. Reads of the tasks of ants,
 /// humans' CLIs and web devices ([`subject::taskread`] and kin) are answered in the same group, each on the reply
@@ -2061,8 +2061,8 @@ pub async fn request_within(
     Ok(None)
 }
 
-/// Where an ant's daemon, or the CLI, asks for a change of the tasks: of `ants signer` on its connection, or of a
-/// keeper of its own, which checks as the signer does, as a daemon without credentials does.
+/// Where an ant's daemon, or the CLI, asks for a change of the tasks: of `ants keeper` on its connection, or of a
+/// keeper of its own, which checks as the keeper does, as a daemon without credentials does.
 #[derive(Clone)]
 pub struct Asker {
     client: async_nats::Client,
@@ -2070,13 +2070,13 @@ pub struct Asker {
 }
 
 impl Asker {
-    /// Asking `ants signer` on `client`: credentials write nothing of the task log.
-    pub fn signer(client: async_nats::Client) -> Self {
+    /// Asking `ants keeper` on `client`: credentials write nothing of the task log.
+    pub fn keeper(client: async_nats::Client) -> Self {
         Self { client, local: None }
     }
 
     /// Keeping the log of `js` itself, for a connection without credentials, which may write it: the queue is written
-    /// from the log first, then every [`REPAIR`] and as a deferred task's time comes, as `ants signer` writes it, by a task of the runtime that ends with the
+    /// from the log first, then every [`REPAIR`] and as a deferred task's time comes, as `ants keeper` writes it, by a task of the runtime that ends with the
     /// last clone of the asker, each best effort.
     pub async fn local(
         client: async_nats::Client,
@@ -2115,7 +2115,7 @@ impl Asker {
         Ok(Self { client, local: Some(keeper) })
     }
 
-    /// The answer to `request`, None when no signer answered within [`TASKADM_WAIT`].
+    /// The answer to `request`, None when no keeper answered within [`TASKADM_WAIT`].
     pub async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
         match &self.local {
             Some(keeper) => Ok(Some(keeper.answer(request).await?)),
@@ -2167,7 +2167,7 @@ async fn read_request(client: &async_nats::Client, request: &TaskReadRequest) ->
     Ok(None)
 }
 
-/// The one way a daemon's task tools and dispatcher ask for changes, shared by both: of `ants signer` with credentials,
+/// The one way a daemon's task tools and dispatcher ask for changes, shared by both: of `ants keeper` with credentials,
 /// else of one keeper of the daemon's own ([`Asker::local`]), opened at the first change either asks, so an idle
 /// daemon keeps none; clones share it.
 #[derive(Clone)]
@@ -2175,7 +2175,7 @@ pub struct Keeping(Way);
 
 #[derive(Clone)]
 enum Way {
-    Signer(Asker),
+    Keeper(Asker),
     Local(Arc<LocalKeeping>),
 }
 
@@ -2192,9 +2192,9 @@ struct LocalKeeping {
 }
 
 impl Keeping {
-    /// Asking `ants signer` on `client`.
-    pub fn signer(client: async_nats::Client) -> Self {
-        Self(Way::Signer(Asker::signer(client)))
+    /// Asking `ants keeper` on `client`.
+    pub fn keeper(client: async_nats::Client) -> Self {
+        Self(Way::Keeper(Asker::keeper(client)))
     }
 
     /// Keeping the log of `js` itself, as a daemon without credentials does, from the first change asked.
@@ -2256,7 +2256,7 @@ impl Keeping {
 
     async fn asker(&self) -> Result<&Asker> {
         Ok(match &self.0 {
-            Way::Signer(asker) => asker,
+            Way::Keeper(asker) => asker,
             Way::Local(local) => {
                 let LocalKeeping { client, js, js_domain, asker, .. } = &**local;
                 asker.get_or_try_init(|| Asker::local(client.clone(), js, js_domain.as_ref())).await?
@@ -2269,7 +2269,7 @@ impl Keeping {
         self.asker().await?.read(request).await
     }
 
-    /// Whether the local keeper is open: false asking `ants signer`, or before the first change asked.
+    /// Whether the local keeper is open: false asking `ants keeper`, or before the first change asked.
     pub fn is_open(&self) -> bool {
         matches!(&self.0, Way::Local(local) if local.asker.initialized())
     }

@@ -15640,7 +15640,7 @@
                 "type": "null"
               }
             ],
-            "description": "The human the ant, its assistant, reacts for; the signer keeps it in the entry ([`ReactionEntry::on_behalf_of`])."
+            "description": "The human the ant, its assistant, reacts for; the keeper keeps it in the entry ([`ReactionEntry::on_behalf_of`])."
           },
           "reaction": {
             "$ref": "#/components/schemas/Reaction"
@@ -15779,7 +15779,7 @@
         "type": "object"
       },
       "ReactionsRequest": {
-        "description": "An ant's request for the reactions to message `message`, on [`subject::reactions`], or, with a `change`, to add or\nremove its own reaction to it, on [`subject::react`]: core NATS, not stored. Only humans read the reactions bucket,\nand no ant writes it, so a human's `ants webhook serve` or `ants signer` answers a request for the reactions, and\nonly `ants signer`, whose credentials write any user's reactions, a change; each only after checking that the ant\nreads the message: its first copy in the stream is on a subject the ant's credentials read\n([`subject::readable_by`]). The ant repeats the request with the same id while no answer arrives\n([`REACTIONS_REPEAT`]); the answer goes to [`subject::reactions_reply`], which only the ant reads.",
+        "description": "An ant's request for the reactions to message `message`, on [`subject::reactions`], or, with a `change`, to add or\nremove its own reaction to it, on [`subject::react`]: core NATS, not stored. Only humans read the reactions bucket,\nand no ant writes it, so a human's `ants webhook serve` or `ants keeper` answers a request for the reactions, and\nonly `ants keeper`, whose credentials write any user's reactions, a change; each only after checking that the ant\nreads the message: its first copy in the stream is on a subject the ant's credentials read\n([`subject::readable_by`]). The ant repeats the request with the same id while no answer arrives\n([`REACTIONS_REPEAT`]); the answer goes to [`subject::reactions_reply`], which only the ant reads.",
         "properties": {
           "ant": {
             "$ref": "#/components/schemas/UserId",
@@ -17231,7 +17231,7 @@
         "type": "object"
       },
       "ResultPull": {
-        "description": "The safe, minimal stack evidence a signer may return to a task reader.",
+        "description": "The safe, minimal stack evidence a keeper may return to a task reader.",
         "properties": {
           "conflict": {
             "type": [
@@ -17907,7 +17907,7 @@
         "type": "object"
       },
       "SaveTrailRequest": {
-        "description": "An ant's request to save a trail as its own or remove one it saved, on [`subject::save_trail`]: core NATS, not\nstored. Only `ants signer` answers, on [`subject::save_trail_reply`], which only the ant reads, writing\n[`TRAILS_BUCKET`] for the ant only when the entry is still the one the ant checked and is absent or saved by the\nant. The ant repeats the request with the same id while no answer arrives ([`SAVE_TRAIL_REPEAT`]); a repeat of a\nchange made already is answered [`SaveTrailOutcome::Done`].",
+        "description": "An ant's request to save a trail as its own or remove one it saved, on [`subject::save_trail`]: core NATS, not\nstored. Only `ants keeper` answers, on [`subject::save_trail_reply`], which only the ant reads, writing\n[`TRAILS_BUCKET`] for the ant only when the entry is still the one the ant checked and is absent or saved by the\nant. The ant repeats the request with the same id while no answer arrives ([`SAVE_TRAIL_REPEAT`]); a repeat of a\nchange made already is answered [`SaveTrailOutcome::Done`].",
         "properties": {
           "ant": {
             "$ref": "#/components/schemas/UserId",
@@ -17935,7 +17935,7 @@
         "type": "object"
       },
       "SavedTrail": {
-        "description": "A saved trail in [`TRAILS_BUCKET`], under the key of its name. Humans put and delete any. An ant saves new ones and\nreplaces or removes only those it saved ([`Saver`]), through `ants signer` ([`SaveTrailRequest`]), as ant\ncredentials write none. Every ant and human reads them. Readers should treat unknown fields as additions, not\nerrors.",
+        "description": "A saved trail in [`TRAILS_BUCKET`], under the key of its name. Humans put and delete any. An ant saves new ones and\nreplaces or removes only those it saved ([`Saver`]), through `ants keeper` ([`SaveTrailRequest`]), as ant\ncredentials write none. Every ant and human reads them. Readers should treat unknown fields as additions, not\nerrors.",
         "properties": {
           "description": {
             "type": "string"
@@ -21740,7 +21740,7 @@
             "type": "object"
           },
           {
-            "description": "The required parent chain of linked result pull requests, from the forge state the signer may read.",
+            "description": "The required parent chain of linked result pull requests, from the forge state the keeper may read.",
             "properties": {
               "kind": {
                 "const": "result_stacks",
@@ -22590,7 +22590,7 @@
         "type": "object"
       },
       "TaskRequest": {
-        "description": "An ant's or a human's request to change the tasks, on [`subject::taskadm`] (an ant's, an assistant's too) or\n[`subject::taskadm_human`]: core NATS, not stored. Only the keeper in `ants signer` answers, on\n[`subject::taskadm_reply`], which only the requester reads, and writes [`TASKS_BUCKET`] for it once it checked the\nchange; when `last` is given, only while the task's last record is still at that stream sequence, else it answers\n[`TaskOutcome::Changed`]. The requester repeats the request with the same id while no answer arrives\n([`TASKADM_REPEAT`]); the keeper answers a repeat with its first answer.",
+        "description": "An ant's or a human's request to change the tasks, on [`subject::taskadm`] (an ant's, an assistant's too) or\n[`subject::taskadm_human`]: core NATS, not stored. Only `ants keeper` answers, on\n[`subject::taskadm_reply`], which only the requester reads, and writes [`TASKS_BUCKET`] for it once it checked the\nchange; when `last` is given, only while the task's last record is still at that stream sequence, else it answers\n[`TaskOutcome::Changed`]. The requester repeats the request with the same id while no answer arrives\n([`TASKADM_REPEAT`]); the keeper answers a repeat with its first answer.",
         "properties": {
           "admin_proof": {
             "anyOf": [
@@ -22997,7 +22997,7 @@
         "type": "object"
       },
       "TeamAdminRequest": {
-        "description": "An ant's request to change a team it manages, on [`subject::teamadm`]: core NATS, not stored. Only `ants signer`\nanswers, on [`subject::teamadm_reply`], which only the ant reads, and writes [`TEAMS_BUCKET`] for the ant only when\nthe directory is still the one the ant read (at stream sequence `last`), else answers\n[`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives\n([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer. The public service also takes this type\nfrom a human's device, including the owner and repair operations ants cannot perform.",
+        "description": "An ant's request to change a team it manages, on [`subject::teamadm`]: core NATS, not stored. Only `ants-server keeper`\nanswers, on [`subject::teamadm_reply`], which only the ant reads, and writes [`TEAMS_BUCKET`] for the ant only when\nthe directory is still the one the ant read (at stream sequence `last`), else answers\n[`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives\n([`TEAMADM_REPEAT`]); the keeper answers a repeat with its first answer. The public service also takes this type\nfrom a human's device, including the owner and repair operations ants cannot perform.",
         "properties": {
           "ant": {
             "$ref": "#/components/schemas/UserId",

@@ -1,4 +1,4 @@
-//! Observe human reactions to ant replies with the signer's existing read rights; only counts leave the listener.
+//! Observe human reactions to ant replies with the keeper's read rights; only counts leave the listener.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,7 +12,7 @@ use anyhow::Result;
 use async_nats::jetstream;
 use futures::StreamExt as _;
 
-use super::{AbortOnDrop, Approver};
+use crate::signing::signer::AbortOnDrop;
 
 #[derive(Default)]
 pub(super) struct Feedback {
@@ -21,11 +21,21 @@ pub(super) struct Feedback {
 }
 
 impl Feedback {
-    pub(super) fn start(self: &Arc<Self>, approver: &Approver) -> AbortOnDrop {
-        let (source, js, domain) = (self.clone(), approver.hub().clone(), approver.js_domain().cloned());
+    /// Watch the reactions added over `js` for as long as the returned guard lives, watching again every `retry`
+    /// after a failure.
+    pub(super) fn start(
+        self: &Arc<Self>,
+        js: jetstream::Context,
+        domain: Option<JsDomain>,
+        retry: std::time::Duration,
+    ) -> AbortOnDrop {
+        let source = self.clone();
         AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = source.watch(&js, domain.as_ref()).await {
-                tracing::warn!("watching human reply feedback until the next signer reconnect: {e:#}");
+            loop {
+                if let Err(e) = source.watch(&js, domain.as_ref()).await {
+                    tracing::warn!("watching human reply feedback, again in {retry:?}: {e:#}");
+                }
+                tokio::time::sleep(retry).await;
             }
         }))
     }

@@ -1,4 +1,4 @@
-//! The signer reads required pull request parents and root conflicts without calling a forge.
+//! The keeper reads required pull request parents and root conflicts without calling a forge.
 
 use std::collections::{BTreeSet, VecDeque};
 

@@ -4,6 +4,10 @@
 and read subjects. The service's `server` credentials include the keeper's subject and store rights; the signer no
 longer answers task requests. A daemon without credentials still keeps the same log locally. The service keeps queue
 repairs and forge notices running beside its listener, and its task SSE scopes read the same store revisions.
+`ants-server keeper` is the standalone, keyless process for colonies without that service; it runs the same keeper
+implementation and does not read the account keys. When `[server] nats` and `creds` are configured, the standalone
+keeper leaves task changes to `ants-server serve`, while still serving teams, trails and reactions. Use `--no-tasks`
+on a standalone keeper on another machine when it shares that service's bus; run exactly one task keeper.
 Milestone SSE replays each task-log revision in order; a cursor on a non-final change of a revision resumes that
 revision rather than skipping a later change in the same projection. The focus key projects affected milestones too;
 replay seeds the prior view once and folds the ordered tail once, not once per revision. A live source reset seeds
@@ -45,7 +49,7 @@ A task is work on a board (KV `ants_boards`; how tasks start, wait, stall and re
   unless a successor explicitly resumes it; converging predecessors are all traversed. The keeper's own forge
   landing records the merge and wakes, rather than auto-closing, when an obligation remains. A handoff is checked
   against the task set before storage and cannot form a cycle.
-  `TaskReadOp::ResultStacks` asks the signer for just the required parent chain, open/closed/landed state and root
+  `TaskReadOp::ResultStacks` asks the keeper for just the required parent chain, open/closed/landed state and root
   conflicts from its bus forge state. Shared blockers combine those with task ownership and board dependencies, and
   report missing evidence separately; a missing owner requires affirmative open-pull evidence. The lead digest consumes
   the same shared evidence.

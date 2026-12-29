@@ -20,7 +20,7 @@ pub const FORGE_STREAM: &str = "ANTS_FORGE";
 pub const FORGE_CURSORS_BUCKET: &str = "ants_forge_cursors";
 /// KV bucket of the forge's state, which the forge alone writes ([`Permissions::for_forge`]): per-key puts, and per-key
 /// purges (`KV-Operation: PURGE` with `Nats-Rollup: sub` on the key's subject, so the stream allows rollups and no
-/// right to purge the whole stream is ever given), some with a per-message TTL. `ants signer` reads it, by direct gets
+/// right to purge the whole stream is ever given), some with a per-message TTL. `ants keeper` reads it, by direct gets
 /// and an ordered consumer, for the tasks it keeps ([`Permissions::for_task_keeper`]). Ants write and read none of it.
 pub const FORGE_STATE_BUCKET: &str = "ants_forge_state";
 pub const FORGE_CONSUMER: &str = "forge-task-notices";
@@ -176,9 +176,9 @@ impl Permissions {
     /// ([`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`],
     /// [`Permissions::for_task_keeper`]) with the replies of its JetStream requests under [`KEEPER_INBOX`]. With
     /// `hub_buckets` it also keeps the buckets held in memory ([`Permissions::for_bucket_keeper`]), which only a keeper
-    /// connected to the hub does: a keeper behind a leaf node's uplink asks for none. It holds no right over the devices
-    /// bucket, no enrollment, registration or ant request right, no update of the ants, links and files streams and
-    /// not the account holder's.
+    /// connected to the hub does: a keeper behind a leaf node's uplink asks for none. It reads only revocations of
+    /// the devices bucket, with no enrollment, registration or ant request right, no update of the ants, links and
+    /// files streams and not the account holder's.
     pub fn for_keeper(hub_buckets: bool) -> Self {
         let user = UserId::keeper();
         let mut permissions = Self {
@@ -209,7 +209,7 @@ impl Permissions {
         permissions
     }
 
-    /// What the keeper, which `ants signer` runs, allows itself, to answer ants' reactions
+    /// What the keeper (`ants keeper`) allows itself, to answer ants' reactions
     /// requests ([`ReactionsRequest`]): hearing every request for the reactions to a message
     /// ([`subject::ALL_REACTIONS_REQUESTS`]) and to change an ant's own ([`subject::ALL_REACT_REQUESTS`]); reading the
     /// stream back by batched direct gets, from its info, to find whether the asking ant reads the message; reading
@@ -236,7 +236,7 @@ impl Permissions {
         }
     }
 
-    /// What the keeper, which `ants signer` runs, allows itself, to save and remove trails for
+    /// What the keeper (`ants keeper`) allows itself, to save and remove trails for
     /// ants ([`SaveTrailRequest`]): hearing every such request ([`subject::ALL_SAVE_TRAIL_REQUESTS`]); reading the saved
     /// trails by direct gets naming no subject, as every user does; reading the trail runs the same way, as humans do,
     /// to check that a run an ant names as a trail's source is its own; putting and deleting any saved trail, which only
@@ -254,7 +254,7 @@ impl Permissions {
         }
     }
 
-    /// What the keeper, which `ants signer` runs, allows itself, to change teams for the ants that
+    /// What the keeper (`ants keeper`) allows itself, to change teams for the ants that
     /// manage them ([`TeamAdminRequest`]): hearing every such request ([`subject::ALL_TEAMADM_REQUESTS`]); reading the
     /// team directory and the ants' identity records by direct gets naming no subject, as every ant does, to check
     /// that an ant added is one, and the humans' entries ([`HUMANS_BUCKET`]) by direct gets naming their key, to check
@@ -274,7 +274,7 @@ impl Permissions {
         }
     }
 
-    /// What the keeper, which `ants signer` runs, allows itself, to keep the task log for ants and
+    /// What the keeper (`ants keeper`) allows itself, to keep the task log for ants and
     /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]), a
     /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]) and a webhook's creating a task
     /// ([`subject::ALL_WEBHOOK_TASKADM_REQUESTS`]); hearing the reads of the milestones of an ant, a human and a web
@@ -284,7 +284,8 @@ impl Permissions {
     /// entries of potential reviewers by exact key, the log's
     /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
     /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
-    /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
+    /// or a human; reading device revocations to verify admin proofs, never writing them; putting the records of the
+    /// task log and the queue's entries, which only it does, once it checked
     /// the change; reading exact separate loss and Gone keys of attempts before committing an interruption; reading
     /// [`FORGE_STATE_BUCKET`] by direct gets (batched ones naming no subject too), looking its stream up and watching it through
     /// ordered consumers, writing none of it; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
@@ -302,6 +303,7 @@ impl Permissions {
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
                 subject::kv_get(COLONY_BUCKET, "*"),
+                format!("$JS.API.DIRECT.GET.{}.{}", kv_stream(DEVICES_BUCKET), subject::revoked_devices()),
                 subject::kv_get(HUMANS_BUCKET, "*"),
                 subject::kv_get(ATTEMPTS_BUCKET, "*.stopping.lost.*"),
                 subject::kv_get(ATTEMPTS_BUCKET, "*.stopping.gone.*"),
@@ -422,11 +424,12 @@ impl Permissions {
         Self { publish: vec![subject::account_holder()], subscribe: vec![format!("{ENROLL_INBOX}.>")] }
     }
 
-    /// What the keeper, which `ants signer` runs, allows itself on the hub, to keep the buckets held in memory ([`COLONY_BUCKET`],
+    /// What the keeper (`ants keeper`) allows itself on the hub, to keep the buckets held in memory ([`COLONY_BUCKET`],
     /// [`PRESENCE_BUCKET`]), which a restart of nats-server drops and whose writers, ants and web pages, may create no
     /// stream: creating them as `ants init` does, which denies the rollups of one a KV client created, after looking up
-    /// the account's JetStream limits, by an update. The signer issues these credentials itself from the account key, which may
-    /// sign any credentials, so they trust no more than the key's holder. Leaf uplinks never carry these.
+    /// the account's JetStream limits, by an update. `ants auth keeper` issues them from the account
+    /// key, within [`Permissions::for_keeper`] with `hub_buckets`, so they trust no more than the key's holder. Leaf
+    /// uplinks never carry these.
     pub fn for_bucket_keeper() -> Self {
         let mut publish = vec!["$JS.API.INFO".to_owned()];
         for bucket in [COLONY_BUCKET, PRESENCE_BUCKET] {

@@ -143,3 +143,12 @@ fn the_http_service_has_the_task_keepers_explicit_bus_and_reply_rights() {
     assert!(may(&server, "$KV.ants_task_queue.alice.demo.abc"));
     assert!(hears(&server, "ants.taskadm.alice.person"));
 }
+
+#[test]
+fn the_standalone_task_keeper_reads_admin_revocations_but_writes_none() {
+    let key = "$JS.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.revoked.*";
+    let keeper = Permissions::for_keeper(false);
+    assert!(may(&keeper, &key.replace('*', "UABC")));
+    assert!(Permissions::for_task_keeper().publish.contains(&key.to_owned()));
+    assert!(!may(&keeper, "$KV.ants_devices.revoked.UABC"));
+}

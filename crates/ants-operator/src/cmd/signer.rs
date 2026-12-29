@@ -1,6 +1,5 @@
-//! `ants signer`: sign the credentials of the ants manager ants ask for, and answer ants' reactions requests.
+//! `ants signer`: sign the credentials of the ants manager ants ask for, and register humans' devices.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,15 +27,12 @@ pub(crate) struct SignerArgs {
     /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
     #[arg(long, env = "ANTS_AUTH_DIR")]
     pub(crate) dir: Option<PathBuf>,
-    /// Serve GET /healthz and GET /metrics (Prometheus text format) for reply feedback (default: off).
-    #[arg(long, value_name = "ADDR")]
-    pub(crate) metrics: Option<SocketAddr>,
     #[command(flatten)]
     pub(crate) upgrade: upgrade::UpgradeArgs,
 }
 
 pub(crate) async fn run(conn: &Connection<'_>, args: SignerArgs) -> Result<()> {
-    let SignerArgs { config, approval_timeout, dir, metrics, upgrade } = args;
+    let SignerArgs { config, approval_timeout, dir, upgrade } = args;
     let domain = conn.js_domain;
     let dir = team_dir(dir)?;
     let config = match config {
@@ -46,8 +42,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: SignerArgs) -> Result<()> {
     let templates = ants_daemon::config::signer_templates(&config)?;
     let names: Vec<_> = templates.iter().map(|t| t.name.as_str()).collect();
     eprintln!(
-        "signing the ants manager ants ask for, within the templates of {} ({}), and answering ants' reactions \
-         requests; Ctrl-C stops",
+        "signing the ants manager ants ask for, within the templates of {} ({}); Ctrl-C stops",
         config.display(),
         if names.is_empty() { "none yet: every request goes to a human".to_owned() } else { names.join(", ") }
     );
@@ -59,13 +54,8 @@ pub(crate) async fn run(conn: &Connection<'_>, args: SignerArgs) -> Result<()> {
         ),
         None => eprintln!("refusing registrations: {} has no [registration] table", config.display()),
     }
-    let options = signer::Options {
-        config: &config,
-        approval_timeout,
-        reconnect: approver::AUTO_RECONNECT,
-        tick: signer::TICK,
-        metrics,
-    };
+    let options =
+        signer::Options { config: &config, approval_timeout, reconnect: approver::AUTO_RECONNECT, tick: signer::TICK };
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };

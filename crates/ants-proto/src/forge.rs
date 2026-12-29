@@ -1,6 +1,6 @@
 //! What a bus forge puts on the bus for ants to read, in the KV bucket [`FORGE_STATE_BUCKET`] and as events on the
 //! stream [`FORGE_STREAM`]: the contract of docs/design/forge-waits.md, which anthub or any other bus forge implements
-//! at a pinned `ants-proto` release and the keeper of `ants signer` reads.
+//! at a pinned `ants-proto` release and `ants keeper` reads.
 //!
 //! - The keys ([`ForgeKey`]): `rename.<old>`, an account rename, `meta.<source>`, the forge's announcement of itself,
 //!   `clock.<source>`, put only to read
@@ -607,7 +607,7 @@ pub struct ForgePull {
     pub reviews: Vec<ForgeReview>,
 }
 
-/// The safe, minimal stack evidence a signer may return to a task reader.
+/// The safe, minimal stack evidence a keeper may return to a task reader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ResultPull {
     pub url: String,

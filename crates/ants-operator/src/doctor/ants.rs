@@ -1,5 +1,5 @@
 //! The machine's ants: their credentials and harnesses, the host settings, shared workdirs, reactions responders, the
-//! signer saving their trails and which webhooks bypass their approvals.
+//! keeper saving their trails and which webhooks bypass their approvals.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -577,9 +577,10 @@ async fn check_ant_reactions(ant: &Ant, setup: &Setup, wait: Duration) -> Check 
         (Err(e), _) | (_, Err(e)) => return Check::skip(check, format!("asking as {}: {e:#}", ant.name)),
     };
     let within = format!("within {}s", wait.as_secs());
-    let signer = "ants signer on the machine holding the account key (scripts/install-units.sh --signer runs it as a \
-                  service)"
-        .to_owned();
+    let keeper =
+        "ants keeper with the credentials of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
+                  as a service)"
+            .to_owned();
     match (listed, changed) {
         (listed, Some(changed)) => {
             let mut by = vec![responder(changed.responder)];
@@ -591,17 +592,17 @@ async fn check_ant_reactions(ant: &Ant, setup: &Setup, wait: Duration) -> Check 
                 "{} answers list_reactions, but nothing answers react {within}: the ant's react fails",
                 responder(listed.responder)
             );
-            Check::warn(check, detail, vec![signer])
+            Check::warn(check, detail, vec![keeper])
         }
         (None, None) => {
             let detail = format!("nothing answers its reactions requests {within}: list_reactions and react fail");
             let webhook = "or, for list_reactions only, ants webhook serve with a [[human]] entry".to_owned();
-            Check::warn(check, detail, vec![signer, webhook])
+            Check::warn(check, detail, vec![keeper, webhook])
         }
     }
 }
 
-/// Whether `ants signer` answers each ant's trail saves, which its MCP save_trail and remove_trail make: asked as the
+/// Whether `ants keeper` answers each ant's trail saves, which its MCP save_trail and remove_trail make: asked as the
 /// ant, where its daemon connects, to remove a trail at stream sequence 0, which no trail is at, so nothing changes. An
 /// ant without credentials, on an open server, asks no one: its daemon writes the saved trails itself.
 pub(super) async fn check_trail_saves(ants: &[Ant], setup: &Setup, wait: Duration) -> Vec<Check> {
@@ -623,15 +624,15 @@ async fn check_ant_trail_saves(ant: &Ant, setup: &Setup, wait: Duration) -> Chec
     let probe = TrailChange::Remove { name: "doctor-probe".parse().expect("a trail name"), last: 0 };
     match keeper::request_within(&client, &SaveTrailRequest::new(ant.name.clone(), probe), wait).await {
         Ok(Some(SaveTrailOutcome::Refused { why })) => {
-            Check::warn(check, format!("ants signer refuses the ant's trail saves: {why}"), Vec::new())
+            Check::warn(check, format!("ants keeper refuses the ant's trail saves: {why}"), Vec::new())
         }
-        Ok(Some(_)) => Check::ok(check, "ants signer answers save_trail and remove_trail"),
+        Ok(Some(_)) => Check::ok(check, "ants keeper answers save_trail and remove_trail"),
         Ok(None) => Check::warn(
             check,
             format!("nothing answers its trail saves within {}s: save_trail and remove_trail fail", wait.as_secs()),
             vec![
-                "ants signer on the machine holding the account key (scripts/install-units.sh --signer runs it as a \
-                 service)"
+                "ants keeper with the credentials of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
+                 as a service)"
                     .to_owned(),
             ],
         ),
@@ -642,7 +643,7 @@ async fn check_ant_trail_saves(ant: &Ant, setup: &Setup, wait: Duration) -> Chec
 /// The kind of process that answered a reactions request, as a user-facing name.
 pub(super) fn responder(responder: ReactionsResponder) -> &'static str {
     match responder {
-        ReactionsResponder::Keeper => "ants signer",
+        ReactionsResponder::Keeper => "ants keeper",
         ReactionsResponder::Webhook => "ants webhook serve",
     }
 }

@@ -1,10 +1,10 @@
-//! The saved trails a run names: colony-wide in [`TRAILS_BUCKET`], which humans put and `ants signer` puts for ants,
+//! The saved trails a run names: colony-wide in [`TRAILS_BUCKET`], which humans put and `ants keeper` puts for ants,
 //! else in the machine's `~/.ants/trails/<name>.py`. The bucket wins a name both have, so every conductor of the colony runs the same
 //! trail by that name.
 //!
 //! An ant saves a trail as its own ([`Trails::save`]): under a new name, or replacing one it saved, and removes only
 //! its own ([`Trails::remove_saved`]). Each write expects the entry it checked, so a trail another saved meanwhile is
-//! never replaced nor removed; the daemon asks `ants signer` to make it ([`keeper`]), which checks the same again.
+//! never replaced nor removed; the daemon asks `ants keeper` to make it ([`keeper`]), which checks the same again.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -23,8 +23,8 @@ use crate::records::direct_kv::{DirectKv, Lookup};
 /// Why a save or a removal reaches no saved trail of the colony.
 const UNREACHABLE: &str = "the colony's saved trails are unreachable from this ant's daemon";
 /// Why a save or a removal went unanswered.
-const NO_KEEPER: &str = "`ants signer` did not answer, and only it saves an ant's trails: run it where the account key \
-                         is (scripts/install-units.sh --signer), then ask again";
+const NO_KEEPER: &str = "`ants keeper` did not answer, and only it saves an ant's trails: run it with the credentials \
+                         of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS), then ask again";
 
 /// Where the script of a trail an ant saves comes from.
 #[derive(Debug, Clone)]
@@ -84,9 +84,9 @@ pub(super) struct Saved {
     dir: Option<PathBuf>,
     /// The ant saving.
     ant: UserId,
-    /// The connection asking `ants signer` to save; none to save as it would, on a server without credentials.
-    signer: Option<async_nats::Client>,
-    /// The runs of the colony, as `ants signer` reads them to check a run named as a trail's source: with no signer.
+    /// The connection asking `ants keeper` to save; none to save as it would, on a server without credentials.
+    keeper: Option<async_nats::Client>,
+    /// The runs of the colony, as `ants keeper` reads them to check a run named as a trail's source: with no keeper.
     runs: Option<DirectKv>,
 }
 
@@ -133,8 +133,8 @@ impl Saved {
                 None
             }
         };
-        let (signer, runs) = match through {
-            SaveThrough::Signer => (Some(js.client()), None),
+        let (keeper, runs) = match through {
+            SaveThrough::Keeper => (Some(js.client()), None),
             SaveThrough::Bucket => match DirectKv::whole(js, js_domain, TRAIL_RUNS_BUCKET).await {
                 Ok(runs) => (None, Some(runs.past_relays())),
                 Err(e) => {
@@ -143,7 +143,7 @@ impl Saved {
                 }
             },
         };
-        Self { kv, dir, ant, signer, runs }
+        Self { kv, dir, ant, keeper, runs }
     }
 
     /// The script of the trail saved as `name`: the colony's, else this machine's when the colony has none of that name
@@ -222,10 +222,10 @@ impl Saved {
         self.change(change).await.map_err(|e| format!("removing trail {name}: {e}"))
     }
 
-    /// Make `change` as the ant, through `ants signer` or, with no signer, as it would: whether it was made.
+    /// Make `change` as the ant, through `ants keeper` or, with no keeper, as it would: whether it was made.
     async fn change(&self, change: TrailChange) -> Result<bool, String> {
         let request = SaveTrailRequest::new(self.ant.clone(), change);
-        let outcome = match &self.signer {
+        let outcome = match &self.keeper {
             Some(client) => {
                 keeper::request(client, &request).await.map_err(|e| format!("{e:#}"))?.ok_or(NO_KEEPER.to_owned())?
             }

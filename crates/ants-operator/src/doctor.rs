@@ -23,7 +23,7 @@ use self::ants::{
     check_shared_workdirs, check_trail_gates, check_trail_saves, check_turn_budgets,
 };
 use self::channels::check_channels;
-use self::credentials::{check_backup, check_cli_creds, check_revocations};
+use self::credentials::{check_backup, check_cli_creds, check_keeper_isolation_for_config, check_revocations};
 use self::humans::check_config_humans;
 use self::leaf_node::{Leaf, check_leaf, check_uplink_keys};
 use self::moves::check_moves;
@@ -154,7 +154,7 @@ pub struct Setup {
     pub worker: Option<PathBuf>,
 }
 
-/// Whether `ants signer` answers each ant's team changes and task changes, asked at once.
+/// Whether `ants keeper` answers each ant's team changes and task changes, asked at once.
 async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
     let (teams, tasks) = tokio::join!(
         check_team_changes(ants, setup, NETWORK_TIMEOUT),
@@ -302,11 +302,13 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.extend(check_revocations(&setup.team, now));
     checks.push(check_uplink_keys(setup, leaf.as_ref().and_then(|l| l.as_ref().ok()), through_leaf).await);
     checks.extend(check_leaf(setup, leaf, ants, human, connected.as_ref(), managed, now).await);
-    let (services, transports) = {
+    let (services, transports, keeper_installed) = {
         let mut services = Services::under(setup.home.clone()).colony(crate::service::active_colony());
-        (check_services(setup, &mut services, managed), installed_transports(&mut services))
+        let keeper = services.unit(crate::service::Service::Keeper).is_some();
+        (check_services(setup, &mut services, managed), installed_transports(&mut services), keeper)
     };
     checks.extend(services);
+    checks.extend(check_keeper_isolation_for_config(&setup.team, keeper_installed, Some(&setup.config)));
     checks.extend(check_web_listeners(setup, managed));
     checks.extend(check_webhooks(&setup.webhooks).await);
     checks.extend(check_transports(transports, now).await);

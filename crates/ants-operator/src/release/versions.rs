@@ -155,7 +155,7 @@ pub fn renewal(components: &[Component]) -> Renewal {
 }
 
 /// What the running components publish, read with a human's credentials, whose rights `may` tells: the live colony
-/// entries, the markers of webhooks and schedules, and the channel manager's entry, each put within
+/// entries, the markers of webhooks and schedules, and the entries of the channel manager and the keeper, each put within
 /// [`SERVING_STALE_AFTER`] of `now`.
 pub async fn running(js: &jetstream::Context, may: impl Fn(&str) -> bool, now: DateTime<Utc>) -> Result<Running> {
     let mut running = Running::default();
@@ -208,6 +208,18 @@ pub async fn running(js: &jetstream::Context, may: impl Fn(&str) -> bool, now: D
         },
         _ => running.unseen.push(format!(
             "no channel manager published its version in the last {}h: none runs",
+            SERVING_STALE_AFTER.as_secs() / 3600
+        )),
+    }
+
+    let keeper = subject::keeper_serving();
+    match last(&stream, &keeper).await? {
+        Some((value, at)) if fresh(at, now) => match serde_json::from_slice::<Serving>(&value) {
+            Ok(serving) => running.components.push(Component::of_serving("the keeper", serving)),
+            Err(e) => running.unseen.push(format!("the keeper's version is malformed: {e}")),
+        },
+        _ => running.unseen.push(format!(
+            "no keeper published its version in the last {}h: none runs",
             SERVING_STALE_AFTER.as_secs() / 3600
         )),
     }

@@ -114,9 +114,9 @@ pub struct Conducting {
 /// nothing of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveThrough {
-    /// Asking `ants signer` ([`keeper`]).
-    Signer,
-    /// Writing the bucket as `ants signer` would: on a server without credentials, where nothing signs.
+    /// Asking `ants keeper` ([`keeper`]).
+    Keeper,
+    /// Writing the bucket as `ants keeper` would: on a server without credentials, with no keeper to ask.
     Bucket,
 }
 
