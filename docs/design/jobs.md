@@ -55,7 +55,7 @@ Invariants:
 | `runner` | The machine it runs on: its own, or the one forage picked |
 | `forage` | `{ url, id, generation }` of a forage job, once forage has answered its submit: enough to follow or cancel it if its directory is lost. `generation` is forage's when the job was last [settled](#the-forage-adapter) with it |
 | `end` | `{ how, at, exit, wall_ms, usage, tail, reason, by, superseded_by }` |
-| `turns` | The turns the thread had left when the job was asked for, less one: what [the message of its end](#without-a-task-in-hand) carries |
+| `turns` | The turns the thread had left when the job was asked for, less one but never below 0, kept with a task in hand too: what [the message of its end](#without-a-task-in-hand) carries |
 | `tell` | Whether its end goes to the ant as a message: `due`, set in the write of the end, then `sent` |
 | `cleared_at` | When its processes were verified gone. Until then an ended job shows as `stopping` |
 
@@ -416,20 +416,35 @@ thread it asked from, once and whatever the end (quang, 2026-12-29).
   `job show` has the end. A job that ends after the attempt is over is sent. The keeper decides that once, in the write
   of the end, with `tell: due`.
 - **The message** is a keeper's notice in the ant's inbox, as a forge notice is, with the report a wait carries, as
-  data. It joins the turn running on the thread or starts one, and waits while the ant is away. It is no human's
-  message, so a narrowed thread stays narrowed, and the thread's starter stays as it is.
+  data. A field of its own names the job, trusted only from the keeper, so the daemon tells it from a forge notice
+  without reading its text. It is no human's message, so a narrowed thread stays narrowed, and the thread's starter
+  stays as it is.
+- **It waits its turn.** It is marked to wait (`queue`), so it never joins or cancels a running turn, and starts one
+  once that is over. The ant may be in `job follow` just then, and some harnesses can take a message in only by ending
+  the turn. It also waits while the ant is away.
 - **Once.** Its id is made of the job's. The keeper sends it, then writes `sent`, and looks for ends still `due` at its
-  start and every 60 s, so a crash between the two may send it again. The ant's daemon therefore keeps on the thread's
-  ledger which ends the ant has there, and drops a message for one of them unprompted.
+  start and every 60 s, which also covers a send that failed. A crash between the two may send it again. The ant's
+  daemon therefore keeps on the thread's ledger which ends the ant has there, and when the message's turn comes drops
+  one for such an end unprompted. The end a message brought is noted once its turn is done, not before, so a turn that a
+  restart cut off is given again. A human's message does not clear these notes; each is dropped after 30 days, as the
+  record is.
 - **An end the ant saw in its turn is not sent to it again.** `job` answering `show`, `follow` or `cancel` on that
   thread with the end, or `run` with the end of the job it superseded, notes it on the same ledger first. `list` does
   not count, as it gives no report, nor does another thread.
 - **The ant's answer** goes to the thread's channel if it has one, from the origin the daemon keeps of the thread, else
   to the human who owns the thread, else to nobody, and stays on the thread. The message says which. Forge notices know
-  only a task's channel, so the first is new.
+  only a task's channel, so the first is new, and it works on a daemon with no tasks. The post has the owner and creator
+  that the thread's own posts give, and the tool rules the thread is narrowed to, so an ant it mentions is held to them.
 - **It costs the thread a turn,** as a message between ants does. Otherwise an ant that asks for a job on each end would
-  go on for good with nobody there. With none left, `run` without a task in hand is refused, as `send_message` is. A
-  human's message gives the thread its turns back.
+  go on for good with nobody there. The turn is paid when the job is asked for, so neither the message nor the answer to
+  it pays another.
+- **An accepted job's end always reaches the ant,** also with 0 turns: the daemon prompts it, where it escalates another
+  message that has none, and delivers the answer. Only the next `run` without a task in hand is refused, as
+  `send_message` is, and the refusal names `escalate`. Spend caps hold as for any message.
+- **A human's message gives the thread its turns back,** also for a job asked for before it: the end then carries the
+  ant's fresh `turn_budget`, not the count in the record. The daemon keeps on the ledger when a human last wrote there.
+  On a channel's thread it counts from the posts since the job was asked for, as it does for an answer to a post: a
+  human's gives a fresh budget, an ant's leaves the lower of the two.
 
 `run` answers with which of the two applies: set a `job` wait, or the end comes here as a message.
 
@@ -658,7 +673,13 @@ none and GitHub's mirror runs them only after it:
   between sending and `sent`, for longer than the stream's duplicate window. None after `follow` showed the end on that
   thread; one after it did on another. None with the task in hand, parked on something else included; one once the
   attempt is over. In a channel's thread the answer is posted there. On a schedule's thread the next job still goes by
-  the schedule's `allow`. With no turns left, `run` is refused.
+  the schedule's `allow`.
+- The turns of an end: a job asked for on the thread's last turn, with 0 left: its end is prompted and answered, in a
+  channel too, and nothing is escalated. The next `run` is refused, naming `escalate`. An answer in a channel costs no
+  second turn. A human's message while the job runs: the end carries a fresh budget.
+- An end that comes during a turn, on a harness that takes messages in and on one that does not: the turn goes on. If
+  `follow` shows the end in it, no turn follows; else one does. A daemon killed in that turn gives it again.
+- An answer in the channel of a narrowed thread that mentions another ant: that ant is held to the same rules.
 - With 100 jobs queued, a new one is refused and one that supersedes a queued or running one is taken.
 - An ant that leads the task's board cancels another ant's job; one that does not is refused.
 - On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
