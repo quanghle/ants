@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::HttpApi;
 
-mod sealed;
+pub(crate) mod sealed;
 
 // Keep full stored outcomes below the HTTP call body cap.
 const ADMIN_ORDER_PAGE_LIMIT: usize = 50;
@@ -97,7 +97,7 @@ async fn tools_list(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
 
 command_args!(Doctor { #[arg(long)] json: flag bool });
 command_args!(Login { #[arg(add = ArgValueCompleter::new(crate::completions::login_operations))] operation: maybe Option<String>, target: maybe Option<String>, #[arg(long)] name: opt Option<String>, #[arg(long)] account: opt Option<String>, #[arg(long)] admin: flag bool, #[arg(long)] grant: opt Option<String>, #[arg(long)] label: opt Option<String>, #[arg(long)] challenge: opt Option<String>, #[arg(long)] fresh_creds: path Option<PathBuf>, #[arg(long)] store_key: flag bool, #[arg(long = "use")] use_it: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
-command_args!(Chat {});
+command_args!(Chat { #[arg(long)] compact: flag bool, #[arg(long)] since: opt Option<String> });
 command_args!(Ask { #[arg(add = ArgValueCompleter::new(crate::completions::mentions))] recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::messages))] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] plaintext: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Reply { task: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String> });
 command_args!(Inbox { #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
@@ -304,12 +304,13 @@ impl Args {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Device {
-    human: UserId,
-    account: String,
+    pub(crate) human: UserId,
+    pub(crate) account: String,
     pub(crate) jwt: String,
     pub(crate) key: KeyPair,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl Device {
@@ -467,7 +468,7 @@ fn config() -> Result<toml::Table> {
     toml::from_str(&text).with_context(|| format!("configuration: fail parsing {}", path.display()))
 }
 
-fn configured(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<String>> {
+pub(crate) fn configured(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<String>> {
     configured_in(&config()?, colony, key, registering)
 }
 
@@ -818,7 +819,7 @@ fn keys_with_store(
     Ok(())
 }
 
-fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
+pub(crate) fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
     device_in(path, colony, false)
 }
 
@@ -897,7 +898,7 @@ pub(crate) fn completion_api(
     Ok((HttpApi::new(&server)?.with_device(device.jwt, device.key), device.account))
 }
 
-fn configured_path(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<PathBuf>> {
+pub(crate) fn configured_path(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<PathBuf>> {
     configured(colony, key, registering)?.map(|path| resolve_path(Path::new(&path))).transpose()
 }
 
@@ -3135,7 +3136,6 @@ async fn spend(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
 }
 
 async fn digest(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> Result<()> {
-    let human = &device.human;
     let since = value(args, "--since").unwrap_or_else(|| "24h".to_owned());
     let hold = ants_proto::duration::parse(&since)?;
     let from = if hold.is_zero() {
@@ -3143,11 +3143,36 @@ async fn digest(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> 
     } else {
         chrono::Utc::now().checked_sub_signed(chrono::Duration::from_std(hold)?).context("invalid digest time")?
     };
+    let Some(reply) = digest_value(api, base, device, from, &since).await? else {
+        println!("no entries since {} UTC", from.format("%Y-%m-%d %H:%M"));
+        return Ok(());
+    };
+    if flag(args, "--json") {
+        return output(reply);
+    }
+    let tokens = reply.summary.as_ref().and_then(|summary| summary.tokens).unwrap_or_default();
+    println!(
+        "digest of the threads with entries since {} UTC by {}, {tokens} tokens:\n{}",
+        from.format("%Y-%m-%d %H:%M"),
+        reply.from,
+        ants_proto::lines(&reply.text)
+    );
+    Ok(())
+}
+
+pub(crate) async fn digest_value(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    from: chrono::DateTime<chrono::Utc>,
+    since: &str,
+) -> Result<Option<ants_proto::Envelope>> {
+    let human = &device.human;
     let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
     loop {
-        let mut params = vec!["limit=1000".to_owned(), format!("since={}", id(&since))];
+        let mut params = vec!["limit=1000".to_owned(), format!("since={}", id(since))];
         if let Some(cursor) = &cursor {
             params.push(format!("cursor={}", id(cursor)));
         }
@@ -3179,8 +3204,7 @@ async fn digest(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> 
         entry.get("thread_id").and_then(serde_json::Value::as_str).is_some_and(|thread| !catch_up.contains(thread))
     });
     let Some(last) = entries.last() else {
-        println!("no entries since {} UTC", from.format("%Y-%m-%d %H:%M"));
-        return Ok(());
+        return Ok(None);
     };
     let upto = last.get("seq").and_then(serde_json::Value::as_u64).context("digest entry has no stream sequence")?;
     let mut text = Vec::new();
@@ -3219,17 +3243,7 @@ async fn digest(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> 
         .http_write_message(WritableMessage::Envelope(Box::new(envelope.clone())), &envelope.id)
         .await?;
     let reply = wait_digest(api, base, device, &envelope).await?;
-    if flag(args, "--json") {
-        return output(reply);
-    }
-    let tokens = reply.summary.as_ref().and_then(|summary| summary.tokens).unwrap_or_default();
-    println!(
-        "digest of the threads with entries since {} UTC by {}, {tokens} tokens:\n{}",
-        from.format("%Y-%m-%d %H:%M"),
-        reply.from,
-        ants_proto::lines(&reply.text)
-    );
-    Ok(())
+    Ok(Some(reply))
 }
 
 async fn wait_digest(
@@ -3287,10 +3301,28 @@ async fn queue(api: &HttpApi, base: &str, human: &UserId, args: &[String], comma
 }
 
 async fn attachment(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> Result<()> {
-    use sha2::Digest as _;
     let words = words(args);
     anyhow::ensure!(words.first().is_some_and(|word| word == "get"), "attachment get HANDLE is required");
     let handle = words.get(1).context("give an attachment handle")?.parse::<ants_proto::AttachmentHandle>()?;
+    let (reference, bytes) = attachment_value(api, base, device, &handle).await?;
+    let output = value(args, "--output").map_or_else(|| PathBuf::from(&reference.name), PathBuf::from);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)
+        .with_context(|| format!("opening {}", output.display()))?;
+    file.write_all(&bytes)?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+pub(crate) async fn attachment_value(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    handle: &ants_proto::AttachmentHandle,
+) -> Result<(ants_proto::Attachment, Vec<u8>)> {
+    use sha2::Digest as _;
     let tail = format!("attachments/{}?message={}", handle.id, id(&handle.message_subject()));
     let metadata = request("GET", path(base, &tail), None::<()>, None)?.header("Accept", "application/json");
     let reference: ants_proto::Attachment = serde_json::from_value(call(api, metadata).await?)?;
@@ -3305,26 +3337,18 @@ async fn attachment(api: &HttpApi, base: &str, device: &Device, args: &[String])
         data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&answer.body)) == reference.sha256,
         "attachment SHA-256 does not match"
     );
-    let (name, bytes) = if reference.name == ants_proto::SealedAttachment::STORED_NAME
+    let (reference, bytes) = if reference.name == ants_proto::SealedAttachment::STORED_NAME
         && reference.mime == ants_proto::Attachment::UNKNOWN_MIME
     {
-        let (key, reference) = sealed::carrier(api, base, device, &handle)
+        let (key, reference) = sealed::carrier(api, base, device, handle)
             .await?
             .context("no opened message carries this sealed attachment")?;
         let bytes = ants_client::sealed::open_attachment(&key, &reference, &answer.body).map_err(anyhow::Error::msg)?;
-        (reference.name, bytes)
+        (reference, bytes)
     } else {
-        (reference.name, answer.body)
+        (reference, answer.body)
     };
-    let output = value(args, "--output").map_or_else(|| PathBuf::from(&name), PathBuf::from);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&output)
-        .with_context(|| format!("opening {}", output.display()))?;
-    file.write_all(&bytes)?;
-    println!("{}", output.display());
-    Ok(())
+    Ok((reference, bytes))
 }
 
 fn attachments(args: &[String]) -> Result<Vec<(ants_proto::Attachment, Vec<u8>)>> {
@@ -3464,13 +3488,23 @@ const SUMMARY_ENTRY_MAX: usize = 1024;
 const SUMMARY_HISTORY_LIMIT: usize = 1000;
 
 async fn tldr(api: &HttpApi, base: &str, device: &Device, thread: &ants_proto::ThreadId, new: bool) -> Result<()> {
+    output(tldr_value(api, base, device, thread, new).await?)
+}
+
+pub(crate) async fn tldr_value(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    thread: &ants_proto::ThreadId,
+    new: bool,
+) -> Result<ants_proto::ThreadSummary> {
     let human = &device.human;
     let tail = path(base, &format!("threads/{}/summary", id(thread.as_str())));
     let entries = summary_history(api, base, thread).await?;
     let latest = entries.last().context(format!("no messages on thread {thread} to summarise"))?.seq;
     let (kept, mut rev) = read_summary(api, &tail).await?;
     if !new && let Some(kept) = kept.filter(|kept| kept.is_current(ants_proto::LogSeq::of_stream(latest))) {
-        return output(kept);
+        return Ok(kept);
     }
     let ant = configured(None, "summary_ant", false)?.unwrap_or_else(|| "system-messenger".to_owned()).parse()?;
     let summary = ants_proto::SummaryRequest::thread(thread.clone(), ants_proto::LogSeq::of_stream(latest));
@@ -3495,7 +3529,7 @@ async fn tldr(api: &HttpApi, base: &str, device: &Device, thread: &ants_proto::T
     };
     for _ in 0..3 {
         match revision_write(api, &tail, &kept, Some(rev.clone())).await {
-            Ok(_) => return output(kept),
+            Ok(_) => return Ok(kept),
             Err(error)
                 if error
                     .downcast_ref::<ApiError>()
@@ -3503,7 +3537,7 @@ async fn tldr(api: &HttpApi, base: &str, device: &Device, thread: &ants_proto::T
             {
                 let (current, next) = read_summary(api, &tail).await?;
                 if !new && let Some(current) = current.filter(|current| current.is_current(summary.upto)) {
-                    return output(current);
+                    return Ok(current);
                 }
                 if next == rev {
                     bail!("thread summary changed; try again: {error:#}");
@@ -4599,7 +4633,7 @@ fn wait_expired(args: &[String], thread: &ants_proto::ThreadId, seen: &BTreeSet<
     bail!("no reply on thread {thread}")
 }
 
-async fn mark_reply(api: &HttpApi, base: &str, human: &UserId, seq: u64) -> Result<()> {
+pub(crate) async fn mark_reply(api: &HttpApi, base: &str, human: &UserId, seq: u64) -> Result<()> {
     let tail = format!("read-marks/{human}");
     for _ in 0..3 {
         let current = api.call(request("GET", path(base, &tail), None::<()>, None)?).await?;
@@ -5032,7 +5066,7 @@ struct StreamState {
     changed: Vec<serde_json::Value>,
 }
 
-fn retry_after(error: &ApiError, fallback: Duration) -> Duration {
+pub(crate) fn retry_after(error: &ApiError, fallback: Duration) -> Duration {
     let Some(value) = error.http_answer().and_then(|answer| answer.header_value("retry-after")) else {
         return fallback;
     };

@@ -19,6 +19,12 @@ The CLI exposes user commands, including `ask`, `inbox`, `thread`, `post`, `note
 home snapshot once without a stream. A disconnected client fails writes immediately and labels cached reads stale.
 Reconnects carry the opaque cursor, retry with backoff and `Retry-After`, and discard a scope on a resync; revoked
 credentials end the stream. `ants chat` is not shipped by this independent CLI; it refuses and names `ants-jbg.18`.
+Its HTTP host is tested internally for a single signed SSE connection per colony, reconnect cursors, and signed writes;
+planned scope changes preserve the connection state, and a reconnect rereads without dropping a healthy stream.
+Resync rereads older thread and channel history; a question that already has an answer refuses another.
+Human messages use the device's encryption key and refuse when they cannot be sealed; the host also opens sealed
+messages, titles and quotes. `--compact` and `--since` are parsed but the public command remains refused until the
+terminal is shipped.
 The remaining commands are tracked in `ants-jbg.19`. `ants update [--check] [--version TAG] [--pre]` replaces only the independent CLI, verified against
 the GitHub release's `SHA256SUMS`; `--check` exits `10` when a newer release is out, and no bus, daemon or NATS is required.
 `ants ask`

@@ -29,6 +29,12 @@ pub enum Read {
     BoardsFailed(anyhow::Error),
     /// The human's notify levels of the channels.
     Levels(Levels),
+    Marks(ants_proto::ThreadMarks),
+    Reminders(ants_proto::Reminders),
+    Done(ants_proto::ThreadDone),
+    Undone(ThreadId),
+    Title(ThreadId, String),
+    Untitled(ThreadId),
     /// The thread's messages were marked read, or not.
     Marked(ThreadId, Result<()>),
     OpenMarked(ThreadId, Result<()>),

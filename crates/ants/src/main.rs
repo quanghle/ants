@@ -7,6 +7,7 @@ mod completions;
 mod http;
 mod remaining;
 mod remote;
+mod tui;
 
 #[derive(Parser)]
 #[command(name = "ants", version, about = "Agent teams messaging from the terminal")]

@@ -148,7 +148,7 @@ impl<H: Host> Chat<H> {
     }
 
     /// Wait for word from anything but the ticks, take it in, and return the actions it calls for.
-    async fn changed(&mut self) -> Result<Vec<Action>> {
+    pub async fn changed(&mut self) -> Result<Vec<Action>> {
         tokio::select! {
             copied = next_clipboard(self.clipboard.as_mut()) => {
                 self.clipboard = None;
@@ -205,6 +205,7 @@ impl<H: Host> Chat<H> {
                 }
                 Update::Failed { part, opening, text } => {
                     if self.model.openings.accepts(&part, opening) {
+                        self.model.failed_history(&part);
                         self.model.notify(text, Level::Error, Utc::now());
                     }
                     Ok(Vec::new())
@@ -221,6 +222,10 @@ impl<H: Host> Chat<H> {
                 self.model.history(thread, read, Some(opening), Utc::now())
             }
             Read::Value(HostEvent::Feed(event)) => self.model.take(*event, Utc::now()),
+            Read::Value(HostEvent::Home(home, count)) => {
+                self.model.data.home_source = Some((*home, count));
+                Vec::new()
+            }
             Read::Value(HostEvent::Read(read)) => {
                 self.model.read(read, Utc::now());
                 Vec::new()

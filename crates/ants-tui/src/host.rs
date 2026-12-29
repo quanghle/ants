@@ -105,6 +105,7 @@ pub enum Read {
 /// Data read by a host; no transport errors or handles are part of this value.
 pub enum Event {
     Feed(Box<crate::live::Event>),
+    Home(Box<ants_proto::api::Home>, Option<u64>),
     History(ThreadId, anyhow::Result<Vec<Entry>>, Opening),
     Read(crate::reads::Read),
     Finished(crate::exec::Finished),
@@ -116,6 +117,7 @@ impl std::fmt::Debug for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Feed(event) => f.debug_tuple("Feed").field(event).finish(),
+            Self::Home(home, count) => f.debug_tuple("Home").field(home).field(count).finish(),
             Self::History(thread, read, opening) => {
                 f.debug_tuple("History").field(thread).field(read).field(opening).finish()
             }
@@ -241,6 +243,7 @@ pub struct Held {
 pub struct Changed {
     pub added: Vec<Entry>,
     pub removed: Vec<Entry>,
+    pub replaced: Vec<Entry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -284,7 +287,7 @@ impl Held {
         match messages {
             Messages::Stored(entries) => {
                 for entry in entries {
-                    Self::hold(held, entry, &mut changed.added);
+                    Self::hold(held, entry, &mut changed);
                 }
             }
             Messages::Snapshot { from, through, entries } => {
@@ -305,7 +308,7 @@ impl Held {
                     if from.is_some_and(|from| entry.seq < from) || entry.seq > through {
                         continue;
                     }
-                    Self::hold(held, entry, &mut changed.added);
+                    Self::hold(held, entry, &mut changed);
                 }
             }
         }
@@ -332,20 +335,22 @@ impl Held {
         }
         changed.added.sort_by_key(|entry| entry.seq);
         changed.removed.sort_by_key(|entry| entry.seq);
+        changed.replaced.sort_by_key(|entry| entry.seq);
         changed
     }
 
-    fn hold(held: &mut std::collections::HashMap<Identity, Entry>, entry: Entry, added: &mut Vec<Entry>) {
+    fn hold(held: &mut std::collections::HashMap<Identity, Entry>, entry: Entry, changed: &mut Changed) {
         let id = Identity::of(&entry);
         match held.get(&id) {
             Some(old) if old.seq == entry.seq => {
                 if old != &entry {
+                    changed.replaced.push(entry.clone());
                     held.insert(id, entry);
                 }
             }
             old if old.is_none_or(|old| old.seq < entry.seq) => {
                 held.insert(id, entry.clone());
-                added.push(entry);
+                changed.added.push(entry);
             }
             _ => {}
         }
@@ -547,6 +552,7 @@ mod tests {
             let changed = held.change(part.clone(), messages(vec![updated.clone()]));
             assert!(changed.added.is_empty());
             assert!(changed.removed.is_empty());
+            assert_eq!(changed.replaced, vec![updated.clone()]);
             assert_eq!(held.of(&part), vec![updated.clone()]);
             held.change(Part::Feed, Messages::Stored(vec![row]));
             assert_eq!(held.thread(&"019a".parse().unwrap()), vec![updated.clone()]);

@@ -19,6 +19,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 chrono.workspace = true
 data-encoding.workspace = true
+futures.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
@@ -45,7 +46,6 @@ ants-server = { path = "../ants-server" }
 ants-test-support.workspace = true
 ants-tui = { workspace = true, features = ["test-support"] }
 async-nats.workspace = true
-futures.workspace = true
 
 [features]
 test-protocol-next = ["ants-proto/test-protocol-next"]

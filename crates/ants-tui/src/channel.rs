@@ -117,6 +117,13 @@ impl Feeds {
     /// Take a message read: whether it is a top-level post.
     pub fn add(&mut self, entry: &Entry) -> bool {
         if !self.rows.insert(entry.seq) {
+            if let (Some(channel), Some(id)) = (&entry.channel, entry.id)
+                && let Some(post) =
+                    self.posts.get_mut(channel).and_then(|posts| posts.iter_mut().find(|post| post.id == id))
+            {
+                post.text.clone_from(&entry.text);
+                post.attachments.clone_from(&entry.attachments);
+            }
             return false;
         }
         if let (Kind::Post, Some(channel), Some(from)) = (entry.kind, &entry.channel, &entry.from) {

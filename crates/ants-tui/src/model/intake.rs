@@ -120,6 +120,8 @@ impl Model {
                 Messages::Snapshot { from, through, entries } => {
                     let changed = self.held.change(Part::Feed, Messages::Snapshot { from, through, entries });
                     let rebuilt = self.removed(&Part::Feed, changed.removed.clone());
+                    let mut rebuilt = rebuilt;
+                    rebuilt.extend(changed.replaced.iter().map(|entry| entry.thread_id.clone()));
                     let timeline =
                         self.held.of(&Part::Feed).into_iter().filter(|entry| entry.kind.on_timeline()).collect();
                     self.tools(timeline);
@@ -131,6 +133,9 @@ impl Model {
                 let changed = self.held.change(Part::Thread(thread.clone()), messages);
                 self.facts_changed(&Part::Thread(thread.clone()), &changed.added, &changed.removed);
                 self.removed(&Part::Thread(thread.clone()), changed.removed);
+                for entry in changed.replaced {
+                    self.data.delegations.add(&entry);
+                }
                 let mut entries = changed.added;
                 entries.sort_by_key(|entry| entry.seq);
                 for entry in &entries {
@@ -155,6 +160,9 @@ impl Model {
                 let changed = self.held.change(Part::Channel(channel.clone()), messages);
                 self.facts_changed(&Part::Channel(channel.clone()), &changed.added, &changed.removed);
                 self.removed(&Part::Channel(channel), changed.removed);
+                for entry in &changed.replaced {
+                    self.channel_activity(entry);
+                }
                 for entry in changed.added {
                     self.channel_activity(&entry);
                 }
@@ -317,7 +325,31 @@ impl Model {
     }
 
     fn stored_entries(&mut self, changed: Changed, rebuilt: &HashSet<ThreadId>, now: DateTime<Utc>) -> Vec<Action> {
-        self.facts_changed(&Part::Feed, &changed.added, &changed.removed);
+        let mut rebuilt = rebuilt.clone();
+        rebuilt.extend(
+            changed.replaced.iter().filter(|entry| !entry.kind.on_timeline()).map(|entry| entry.thread_id.clone()),
+        );
+        let mut facts_removed = changed.removed.clone();
+        facts_removed.extend(changed.replaced.iter().cloned());
+        self.facts_changed(&Part::Feed, &changed.added, &facts_removed);
+        if !rebuilt.is_empty() {
+            let me = self.data.me().clone();
+            for thread in &rebuilt {
+                let rows = self
+                    .held
+                    .of(&Part::Feed)
+                    .into_iter()
+                    .filter(|entry| entry.thread_id == *thread && !entry.kind.on_timeline())
+                    .collect::<Vec<_>>();
+                self.data.live.replace(thread, &rows);
+                self.data.people.dms.replace(thread, &rows, &me);
+            }
+        }
+        let replaced = changed.replaced;
+        for entry in &replaced {
+            self.channel_activity(entry);
+            self.data.delegations.add(entry);
+        }
         let entries = changed.added;
         let entries = self.tools(entries);
         let mut older = HashSet::new();
@@ -340,13 +372,20 @@ impl Model {
                 self.data.live.replace(thread, rows.get(thread).map_or(&[], Vec::as_slice));
             }
         }
-        let data = &mut self.data;
         let live: Vec<_> = entries
             .iter()
             .filter(|entry| !rebuilt.contains(&entry.thread_id) && !older.contains(&entry.thread_id))
             .cloned()
             .collect();
-        data.live.stored(&live, now);
+        self.data.live.stored(&live, now);
+        for entry in &replaced {
+            for page in self.pages_mut::<thread::Page>().filter(|page| page.history.thread == entry.thread_id) {
+                if let Some(row) = page.history.entries.iter_mut().find(|row| row.seq == entry.seq) {
+                    *row = entry.clone();
+                }
+            }
+        }
+        let data = &mut self.data;
         let me = data.live.me.clone();
         let mut posted = false;
         for entry in &entries {
@@ -507,6 +546,28 @@ impl Model {
             }
             Read::BoardsFailed(e) => self.failed("reading the task boards", &e, now),
             Read::Levels(levels) => data.channel_levels = levels,
+            Read::Marks(marks) => {
+                if self.data.live.marks != marks {
+                    self.data.live.marks = marks;
+                    self.data.live.reorder(now);
+                }
+            }
+            Read::Reminders(mut reminders) => {
+                self.data.cards.snoozed = std::mem::take(&mut reminders.snoozed);
+                self.data.cards.reminders = reminders;
+            }
+            Read::Done(done) => {
+                self.data.cards.done.insert(done.thread_id.clone(), done);
+            }
+            Read::Undone(thread) => {
+                self.data.cards.done.remove(&thread);
+            }
+            Read::Title(thread, title) => {
+                self.data.cards.titles.insert(thread, title);
+            }
+            Read::Untitled(thread) => {
+                self.data.cards.titles.remove(&thread);
+            }
             Read::Marked(_, Ok(())) | Read::OpenMarked(_, Ok(())) => {}
             Read::Unmarked(thread, Ok(())) => {
                 let line = format!("thread {} marked unread", excerpt(&self.data.title(&thread), 40));

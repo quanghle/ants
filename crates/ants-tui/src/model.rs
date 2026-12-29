@@ -93,6 +93,8 @@ pub struct Data {
     pub live: State,
     /// The frame's home snapshot, empty outside the draw; the cache never outlives that frame.
     pub home: home::Drawing,
+    /// The host's independently checked Home, when it supplies one rather than deriving it here.
+    pub home_source: Option<(ants_proto::api::Home, Option<u64>)>,
     /// The server, as the header names it.
     pub server: String,
     /// The colonies of the config file, and the one connected to.
@@ -329,7 +331,7 @@ pub struct Model {
 
 impl Model {
     pub fn wanted(&mut self) -> Vec<crate::host::Wanted> {
-        let mut parts = vec![Part::Feed, Part::Views, Part::Inbox, Part::Boards, Part::Commands];
+        let mut parts = vec![Part::Feed, Part::Views, Part::Inbox, Part::Boards, Part::Commands, Part::Home];
         if let Some(action) = self.shown_reactions()
             && let Action::Reactions(messages) = action
         {
@@ -370,6 +372,7 @@ impl Model {
         let data = Data {
             live,
             home: home::Drawing::default(),
+            home_source: None,
             server,
             colonies: super::colonies::Colonies::default(),
             forge: None,
@@ -486,6 +489,15 @@ impl Model {
         }
     }
 
+    /// A failed history read ends loading without dropping the live rows already held.
+    pub fn failed_history(&mut self, part: &Part) {
+        if let Part::Thread(thread) = part {
+            for page in self.pages_mut::<thread::Page>().filter(|page| page.history.thread == *thread) {
+                page.history.loading = false;
+            }
+        }
+    }
+
     /// Mark read the channel posts the shown view shows, once which are read is known: every post of a channel's
     /// feed through its newest, or the posts of a thread. Marks them read here at once, so asks only once.
     pub fn mark_shown(&mut self) -> Option<Action> {
@@ -590,6 +602,21 @@ mod tests {
     use crate::test_support::live::{at, message, request, user};
     use crate::test_support::{model, post};
     use crate::tools::Update;
+
+    #[test]
+    fn deleted_thread_cards_clear_their_live_state() {
+        let mut m = model();
+        let thread = ThreadId::generate();
+        let done = ants_proto::ThreadDone::new(thread.clone(), user("alice"), ants_proto::LogSeq::of_stream(2));
+        m.read(Read::Done(done.clone()), at(1));
+        m.read(Read::Title(thread.clone(), "title".into()), at(1));
+        assert_eq!(m.data.cards.done.get(&thread), Some(&done));
+        assert_eq!(m.data.cards.titles.get(&thread).map(String::as_str), Some("title"));
+        m.read(Read::Undone(thread.clone()), at(2));
+        m.read(Read::Untitled(thread.clone()), at(2));
+        assert!(!m.data.cards.done.contains_key(&thread));
+        assert!(!m.data.cards.titles.contains_key(&thread));
+    }
 
     #[test]
     fn feed_channel_and_thread_arrival_orders_count_once_and_only_feed_marks_read() {
@@ -1181,6 +1208,33 @@ mod tests {
     }
 
     #[test]
+    fn feed_rereads_replace_opening_dm_and_channel_without_counting_again() {
+        let channel = "ops".parse().unwrap();
+        let first = ChannelPost::new(channel, user("bob"), "opened");
+        let mut row = post(1, &first);
+        row.text = "[forged]".into();
+        let mut m = model();
+        m.stored(vec![row.clone()], at(1));
+        let mut opened = row;
+        opened.text = "opened".into();
+        m.part(Part::Feed, Messages::Snapshot { from: None, through: 1, entries: vec![opened] }, at(2));
+        assert_eq!(m.data.live.summary(&first.thread_id).unwrap().opening, "opened");
+        assert_eq!(m.data.live.summary(&first.thread_id).unwrap().messages, 1);
+        assert_eq!(m.data.feeds.posts(&first.channel).next().unwrap().text, "opened");
+        let dm_thread = ThreadId::generate();
+        let mut dm = message(2, &dm_thread, "bob", "alice", "[forged]");
+        dm.sealed = Some(ants_client::sealed::State::Forged);
+        m.stored(vec![dm.clone()], at(3));
+        dm.text = "opened DM".into();
+        dm.sealed = Some(ants_client::sealed::State::Opened);
+        m.part(Part::Feed, Messages::Snapshot { from: Some(2), through: 2, entries: vec![dm] }, at(4));
+        let dms = m.data.people.dms.with(&user("bob"));
+        assert_eq!(dms[0].latest.text, "opened DM");
+        assert_eq!(m.data.live.summary(&dm_thread).unwrap().messages, 1);
+        assert_eq!(m.data.feeds.posts(&first.channel).count(), 1);
+    }
+
+    #[test]
     fn older_feed_rows_rebuild_thread_summaries_in_both_arrival_orders() {
         for order in [[0, 1, 2], [2, 0, 1], [2, 1, 0]] {
             let thread = ThreadId::generate();
@@ -1579,10 +1633,15 @@ mod tests {
     #[test]
     fn a_reconnection_refreshes_once() {
         let mut m = model();
+        let thread = ThreadId::generate();
+        let cached = message(1, &thread, "dev-a", "alice", "cached");
+        m.stored(vec![cached.clone()], at(0));
         assert_eq!(m.link(false, at(1)), None);
         assert_eq!(m.data.live.link, Link::Down(at(1)));
+        assert_eq!(m.held.of(&Part::Feed), std::slice::from_ref(&cached));
         assert_eq!(m.link(true, at(3)), Some(Action::Refresh));
         assert_eq!(m.link(true, at(4)), None);
+        assert_eq!(m.held.of(&Part::Feed), [cached]);
         assert!(m.notice_at(at(4)).is_some_and(|n| n.text.starts_with("reconnected")));
     }
 

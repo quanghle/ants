@@ -63,20 +63,90 @@ impl Drawing {
 
 /// The full home list, including lately settled requests; a frame reuses its snapshot, keys and other reads do not.
 pub fn items(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
-    data.home.get().map_or_else(|| ants_client::home::items(data, now), |items| items.to_vec())
+    data.home.get().map_or_else(|| source_items(data, now), |items| items.to_vec())
 }
 
 /// The home list but requests settled lately.
 pub fn waiting(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
     data.home.get().map_or_else(
-        || ants_client::home::waiting(data, now),
+        || source_items(data, now).into_iter().filter(|i| !i.settled()).collect(),
         |items| items.iter().filter(|i| !i.settled()).cloned().collect(),
     )
 }
 
+fn source_items(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
+    let derived = ants_client::home::items(data, now);
+    let Some((home, _)) = &data.home_source else { return derived };
+    home.items
+        .iter()
+        .filter_map(|row| {
+            let thread = row.thread.parse().ok()?;
+            let why = match row.why {
+                ants_proto::api::HomeReason::Approval => Why::Approval,
+                ants_proto::api::HomeReason::Question => Why::Question,
+                ants_proto::api::HomeReason::Stuck => Why::Stuck,
+                ants_proto::api::HomeReason::Task => Why::Task,
+                ants_proto::api::HomeReason::Message => Why::Message,
+                ants_proto::api::HomeReason::Mention => Why::Mention,
+                ants_proto::api::HomeReason::Reminder => Why::Reminder,
+                ants_proto::api::HomeReason::Finished => Why::Finished,
+            };
+            let mut item =
+                derived.iter().find(|i| i.thread == thread && i.why == why).cloned().unwrap_or_else(|| Item {
+                    why,
+                    thread: thread.clone(),
+                    at: row.at,
+                    latest: row.latest,
+                    text: row.text.clone(),
+                    who: row.who.as_deref().and_then(|who| who.parse().ok()),
+                    seq: row.seq,
+                    request: None,
+                    requests: Vec::new(),
+                    expanded: false,
+                    question: None,
+                    count: 1,
+                    also: Vec::new(),
+                });
+            item.at = row.at;
+            item.latest = row.latest;
+            item.text.clone_from(&row.text);
+            item.who = row.who.as_deref().and_then(|who| who.parse().ok());
+            item.seq = row.seq;
+            item.count = usize::try_from(row.count).unwrap_or(usize::MAX);
+            item.also = row
+                .also
+                .iter()
+                .filter_map(|(why, n)| {
+                    let why = match why {
+                        ants_proto::api::HomeReason::Approval => Why::Approval,
+                        ants_proto::api::HomeReason::Question => Why::Question,
+                        ants_proto::api::HomeReason::Stuck => Why::Stuck,
+                        ants_proto::api::HomeReason::Task => Why::Task,
+                        ants_proto::api::HomeReason::Message => Why::Message,
+                        ants_proto::api::HomeReason::Mention => Why::Mention,
+                        ants_proto::api::HomeReason::Reminder => Why::Reminder,
+                        ants_proto::api::HomeReason::Finished => Why::Finished,
+                    };
+                    Some((why, usize::try_from(*n).ok()?))
+                })
+                .collect();
+            Some(item)
+        })
+        .collect()
+}
+
 /// The nav's count, without cloning the home items when a frame already holds them.
 pub fn waiting_count(data: &Data, now: DateTime<Utc>) -> usize {
+    if let Some((_, count)) = &data.home_source {
+        return count.map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX));
+    }
+
     data.home.get().map_or_else(|| waiting(data, now).len(), |items| items.iter().filter(|i| !i.settled()).count())
+}
+
+/// The checked Home count is unavailable when its evidence cannot be verified.
+pub fn waiting_unavailable(data: &Data) -> bool {
+    data.home_source.as_ref().is_some_and(|(_, count)| count.is_none())
 }
 
 /// The home snapshot shared by attention and a frame, refreshed on changed data and on time.
@@ -92,7 +162,7 @@ impl Queue {
         if !changed && self.at.is_some_and(|at| tick.saturating_duration_since(at) < super::REDRAW) {
             return false;
         }
-        self.items = ants_client::home::items(data, now).into();
+        self.items = source_items(data, now).into();
         self.waiting = self.items.iter().filter(|i| !i.settled()).cloned().collect();
         self.at = Some(tick);
         true
@@ -500,6 +570,35 @@ mod tests {
     use crate::test_support::{model, screen};
     use crate::thread::Parser;
     use crate::tools::{State, Update};
+
+    #[test]
+    fn checked_home_count_wins_even_when_items_are_drawn_and_unavailable_is_distinct() {
+        use ants_proto::api::{AssistantBasis, Home, HomeEvidence, KeyStatus, Lookup};
+        let mut m = model();
+        let home = Home {
+            colony: "colony".into(),
+            human: "alice".into(),
+            epoch: 1,
+            revision: 1,
+            authorization_epoch: 1,
+            observed_at: at(0),
+            basis: AssistantBasis::Unavailable,
+            count: Some(99),
+            items: Vec::new(),
+            evidence: HomeEvidence {
+                grant: Lookup::NotQueried,
+                record: Lookup::NotQueried,
+                key_status: KeyStatus::NotQueried,
+                authorization_epoch: 1,
+            },
+        };
+        m.data.home_source = Some((home, Some(7)));
+        m.data.home.with(&Vec::new().into(), || assert_eq!(waiting_count(&m.data, at(0)), 7));
+        assert!(!waiting_unavailable(&m.data));
+        m.data.home_source.as_mut().unwrap().1 = None;
+        assert_eq!(waiting_count(&m.data, at(0)), 0);
+        assert!(waiting_unavailable(&m.data));
+    }
 
     #[test]
     fn a_due_reminder_is_a_home_item_opening_its_message_until_done() {

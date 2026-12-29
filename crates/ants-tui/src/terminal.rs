@@ -152,6 +152,14 @@ pub fn mouse() -> bool {
     MOUSE.load(Ordering::Relaxed)
 }
 
+pub fn screen() -> ratatui::DefaultTerminal {
+    ratatui::init()
+}
+
+pub fn restore() {
+    ratatui::restore();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     Osc9,

@@ -11,7 +11,7 @@ use nkeys::XKey;
 
 type Recipients = BTreeMap<DeviceId, DeviceKey>;
 
-pub(super) async fn human(api: &HttpApi, base: &str, human: &UserId) -> Result<bool> {
+pub(crate) async fn human(api: &HttpApi, base: &str, human: &UserId) -> Result<bool> {
     let found: Option<ants_proto::HumanEntry> = ants_client::api::http_json(
         api,
         request("GET", path(base, &format!("humans/{}", id(human.as_str()))), None::<()>, None)?,
@@ -46,7 +46,7 @@ async fn devices(api: &HttpApi, base: &str, human: &UserId) -> Result<Recipients
     Ok(found)
 }
 
-pub(super) async fn keyed(api: &HttpApi, base: &str, human: &UserId) -> Result<bool> {
+pub(crate) async fn keyed(api: &HttpApi, base: &str, human: &UserId) -> Result<bool> {
     Ok(!devices(api, base, human).await?.is_empty())
 }
 
@@ -131,7 +131,7 @@ async fn recipients(api: &HttpApi, base: &str, device: &Device, to: &UserId) -> 
     Ok((own, xkey, mine))
 }
 
-pub(super) async fn prepare(
+pub(crate) async fn prepare(
     api: &HttpApi,
     base: &str,
     device: &Device,
@@ -152,7 +152,7 @@ pub(super) async fn prepare(
     sealed::seal_envelope(envelope, &key, references, own, &xkey, &recipients).map_err(anyhow::Error::msg)
 }
 
-pub(super) async fn title(
+pub(crate) async fn title(
     api: &HttpApi,
     base: &str,
     device: &Device,
@@ -214,7 +214,7 @@ pub(super) fn state_text(state: State) -> &'static str {
     state.placeholder()
 }
 
-pub(super) async fn read(api: &HttpApi, base: &str, device: &Device, value: &mut serde_json::Value) -> Result<()> {
+pub(crate) async fn read(api: &HttpApi, base: &str, device: &Device, value: &mut serde_json::Value) -> Result<()> {
     if let Some(items) = value.get_mut("items").and_then(serde_json::Value::as_array_mut) {
         for item in items {
             Box::pin(read(api, base, device, item)).await?;
