@@ -245,6 +245,9 @@ rejection succeeds.
 For trail map marks, `--edge ID` is an alternative to a positional edge ID; `--from FROM --to TO` is an alternative
 to positional `FROM TO`. `ants trail map --place PLACE` is an alternative to positional `PLACE`, and
 `ants trail place retire|restore --place PLACE` is an alternative to positional `PLACE`.
+The independent HTTP CLI's `trail show RUN` includes `pending`, `queued`, `journal` and, when present, `children`;
+`trail map PLACE` also includes the selected place's `description`, `tips` and `proposals` only for a saved trail.
+For a removed trail, it still lists the retained edges, marked `removed`.
 `ants task history ID` prints stored changes oldest first. `--json` prints one `{seq, event}` object per line, with the
 stored stream sequence and the task event, rather than a task or page object; a missing task exits unsuccessfully.
 

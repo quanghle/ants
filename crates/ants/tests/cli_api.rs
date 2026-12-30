@@ -3640,6 +3640,29 @@ async fn assert_remaining_trails(
     let run = trail_record();
     let kv = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
     kv.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+    let entry = ants_proto::JournalEntry {
+        call: 1,
+        function: ants_proto::TrailFunction::Agent,
+        args: json!({"prompt":"read"}),
+        answer: ants_proto::CallAnswer::Ok(json!("done")),
+    };
+    kv.put(
+        ants_proto::trail_call_key(&run.conductor, &run.run, entry.call),
+        serde_json::to_vec(&entry).unwrap().into(),
+    )
+    .await
+    .unwrap();
+    let session = ants_proto::TrailSession {
+        session: "opaque".into(),
+        dump: None,
+        pending: vec![],
+        queued: vec![],
+        anew: vec![],
+        changes: vec![],
+    };
+    kv.put(ants_proto::trail_session_key(&run.conductor, &run.run), serde_json::to_vec(&session).unwrap().into())
+        .await
+        .unwrap();
     let thread = run.thread.to_string();
     let client = js.client();
     let mut requests =
@@ -3660,7 +3683,12 @@ async fn assert_remaining_trails(
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["run"], run.run.as_str());
     let output = cli(port, creds, &["trail", "show", run.run.as_str()]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["run"], run.run.as_str());
+    let detail = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    assert_eq!(detail["run"], run.run.as_str());
+    assert_eq!(detail["journal"], json!([entry]));
+    assert_eq!(detail["pending"], json!([]));
+    assert_eq!(detail["queued"], json!([]));
+    assert!(detail.get("session").is_none());
     let run_id = run.run.clone();
     let relay = tokio::spawn(async move {
         let message = requests.next().await.unwrap();
@@ -3692,9 +3720,12 @@ async fn assert_trail_map(port: u16, creds: &std::path::Path) {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let output = cli(port, creds, &["trail", "map", "sample@a"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["items"].as_array().unwrap().is_empty()
-    );
+    let listed = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    assert!(listed["items"].as_array().unwrap().is_empty());
+    assert_eq!(listed["place"], json!({"trail":"sample","at":"a"}));
+    assert_eq!(listed["description"], "a");
+    assert_eq!(listed["tips"], json!([]));
+    assert_eq!(listed["proposals"], json!([]));
     let edge =
         ants_proto::MapEdge { from: Some("sample@a".parse().unwrap()), outcome: None, to: "other@b".parse().unwrap() };
     let output = cli(port, creds, &["trail", "map", "pin", "sample@a", "other@b"]).await;
@@ -3712,6 +3743,28 @@ async fn assert_trail_map(port: u16, creds: &std::path::Path) {
     let output = cli(port, creds, &["trail", "map", "pin", "--from", "sample@a", "--to", "other@b"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["id"], edge.id());
+    let outgoing =
+        ants_proto::MapEdge { from: Some("other@b".parse().unwrap()), outcome: None, to: "sample@b".parse().unwrap() };
+    let output = cli(port, creds, &["trail", "map", "pin", "other@b", "sample@b"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, creds, &["trail", "map", "other@b"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let listed = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    assert_eq!(listed["items"][0]["id"], outgoing.id());
+    assert_eq!(listed["description"], "b");
+    let output = cli(port, creds, &["trail", "rm", "other"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    for args in [vec!["trail", "map", "other@b"], vec!["trail", "map", "--place", "other@b", "--json"]] {
+        let output = cli(port, creds, &args).await;
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let listed = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        assert_eq!(listed["items"][0]["id"], outgoing.id());
+        assert_eq!(listed["items"][0]["removed"], true);
+        assert_eq!(listed["edges"][0]["id"], outgoing.id());
+        assert!(listed.get("description").is_none());
+        assert!(listed.get("tips").is_none());
+        assert!(listed.get("proposals").is_none());
+    }
 }
 
 async fn assert_trail_retirement(

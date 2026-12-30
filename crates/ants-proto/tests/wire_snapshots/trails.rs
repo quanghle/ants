@@ -332,6 +332,56 @@ fn trails() {
 }
 
 #[test]
+fn public_trail_run_details_and_map_place() {
+    use ants_proto::api::{TrailMapPlace, TrailMapProposal, TrailRunPending};
+    let session = trail_session();
+    snap("trail_run_pending", &TrailRunPending { pending: session.pending, queued: session.queued });
+    snap(
+        "trail_journal_page",
+        &ants_proto::api::Page {
+            items: vec![JournalEntry {
+                call: 1,
+                function: TrailFunction::Agent,
+                args: serde_json::json!({"prompt":"read"}),
+                answer: CallAnswer::Ok(serde_json::json!("done")),
+            }],
+            next_cursor: Some("Mg".into()),
+        },
+    );
+    let place = Place { trail: "release".parse().unwrap(), at: Some("review".into()) };
+    let tip = TrailTip {
+        trail: place.trail.clone(),
+        id: "tip23456".parse().unwrap(),
+        writer: user("dev-a"),
+        text: "read the notes".into(),
+        tip_key: Some(fork_tip_key(&place)),
+        run: run(),
+        script: script_sha256("1"),
+        written_at: at(4),
+        retired: None,
+    };
+    let proposal = MapProposal {
+        finding: "3.1".into(),
+        kind: ProposalKind::Pave,
+        places: vec![place.clone()],
+        summary: "script this move".into(),
+        state: ProposalState::Proposed,
+        reason: Some("proven".into()),
+        since: at(3),
+        humans: true,
+    };
+    snap(
+        "trail_map_place",
+        &TrailMapPlace {
+            place,
+            description: "Reviews the release notes".into(),
+            tips: vec![tip],
+            proposals: vec![TrailMapProposal { ant: user("planner"), dream: 3, proposal }],
+        },
+    );
+}
+
+#[test]
 fn trail_tips() {
     snap(
         "trail_tip",

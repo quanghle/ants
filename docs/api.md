@@ -363,6 +363,15 @@ snapshot. No new SSE scope is needed: read again when `trail-runs` or a step sta
 
 Trail detail is `GET …/trails/{name}` (`SavedTrail`, revision `ETag`, missing `404`). The map is
 `GET …/trail-map` (`TrailMapPage`, filters `from`/`place` and `outcome`, `cursor` and `limit`).
+`GET …/trail-map/places/{place}` returns `TrailMapPlace`: the selected saved place, its description (the trail's
+when no place description is declared), live fork tips in rank order (up to five), and matching dream proposals
+in shared map order. It accepts optional `outcome` and validates it against the saved place; invalid selectors
+are `400`, an unsaved trail `404`. `GET …/trail-runs/{id}/journal` returns `TrailJournalPage`, its call
+entries oldest by call, including answered calls of finished runs. `GET …/trail-runs/{id}/pending` returns
+`TrailRunPending`, with `pending` and `queued`, empty for finished runs and never exposing a session dump.
+`GET …/trail-runs/{id}/children` returns `TrailRunPage`, selected by both conductor and parent. Journal and
+children support `cursor` and `limit`; an unknown run is `404`, an invalid run id `400`. These reads use the
+same `TrailsRead` policy as headers, including Web read access.
 `POST …/trails` takes `TrailScriptRequest` (`script` and optional `name`) and checks the script without running it;
 it returns `SavedTrail` for the authenticated human to put under its name using the existing save request.
 `PUT …/trail-map/edges/{id}` takes `TrailMapMarkRequest` (`mark`: `pinned`, `banned`, null); an unseen edge

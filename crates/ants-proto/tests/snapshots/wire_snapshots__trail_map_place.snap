@@ -1,0 +1,42 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "place": {
+    "trail": "release",
+    "at": "review"
+  },
+  "description": "Reviews the release notes",
+  "tips": [
+    {
+      "trail": "release",
+      "id": "tip23456",
+      "writer": "dev-a",
+      "text": "read the notes",
+      "tip_key": "fork:release@review",
+      "run": "019a7d2f-0000-7000-8000-000000000001",
+      "script": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "written_at": "2025-01-01T12:04:00Z"
+    }
+  ],
+  "proposals": [
+    {
+      "ant": "planner",
+      "dream": 3,
+      "finding": "3.1",
+      "kind": "pave",
+      "places": [
+        {
+          "trail": "release",
+          "at": "review"
+        }
+      ],
+      "summary": "script this move",
+      "state": "proposed",
+      "reason": "proven",
+      "since": "2025-01-01T12:03:00Z",
+      "humans": true
+    }
+  ]
+}

@@ -2433,6 +2433,33 @@
         ],
         "type": "object"
       },
+      "CallAnswer": {
+        "description": "What a call returned to the script: `{\"ok\": <JSON>}`, or `{\"error\": \"<message>\"}`, which it raises.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "ok": true
+            },
+            "required": [
+              "ok"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "error"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "CallCount": {
         "description": "Tool calls of a kind, and how many of them failed ([`TimelineEnd::calls`]).",
         "properties": {
@@ -9224,6 +9251,30 @@
         ],
         "type": "string"
       },
+      "JournalEntry": {
+        "description": "An answered call in [`TRAIL_RUNS_BUCKET`], under [`trail_call_key`], put by the conductor's daemon before it acks\nthe answer: replaying the journal in call order rebuilds a session its dump no longer restores.",
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/CallAnswer"
+          },
+          "args": true,
+          "call": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "function": {
+            "$ref": "#/components/schemas/TrailFunction"
+          }
+        },
+        "required": [
+          "call",
+          "function",
+          "args",
+          "answer"
+        ],
+        "type": "object"
+      },
       "KeyStatus": {
         "description": "Current revocation status for the exact public key of the assistant record.",
         "oneOf": [
@@ -14409,6 +14460,77 @@
         ],
         "type": "object"
       },
+      "PendingCall": {
+        "description": "A call of the script sent as a step, waiting for its answer ([`TrailSession::pending`]).",
+        "properties": {
+          "args": true,
+          "asked": {
+            "description": "Whether the step's recipient asked a human with ask_human ([`crate::NoticeKind::Asked`]): the step waits on the\nhuman, the recipient's answer after the human's answering it.",
+            "type": "boolean"
+          },
+          "call": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "function": {
+            "$ref": "#/components/schemas/TrailFunction"
+          },
+          "message": {
+            "description": "The step's last message on that thread: the step, or its last re-ask; for a trail() call, the child run's id\n([`PendingCall::child`]).",
+            "format": "uuid",
+            "type": "string"
+          },
+          "phase": {
+            "description": "The phase its script reported last before it made the call ([`crate::step_phase`]).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retries": {
+            "description": "The re-asks for an answer matching the step's schema so far.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent": {
+            "description": "Whether that message is published: the conductor's daemon puts the call before publishing its message, under the\nmessage's id, which the stream deduplicates, and marks it sent after, so its restarted daemon publishes again\nonly what it never did. A stopped run's steps keep it; on resuming they go out anew, on new threads.",
+            "type": "boolean"
+          },
+          "sent_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId",
+            "description": "The step's own thread; for a trail() call, the child run's thread."
+          },
+          "to": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The ant, or human, the step went to; for a trail() call, the conductor."
+          },
+          "turn_budget": {
+            "description": "The turns the step's thread had left as its last message on it went: what the step spent shows in the answer's\n[`Envelope::turn_budget`].",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "call",
+          "function",
+          "args",
+          "to",
+          "thread",
+          "message",
+          "sent_at",
+          "sent",
+          "turn_budget",
+          "retries"
+        ],
+        "type": "object"
+      },
       "PendingDuplicate": {
         "description": "What a close as a duplicate leaves to change on other keys (`docs/design/milestones.md` §2.3, close as duplicate):\nplanned before the close was stored ([`crate::plan_duplicate_close`]), carried by the close's event and by the\nduplicate ([`crate::Task::pending_duplicate`]) until the keeper records them settled\n([`crate::TaskChange::DuplicateSettled`]), each made once, in order.",
         "properties": {
@@ -15182,6 +15304,46 @@
           }
         ]
       },
+      "ProposalKind": {
+        "description": "What a proposal on the map asks.",
+        "oneOf": [
+          {
+            "const": "pave",
+            "description": "Script a freehand place, or code a route as a scripted trail.",
+            "type": "string"
+          },
+          {
+            "const": "merge_places",
+            "description": "Merge two places alike.",
+            "type": "string"
+          },
+          {
+            "const": "unused_places",
+            "description": "Drop places no run enters, or edges fading out of the map.",
+            "type": "string"
+          }
+        ]
+      },
+      "ProposalState": {
+        "description": "Where a proposal stands with the ant that dreamed it.",
+        "oneOf": [
+          {
+            "const": "open",
+            "description": "Offered by its last dream, not answered yet.",
+            "type": "string"
+          },
+          {
+            "const": "deferred",
+            "description": "Deferred by the ant, offered again by its next dream.",
+            "type": "string"
+          },
+          {
+            "const": "proposed",
+            "description": "On a trail a human saved, which only humans change: the ant, the colony's navigator, applied it by proposing it\nto humans, its reason saying how.",
+            "type": "string"
+          }
+        ]
+      },
       "ProviderMemories": {
         "description": "The memories view of an ant's provider.",
         "properties": {
@@ -15490,6 +15652,33 @@
           "sent_at"
         ],
         "title": "QueueRequest",
+        "type": "object"
+      },
+      "QueuedCall": {
+        "description": "A call of the script waiting for room to be sent ([`TrailSession::queued`]).",
+        "properties": {
+          "args": true,
+          "call": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "function": {
+            "$ref": "#/components/schemas/TrailFunction"
+          },
+          "phase": {
+            "description": "The phase its script reported last before it made the call ([`crate::step_phase`]).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "call",
+          "function",
+          "args"
+        ],
         "type": "object"
       },
       "QueuedMessage": {
@@ -24840,6 +25029,78 @@
           }
         ]
       },
+      "TrailFunction": {
+        "description": "Who answers a call of the script: an ant, by a step sent to it, a human, by a question on a step, or a child run of\na saved trail ([`TrailParent`]); or, for a goto(), the conductor, only with an error when it refuses to start the\nleg the call asks for ([`TrailLeg`]).",
+        "oneOf": [
+          {
+            "const": "agent",
+            "description": "`agent(prompt, ant=, capability=, team=, schema=, label=, tips=)`: args `{\"prompt\", \"ant\"?, \"capability\"?,\n\"team\"?, \"schema\"?,\n\"label\"?, \"tips\"?}`, the keyword arguments given as None left out.",
+            "type": "string"
+          },
+          {
+            "const": "human",
+            "description": "`human(questions)`: args `{\"questions\"}`.",
+            "type": "string"
+          },
+          {
+            "const": "trail",
+            "description": "`trail(name, args=None)`: args `{\"name\", \"args\"?}`, answered by a run of the trail saved as `name`.",
+            "type": "string"
+          },
+          {
+            "const": "goto",
+            "description": "`goto(trail=None, at=None, state=None, outcome=None, reason=None)`: args `{\"trail\"?, \"at\"?, \"state\"?,\n\"outcome\"?, \"reason\"?}`. No step: the conductor ends the run's leg there and goes on in a run of the next leg,\nits move recording the outcome and reason ([`LegVia`]), or answers the call with an error naming why not.",
+            "type": "string"
+          },
+          {
+            "const": "fork",
+            "description": "`fork(outcome, state=None)`: args `{\"outcome\", \"state\"?}`. No step: the conductor ends the run's leg at the\noutcome its place declares, for the run's navigator to choose where it goes next, or answers the call with an\nerror naming why not.",
+            "type": "string"
+          },
+          {
+            "const": "command",
+            "description": "`command(command)` of a watcher: args `{\"command\"}`, answered with `{\"status\", \"stdout\"}` by the daemon running\nit as a command watcher's check runs, under the ant's tool allow rules.",
+            "type": "string"
+          },
+          {
+            "const": "read_file",
+            "description": "`read_file(path)` of a watcher: args `{\"path\"}`, answered with the text of the file at `path` within the ant's\nworking directory, None when there is none.",
+            "type": "string"
+          },
+          {
+            "const": "bd",
+            "description": "`bd(*args)` of a watcher: args `{\"args\"}`, answered with what `bd <args> --json` prints, read: a read-only\nsubcommand of bd alone.",
+            "type": "string"
+          },
+          {
+            "const": "thread",
+            "description": "`thread(id=None)` of a watcher: args `{\"id\"?}`, answered with what the ant's sense keeps of the thread, the\nwatcher's own without `id`: its resume register and its record.",
+            "type": "string"
+          }
+        ]
+      },
+      "TrailJournalPage": {
+        "description": "An opaque continuation token for a list or a bounded message snapshot.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/JournalEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      },
       "TrailLeg": {
         "description": "A leg of a run ([`TrailRun::route`]): its trail, entered at a waypoint with an input, its script pinned as the leg\nstarted, so a saved trail changed or removed since changes no leg already started. A run enters each (trail,\nwaypoint) once.",
         "properties": {
@@ -25214,6 +25475,37 @@
         "title": "TrailMapPage",
         "type": "object"
       },
+      "TrailMapPlace": {
+        "description": "A saved place's description, its live fork tips and the dream proposals touching it.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/Place"
+          },
+          "proposals": {
+            "items": {
+              "$ref": "#/components/schemas/TrailMapProposal"
+            },
+            "type": "array"
+          },
+          "tips": {
+            "items": {
+              "$ref": "#/components/schemas/TrailTip"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "place",
+          "description",
+          "tips",
+          "proposals"
+        ],
+        "title": "TrailMapPlace",
+        "type": "object"
+      },
       "TrailMapPlaceActionRequest": {
         "description": "The action supplies the retirement state when omitted; an explicit value must agree with it.",
         "properties": {
@@ -25270,6 +25562,67 @@
           "retired"
         ],
         "title": "TrailMapPlaceRequest",
+        "type": "object"
+      },
+      "TrailMapProposal": {
+        "description": "A dream proposal touching a place, with its ant and dream as well as the wire proposal.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "dream": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "description": "The finding's id, `<dream>.<n>`, which the ant answers it by.",
+            "type": "string"
+          },
+          "humans": {
+            "description": "Whether it is on a trail a human saved, offered to the colony's navigator: only humans change that trail.",
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ProposalKind"
+          },
+          "places": {
+            "description": "The places it touches.",
+            "items": {
+              "$ref": "#/components/schemas/Place"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "The ant's reason when it deferred or proposed it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "When it was offered, or proposed to humans.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProposalState"
+          },
+          "summary": {
+            "description": "What it proposes, in a line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ant",
+          "dream",
+          "finding",
+          "kind",
+          "places",
+          "summary",
+          "state",
+          "since"
+        ],
         "type": "object"
       },
       "TrailMapSelector": {
@@ -26059,6 +26412,29 @@
           "items"
         ],
         "title": "Page",
+        "type": "object"
+      },
+      "TrailRunPending": {
+        "description": "The calls of a run still waiting, or queued for room; never the opaque interpreter session.",
+        "properties": {
+          "pending": {
+            "items": {
+              "$ref": "#/components/schemas/PendingCall"
+            },
+            "type": "array"
+          },
+          "queued": {
+            "items": {
+              "$ref": "#/components/schemas/QueuedCall"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pending",
+          "queued"
+        ],
+        "title": "TrailRunPending",
         "type": "object"
       },
       "TrailScriptRequest": {
@@ -50031,6 +50407,187 @@
       }
     },
     "/v1/colonies/{c}/trail-map/places/{place}": {
+      "get": {
+        "operationId": "get_colonies_c_trail_map_places_place",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "place",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An outcome the saved place declares.",
+            "in": "query",
+            "name": "outcome",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrailMapPlace"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "capability_missing"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "trails_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "trail-runs"
+        ]
+      },
       "put": {
         "operationId": "put_colonies_c_trail_map_places_place",
         "parameters": [
@@ -50046,6 +50603,14 @@
             "in": "path",
             "name": "place",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An outcome the saved place declares.",
+            "in": "query",
+            "name": "outcome",
             "schema": {
               "type": "string"
             }
@@ -51236,6 +51801,200 @@
         ]
       }
     },
+    "/v1/colonies/{c}/trail-runs/{id}/children": {
+      "get": {
+        "operationId": "get_colonies_c_trail_runs_id_children",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrailRunPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request",
+            "x-ants-codes": [
+              "invalid_request",
+              "invalid_cursor"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "capability_missing"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "trails_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "trail-run:<id>"
+        ]
+      }
+    },
     "/v1/colonies/{c}/trail-runs/{id}/credit": {
       "post": {
         "operationId": "post_colonies_c_trail_runs_id_credit",
@@ -51440,6 +52199,375 @@
             "server"
           ],
           "row": "self_only"
+        },
+        "x-ants-scopes": [
+          "trail-run:<id>"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/trail-runs/{id}/journal": {
+      "get": {
+        "operationId": "get_colonies_c_trail_runs_id_journal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrailJournalPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request",
+            "x-ants-codes": [
+              "invalid_request",
+              "invalid_cursor"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "capability_missing"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "trails_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "trail-run:<id>"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/trail-runs/{id}/pending": {
+      "get": {
+        "operationId": "get_colonies_c_trail_runs_id_pending",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrailRunPending"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "capability_missing"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "trails_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
         },
         "x-ants-scopes": [
           "trail-run:<id>"

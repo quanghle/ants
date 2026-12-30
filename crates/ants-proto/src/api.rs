@@ -237,6 +237,31 @@ pub struct TrailMapPlaceReply {
     pub retired: Option<crate::PlaceRetired>,
 }
 
+/// The calls of a run still waiting, or queued for room; never the opaque interpreter session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailRunPending {
+    pub pending: Vec<crate::PendingCall>,
+    pub queued: Vec<crate::QueuedCall>,
+}
+
+/// A saved place's description, its live fork tips and the dream proposals touching it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapPlace {
+    pub place: crate::Place,
+    pub description: String,
+    pub tips: Vec<crate::TrailTip>,
+    pub proposals: Vec<TrailMapProposal>,
+}
+
+/// A dream proposal touching a place, with its ant and dream as well as the wire proposal.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapProposal {
+    pub ant: crate::UserId,
+    pub dream: u64,
+    #[serde(flatten)]
+    pub proposal: crate::MapProposal,
+}
+
 /// A conductor's rating of the saved trails its own run took.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TrailRateRequest {

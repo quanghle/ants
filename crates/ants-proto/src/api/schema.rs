@@ -134,6 +134,9 @@ fn trail_parameters(path: &str, params: &mut Vec<Value>) {
     if path.ends_with("/tips/{id}/retire") {
         params.push(json!({"name":"writer","in":"query","schema":{"type":"string"},"description":"Disambiguates tips with the same id."}));
     }
+    if path.ends_with("/trail-map/places/{place}") {
+        params.push(json!({"name":"outcome","in":"query","schema":{"type":"string"},"description":"An outcome the saved place declares."}));
+    }
 }
 
 fn spend_parameters(params: &mut Vec<Value>) {
@@ -267,6 +270,8 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         && !route.path.ends_with("/reactions")
         && route.path != "/v1/colonies/{c}/threads/{t}/trail-runs"
         && !route.path.ends_with("/assistant/held")
+        && !route.path.ends_with("/trail-runs/{id}/pending")
+        && !(route.path.ends_with("/trail-map/places/{place}") && route.method == "GET")
         && !review_blockers(route)
     {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
@@ -555,6 +560,9 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "TrailTipPage" => page!(crate::TrailTip),
         "TrailRatingPage" => page!(crate::TrailRating),
         "TrailRunPage" => page!(crate::TrailRun),
+        "TrailJournalPage" => page!(crate::JournalEntry),
+        "TrailRunPending" => add::<super::TrailRunPending>(components),
+        "TrailMapPlace" => add::<super::TrailMapPlace>(components),
         "ColonyPage" => page!(crate::ColonyEntry),
         "AdminOrderPage" => page!(crate::AdminOrderItem),
         "MovePage" => page!(crate::Move),

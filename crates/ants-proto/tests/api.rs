@@ -502,6 +502,43 @@ fn trail_detail_map_rating_and_tip_routes_declare_authorization_and_wire_shapes(
 }
 
 #[test]
+fn trail_run_journal_pending_children_and_map_place_routes_are_scoped_public_reads() {
+    let root = "/v1/colonies/{c}";
+    let document = openapi();
+    for (path, answer, scope) in [
+        ("/trail-runs/{id}/journal", "TrailJournalPage", "trail-run:<id>"),
+        ("/trail-runs/{id}/pending", "TrailRunPending", "trail-run:<id>"),
+        ("/trail-runs/{id}/children", "TrailRunPage", "trail-run:<id>"),
+        ("/trail-map/places/{place}", "TrailMapPlace", "trail-runs"),
+    ] {
+        let route = route("GET", &format!("{root}{path}")).unwrap();
+        assert_eq!((route.answer, route.request), (answer, None));
+        assert_eq!(route.scopes, &[scope]);
+        assert_eq!(route.policy.capability, Some(Capability::TrailsRead));
+        assert!(route.allows(Some(Role::Web)));
+        assert!(!route.allows(Some(Role::Forge)));
+        assert!(!route.allows(Some(Role::Observer)));
+        let op = &document["paths"][format!("{root}{path}")]["get"];
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{answer}")
+        );
+        assert_eq!(op["responses"]["404"]["x-ants-code"], "not_found");
+        if path.ends_with("/journal") || path.ends_with("/children") {
+            assert!(op["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "cursor"));
+            assert!(op["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
+        }
+        if path.contains("/places/") {
+            assert!(op["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "outcome"));
+            assert!(op["responses"]["200"].get("headers").is_none());
+        }
+    }
+    assert!(validate("TrailRunPending", &json!({"pending":[],"queued":[]})).is_empty());
+    assert!(!validate("TrailRunPending", &json!({"pending":[]})).is_empty());
+    assert!(!validate("TrailMapPlace", &json!({"place":{"trail":"demo"},"description":"x","tips":[]})).is_empty());
+}
+
+#[test]
 fn thread_trail_runs_route_policy_and_wire_keep_an_ordered_root() {
     let path = "/v1/colonies/account/threads/thread/trail-runs";
     let route = route("GET", path).unwrap();

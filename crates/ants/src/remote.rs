@@ -5023,8 +5023,11 @@ async fn trail(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Re
         "list" => ("GET", "trails".into()),
         "tips" => ("GET", format!("trails/{}/tips", id(target.context("give a trail")?))),
         "runs" => ("GET", "trail-runs".into()),
-        "run" => ("GET", format!("trail-runs/{}", id(target.context("give a run")?))),
         "stop" | "resume" => ("POST", format!("trail-runs/{}/{op}", id(target.context("give a run")?))),
+        "run" => {
+            crate::remaining::trail_read(api, base, target.context("give a run")?, false).await?;
+            return Ok(());
+        }
         _ => bail!("unsupported trail operation {op}"),
     };
     let body = if method == "POST" {

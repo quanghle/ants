@@ -399,7 +399,241 @@ async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
     map_place_routes(&h).await;
     tip_routes(&h).await;
     run_routes(&h).await;
+    run_details_and_map_place_reads(&h).await;
     task.abort();
+}
+
+async fn run_details_and_map_place_reads(h: &TrailHttpFixture) {
+    use ants_proto::{CallAnswer, JournalEntry, TrailFunction};
+
+    let f = &h.f;
+    let kv = h.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let run = RunId::generate();
+    let record = run_record(run.clone(), h.now);
+    kv.put(&record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let journal = f.path(&format!("/trail-runs/{run}/journal"));
+    let pending = f.path(&format!("/trail-runs/{run}/pending"));
+    let children = f.path(&format!("/trail-runs/{run}/children"));
+    let web = KeyPair::new_user();
+    let jwt = f.jwt(&web, "alice", "web");
+    for path in [&journal, &pending, &children] {
+        let (status, _, value) = call_at(h.address, signed("GET", path, &jwt, &web, b"")).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        if path == &pending {
+            assert_eq!(value, json!({"pending":[],"queued":[]}));
+        } else {
+            assert_eq!(value["items"], json!([]));
+        }
+    }
+    let mut entry = JournalEntry {
+        call: 2,
+        function: TrailFunction::Agent,
+        args: json!({"prompt":"second"}),
+        answer: CallAnswer::Ok(json!(2)),
+    };
+    for (call, key) in [
+        (2, ants_proto::trail_call_key(&record.conductor, &run, 2)),
+        (1, ants_proto::trail_call_key(&record.conductor, &run, 1)),
+    ] {
+        entry.call = call;
+        kv.put(&key, serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    }
+    let other = RunId::generate();
+    let unrelated = ants_proto::trail_call_key(&record.conductor, &other, 0);
+    kv.put(&unrelated, serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let malformed = ants_proto::trail_call_key(&record.conductor, &run, 3);
+    kv.put(&malformed, b"broken".as_slice().into()).await.unwrap();
+    run_pending_children_and_finished_reads(h, &run, record).await;
+    map_place_detail_reads(h, &run).await;
+}
+
+async fn run_pending_children_and_finished_reads(h: &TrailHttpFixture, run: &RunId, mut record: ants_proto::TrailRun) {
+    use ants_proto::{PendingCall, QueuedCall, TrailFunction, TrailParent, TrailSession};
+
+    let f = &h.f;
+    let kv = h.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let journal = f.path(&format!("/trail-runs/{run}/journal"));
+    let pending = f.path(&format!("/trail-runs/{run}/pending"));
+    let children = f.path(&format!("/trail-runs/{run}/children"));
+    let web = KeyPair::new_user();
+    let jwt = f.jwt(&web, "alice", "web");
+    let other = RunId::generate();
+    let session = TrailSession {
+        session: "opaque session never exposed".into(),
+        dump: Some("f".repeat(64)),
+        pending: vec![PendingCall {
+            call: 4,
+            function: TrailFunction::Agent,
+            args: json!({"prompt":"pending"}),
+            to: "dev-a".parse().unwrap(),
+            thread: ants_proto::ThreadId::generate(),
+            message: Uuid::new_v4(),
+            sent_at: h.now,
+            sent: true,
+            turn_budget: 3,
+            retries: 0,
+            asked: false,
+            phase: None,
+        }],
+        queued: vec![QueuedCall {
+            call: 5,
+            function: TrailFunction::Human,
+            args: json!({"questions":[]}),
+            phase: None,
+        }],
+        anew: vec![],
+        changes: vec![],
+    };
+    kv.put(ants_proto::trail_session_key(&record.conductor, run), serde_json::to_vec(&session).unwrap().into())
+        .await
+        .unwrap();
+    kv.put(
+        ants_proto::trail_dump_key(&record.conductor, run, session.dump.as_deref().unwrap()),
+        b"opaque dump".as_slice().into(),
+    )
+    .await
+    .unwrap();
+    let (status, _, value) = call_at(h.address, signed("GET", &journal, &jwt, &web, b"")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value["items"].as_array().unwrap().iter().map(|v| v["call"].as_u64().unwrap()).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let (status, _, value) = call_at(h.address, signed("GET", &pending, &jwt, &web, b"")).await;
+    assert_eq!(
+        (status, value["pending"][0]["call"].as_u64(), value["queued"][0]["call"].as_u64()),
+        (StatusCode::OK, Some(4), Some(5))
+    );
+    assert!(value.get("session").is_none() && value.get("dump").is_none() && value.get("changes").is_none());
+    let mut child = run_record(RunId::generate(), h.now);
+    child.parent = Some(TrailParent { run: run.clone(), call: 2, origin_thread: record.thread.clone() });
+    kv.put(&child.key(), serde_json::to_vec(&child).unwrap().into()).await.unwrap();
+    let mut foreign = run_record(RunId::generate(), h.now);
+    foreign.conductor = "dev-b".parse().unwrap();
+    foreign.parent = child.parent.clone();
+    kv.put(&foreign.key(), serde_json::to_vec(&foreign).unwrap().into()).await.unwrap();
+    let mut unrelated = run_record(RunId::generate(), h.now);
+    unrelated.parent = Some(TrailParent { run: other, call: 2, origin_thread: record.thread.clone() });
+    kv.put(&unrelated.key(), serde_json::to_vec(&unrelated).unwrap().into()).await.unwrap();
+    let (status, _, value) = call_at(h.address, signed("GET", &children, &jwt, &web, b"")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value["items"].as_array().unwrap().iter().map(|v| v["run"].as_str().unwrap()).collect::<Vec<_>>(),
+        [child.run.as_str()]
+    );
+    record.state = ants_proto::RunState::Stopped { by: "dev-a".parse().unwrap() };
+    kv.put(&record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let (status, _, value) = call_at(h.address, signed("GET", &pending, &jwt, &web, b"")).await;
+    assert_eq!((status, value["pending"][0]["call"].as_u64()), (StatusCode::OK, Some(4)));
+    record.state = ants_proto::RunState::Done { result: json!(null) };
+    record.ended_at = Some(h.now);
+    kv.put(&record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let (status, _, value) = call_at(h.address, signed("GET", &pending, &jwt, &web, b"")).await;
+    assert_eq!((status, &value["pending"], &value["queued"]), (StatusCode::OK, &json!([]), &json!([])));
+    let (status, _, value) = call_at(h.address, signed("GET", &journal, &jwt, &web, b"")).await;
+    assert_eq!((status, value["items"].as_array().unwrap().len()), (StatusCode::OK, 2));
+    for route in ["journal", "pending", "children"] {
+        let path = f.path(&format!("/trail-runs/{}/{}", RunId::generate(), route));
+        assert_eq!(call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await.0, StatusCode::NOT_FOUND);
+        let path = f.path(&format!("/trail-runs/bad!/{route}"));
+        assert_eq!(call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+async fn map_place_detail_reads(h: &TrailHttpFixture, run: &RunId) {
+    use ants_proto::{MapProposal, MapProposals, ProposalKind, ProposalState};
+
+    let f = &h.f;
+    let web = KeyPair::new_user();
+    let jwt = f.jwt(&web, "alice", "web");
+    let map = h.js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let store = h.js.get_key_value(ants_proto::TRAILS_BUCKET).await.unwrap();
+    let saved = ants_proto::SavedTrail {
+        name: "detail-trail".parse().unwrap(),
+        description: "trail description".into(),
+        phases: vec![],
+        places: vec![],
+        script: "1".into(),
+        saved_by: ants_proto::Saver::Human { user: "alice".parse().unwrap() },
+        saved_from: None,
+        saved_at: h.now,
+    };
+    store.put("detail-trail", serde_json::to_vec(&saved).unwrap().into()).await.unwrap();
+    let place = ants_proto::Place { trail: saved.name.clone(), at: None };
+    let tip_store = h.js.get_key_value(ants_proto::TRAIL_TIPS_BUCKET).await.unwrap();
+    let tip = ants_proto::TrailTip {
+        trail: saved.name.clone(),
+        id: ants_proto::TipId::generate(),
+        writer: "dev-a".parse().unwrap(),
+        text: "fork hint".into(),
+        tip_key: Some(ants_proto::fork_tip_key(&place)),
+        run: run.clone(),
+        script: ants_proto::script_sha256(&saved.script),
+        written_at: h.now,
+        retired: None,
+    };
+    tip_store.put(tip.key(), serde_json::to_vec(&tip).unwrap().into()).await.unwrap();
+    let mut unrelated_tip = tip.clone();
+    unrelated_tip.id = ants_proto::TipId::generate();
+    unrelated_tip.tip_key = Some("another".into());
+    tip_store.put(unrelated_tip.key(), serde_json::to_vec(&unrelated_tip).unwrap().into()).await.unwrap();
+    let proposal = |kind, places| MapProposal {
+        finding: "1.1".into(),
+        kind,
+        places,
+        summary: "proposal".into(),
+        state: ProposalState::Open,
+        reason: None,
+        since: h.now,
+        humans: false,
+    };
+    let proposals = MapProposals {
+        ant: "dev-a".parse().unwrap(),
+        dream: 1,
+        at: h.now,
+        proposals: vec![
+            proposal(ProposalKind::Pave, vec![place.clone()]),
+            proposal(ProposalKind::UnusedPlaces, vec!["elsewhere".parse().unwrap()]),
+        ],
+    };
+    map.put(proposals.key(), serde_json::to_vec(&proposals).unwrap().into()).await.unwrap();
+    let path = f.path("/trail-map/places/detail-trail");
+    let (status, _, value) = call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await;
+    assert_eq!((status, value["description"].as_str()), (StatusCode::OK, Some("trail description")));
+    assert_eq!(value["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(value["proposals"][0]["kind"], "pave");
+    assert_eq!(value["tips"], json!([tip]));
+    let mut waypoint = saved.clone();
+    waypoint.name = "waypoint-trail".parse().unwrap();
+    waypoint.places = vec![ants_proto::TrailPlace {
+        at: Some("fix".into()),
+        spec: ants_proto::PlaceSpec {
+            description: "fix it".into(),
+            outcomes: [("bug".into(), "a bug".into())].into(),
+            ..Default::default()
+        },
+    }];
+    store.put("waypoint-trail", serde_json::to_vec(&waypoint).unwrap().into()).await.unwrap();
+    let path = f.path("/trail-map/places/waypoint-trail%40fix?outcome=bug");
+    let (status, _, value) = call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await;
+    assert_eq!((status, value["description"].as_str()), (StatusCode::OK, Some("fix it")));
+    for query in ["outcome=wrong", "outcome=bug&outcome=wrong", "outcome=bug%"] {
+        let path = f.path(&format!("/trail-map/places/waypoint-trail%40fix?{query}"));
+        assert_eq!(call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await.0, StatusCode::BAD_REQUEST);
+    }
+    for (place, expected) in [
+        ("missing", StatusCode::NOT_FOUND),
+        ("bad!", StatusCode::BAD_REQUEST),
+        ("detail-trail@missing", StatusCode::BAD_REQUEST),
+        ("detail-trail?outcome=bad!", StatusCode::BAD_REQUEST),
+    ] {
+        let path = f.path(&format!("/trail-map/places/{place}"));
+        assert_eq!(call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await.0, expected, "{place}");
+    }
+    for query in ["place=detail-trail%", "from=detail-trail%zz", "outcome=bug%"] {
+        let path = f.path(&format!("/trail-map?{query}"));
+        assert_eq!(call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await.0, StatusCode::BAD_REQUEST);
+    }
 }
 
 async fn saved_trail_routes(h: &TrailHttpFixture) {

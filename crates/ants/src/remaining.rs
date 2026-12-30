@@ -966,18 +966,7 @@ pub(crate) fn trail_run_prefix(target: &str) -> bool {
 
 pub(crate) async fn trail_read(api: &HttpApi, base: &str, target: &str, start: bool) -> Result<bool> {
     if uuid::Uuid::try_parse(target).is_ok() {
-        output(
-            call(
-                api,
-                request(
-                    "GET",
-                    path(base, &format!("trail-runs/{}", id(&target.to_ascii_lowercase()))),
-                    None::<()>,
-                    None,
-                )?,
-            )
-            .await?,
-        )?;
+        output(trail_run_detail(api, base, &target.to_ascii_lowercase()).await?)?;
         return Ok(false);
     }
     let lower = target.to_ascii_lowercase();
@@ -1012,8 +1001,48 @@ pub(crate) async fn trail_read(api: &HttpApi, base: &str, target: &str, start: b
     }
     anyhow::ensure!(!found.is_empty(), "no trail or run {target}");
     anyhow::ensure!(found.len() == 1, "run {target} is ambiguous");
-    output(found.remove(0))?;
+    output(trail_run_detail(api, base, found.remove(0).run.as_str()).await?)?;
     Ok(false)
+}
+
+async fn trail_run_detail(api: &HttpApi, base: &str, run: &str) -> Result<serde_json::Value> {
+    let tail = format!("trail-runs/{}", id(run));
+    let mut header = call(api, request("GET", path(base, &tail), None::<()>, None)?).await?;
+    let pending = call(api, request("GET", path(base, &format!("{tail}/pending")), None::<()>, None)?).await?;
+    let journal = trail_detail_page(api, base, &format!("{tail}/journal")).await?;
+    let children = trail_detail_page(api, base, &format!("{tail}/children")).await?;
+    let object = header.as_object_mut().context("trail run is not an object")?;
+    for (name, value) in [
+        ("pending", pending.get("pending").cloned()),
+        ("queued", pending.get("queued").cloned()),
+        ("journal", Some(journal)),
+        ("children", (!children.as_array().is_some_and(Vec::is_empty)).then_some(children)),
+    ] {
+        if let Some(value) = value {
+            object.insert(name.to_owned(), value);
+        }
+    }
+    Ok(header)
+}
+
+async fn trail_detail_page(api: &HttpApi, base: &str, tail: &str) -> Result<serde_json::Value> {
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    loop {
+        let suffix = cursor.as_deref().map_or_else(String::new, |cursor| format!("?cursor={}", id(cursor)));
+        let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(api, request("GET", path(base, &format!("{tail}{suffix}")), None::<()>, None)?).await?,
+        )?;
+        items.extend(page.items);
+        if let Some(next) = page.next_cursor {
+            anyhow::ensure!(seen.insert(next.clone()), "trail detail repeated a cursor");
+            cursor = Some(next);
+        } else {
+            break;
+        }
+    }
+    Ok(serde_json::Value::Array(items))
 }
 
 async fn trail_thread(api: &HttpApi, base: &str, args: &[String]) -> Result<ants_proto::ThreadId> {
@@ -1251,5 +1280,25 @@ async fn trail_map(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
         tail.push('?');
         tail.push_str(&query.join("&"));
     }
-    output(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?)
+    let mut result = call(api, request("GET", path(base, &tail), None::<()>, None)?).await?;
+    let selected = sub.map(str::to_owned).or_else(|| value(args, "--place")).or_else(|| value(args, "--from"));
+    if let Some(place) = selected.filter(|place| place != "start") {
+        let place: ants_proto::Place = place.parse().map_err(anyhow::Error::msg)?;
+        let place = id(&place.to_string());
+        let detail = match value(args, "--outcome") {
+            Some(outcome) => format!("trail-map/places/{place}?outcome={}", id(&outcome)),
+            None => format!("trail-map/places/{place}"),
+        };
+        if let Some(place) =
+            ants_client::api::http_json(api, request("GET", path(base, &detail), None::<()>, None)?).await?
+            && let Some(object) = result.as_object_mut()
+        {
+            for name in ["place", "description", "tips", "proposals"] {
+                if let Some(value) = place.get(name) {
+                    object.insert(name.to_owned(), value.clone());
+                }
+            }
+        }
+    }
+    output(result)
 }

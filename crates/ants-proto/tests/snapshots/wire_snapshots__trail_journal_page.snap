@@ -1,0 +1,19 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "items": [
+    {
+      "call": 1,
+      "function": "agent",
+      "args": {
+        "prompt": "read"
+      },
+      "answer": {
+        "ok": "done"
+      }
+    }
+  ],
+  "next_cursor": "Mg"
+}

@@ -20,6 +20,99 @@ use crate::p;
 use crate::sealed::State;
 
 #[test]
+fn public_trail_details_keep_typed_paths_pages_and_missing_runs() {
+    use ants_proto::api::{TrailMapPlace, TrailRunPending};
+    use ants_proto::{CallAnswer, JournalEntry, RunId, TrailFunction};
+
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let body = if request.path.contains("019a7d2e-0000-7000-8000-000000000099") {
+                return Box::pin(async move {
+                    Ok(HttpAnswer::new(404, br#"{"code":"not_found","title":"not found","status":404}"#.to_vec()))
+                });
+            } else if request.path.ends_with("/journal") {
+                serde_json::to_vec(&serde_json::json!({"items":[{"call":1,"function":"agent","args":{},"answer":{"ok":1}}],"next_cursor":"next"})).unwrap()
+            } else if request.path.ends_with("cursor=next") && request.path.contains("journal") {
+                serde_json::to_vec(
+                    &serde_json::json!({"items":[{"call":2,"function":"agent","args":{},"answer":{"ok":2}}]}),
+                )
+                .unwrap()
+            } else if request.path.ends_with("/children") {
+                br#"{"items":[]}"#.to_vec()
+            } else if request.path.ends_with("/pending") {
+                serde_json::to_vec(&TrailRunPending::default()).unwrap()
+            } else {
+                serde_json::to_vec(&TrailMapPlace {
+                    place: "demo@fix".parse().unwrap(),
+                    description: "fix it".into(),
+                    tips: vec![],
+                    proposals: vec![],
+                })
+                .unwrap()
+            };
+            Box::pin(async move { Ok(HttpAnswer::new(200, body)) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no bus")
+        }
+    }
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let client = Client::new(
+        Rc::new(Http(calls.clone())),
+        Session {
+            human: p("alice"),
+            domain: None,
+            account: Some("A".into()),
+            name: "cli".into(),
+            capabilities: crate::device::Capabilities::all(),
+            web: true,
+        },
+    );
+    let run = RunId::generate();
+    let journal = block_on(client.trail_journal(&run)).unwrap().unwrap();
+    assert_eq!(
+        journal,
+        vec![
+            JournalEntry {
+                call: 1,
+                function: TrailFunction::Agent,
+                args: serde_json::json!({}),
+                answer: CallAnswer::Ok(serde_json::json!(1))
+            },
+            JournalEntry {
+                call: 2,
+                function: TrailFunction::Agent,
+                args: serde_json::json!({}),
+                answer: CallAnswer::Ok(serde_json::json!(2))
+            },
+        ]
+    );
+    assert!(block_on(client.trail_children(&run)).unwrap().unwrap().is_empty());
+    assert_eq!(block_on(client.trail_pending(&run)).unwrap(), Some(TrailRunPending::default()));
+    assert_eq!(
+        block_on(client.trail_map_place(&"demo@fix".parse().unwrap(), Some("bug"))).unwrap().unwrap().description,
+        "fix it"
+    );
+    assert_eq!(
+        calls.borrow().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            format!("/v1/colonies/A/trail-runs/{run}/journal"),
+            format!("/v1/colonies/A/trail-runs/{run}/journal?cursor=next"),
+            format!("/v1/colonies/A/trail-runs/{run}/children"),
+            format!("/v1/colonies/A/trail-runs/{run}/pending"),
+            "/v1/colonies/A/trail-map/places/demo%40fix?outcome=bug".to_owned(),
+        ]
+    );
+    let missing = "019a7d2e-0000-7000-8000-000000000099".parse().unwrap();
+    assert!(block_on(client.trail_pending(&missing)).unwrap().is_none());
+}
+
+#[test]
 fn public_http_client_routes_task_and_team_reads_without_bus_operations() {
     #[derive(Default)]
     struct Http(Rc<RefCell<Vec<HttpRequest>>>);

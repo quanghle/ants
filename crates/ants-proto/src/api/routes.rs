@@ -524,9 +524,16 @@ const fn route(
         && (same_path(path, "/v1/colonies/{c}/trails")
             || same_path(path, "/v1/colonies/{c}/trails/{name}/tips")
             || same_path(path, "/v1/colonies/{c}/trails/{name}/ratings")
+            || same_path(path, "/v1/colonies/{c}/trail-runs/{id}/journal")
+            || same_path(path, "/v1/colonies/{c}/trail-runs/{id}/children")
             || same_path(path, "/v1/colonies/{c}/trail-map"))
     {
         TRAIL_PAGE_ERRORS
+    } else if method.as_bytes()[0] == b'G'
+        && (same_path(path, "/v1/colonies/{c}/trail-runs/{id}/pending")
+            || same_path(path, "/v1/colonies/{c}/trail-map/places/{place}"))
+    {
+        THREAD_TRAIL_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages")
             || same_path(path, "/v1/colonies/{c}/messages/{id}")
@@ -947,6 +954,7 @@ pub const ROUTES: &[Route] = &[
         &["trail-runs"],
     ),
     route("GET", "/v1/colonies/{c}/trail-map", None, "TrailMapPage", trails(), &["trail-runs"]),
+    route("GET", "/v1/colonies/{c}/trail-map/places/{place}", None, "TrailMapPlace", trails(), &["trail-runs"]),
     route(
         "POST",
         "/v1/colonies/{c}/trail-map/edges",
@@ -1013,6 +1021,9 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/v1/colonies/{c}/trail-runs", None, "TrailRunPage", trails(), &["trail-runs"]),
     route("GET", "/v1/colonies/{c}/trail-runs/{id}", None, "TrailRun", trails(), &["trail-run:<id>"]),
+    route("GET", "/v1/colonies/{c}/trail-runs/{id}/journal", None, "TrailJournalPage", trails(), &["trail-run:<id>"]),
+    route("GET", "/v1/colonies/{c}/trail-runs/{id}/pending", None, "TrailRunPending", trails(), &["trail-run:<id>"]),
+    route("GET", "/v1/colonies/{c}/trail-runs/{id}/children", None, "TrailRunPage", trails(), &["trail-run:<id>"]),
     route(
         "POST",
         "/v1/colonies/{c}/trail-runs/{id}/rate",

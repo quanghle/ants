@@ -33,6 +33,12 @@ take the corresponding `TrailRequest`. `POST /trail-runs/{id}/rate` takes `Trail
 conductor may rate its ended or stopped run. Ratings replace earlier ones, and a conductor's own map
 credit never replaces a stronger human or task credit.
 
+`GET /v1/colonies/{c}/trail-runs/{id}/journal` returns the answered calls in call order, also after a run
+finishes; `/pending` returns calls waiting for answers and those queued for room, empty after completion; and
+`/children` returns the children of that conductor and parent. Journal and children accept `cursor` and `limit`.
+The service never returns the opaque interpreter session or dump. All three reads use the same device rights as
+the run header, including read-only Web access, and return `404` for unknown runs.
+
 `GET /v1/colonies/{c}/threads/{t}/trail-runs` reads the runs and steps of a thread opened after the steps
 ran, not just progress heard while it was open. The ordered `items` always begin with that thread, even when empty;
 nested step threads follow up to three runs deep. An item has `thread`, `runs` and `steps`; the root also has
@@ -42,7 +48,11 @@ SSE scope. The same roles and `TrailsRead` capability as other trail reads apply
 an empty result.
 
 `GET /v1/colonies/{c}/trail-map` lists ranked edges and retirements; `from` (or `place`) selects a place
-or `start`, and `outcome` filters by the outcome the place ended with. The page uses `cursor` and `limit`.
+or `start`, and `outcome` filters by the outcome the place ended with. The page uses `cursor` and `limit`;
+edges of removed trails remain listed and marked `removed` until they fade.
+`GET /v1/colonies/{c}/trail-map/places/{place}` reads a saved place's description, up to five live fork tips
+and matching dream proposals. It optionally takes `outcome`, validated against the saved place; a place of an
+unsaved trail is `404`, and invalid place or outcome selectors are `400`.
 `PUT /trail-map/edges/{id}` takes `TrailMapMarkRequest`: `mark` is `pinned`, `banned` or null (unpin).
 An edge no run took may be named with `new` and explicit `edge` or `to`, optional `from` and `outcome`,
 or posted to `/trail-map/edges`.
