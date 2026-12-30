@@ -2,7 +2,8 @@
 # Tests of scripts/ci-workspace.sh, the persistent workspaces of CI's test shards: a slot keeps its target across runs
 # and across changes of Cargo.lock, removes it when the toolchain changes, keeps it while rustc cannot answer, adopts
 # a target built before the slot recorded its toolchain, and removes one over ANTS_CI_TARGET_MAX_MB, its ready line
-# then giving the size left; commands report cgroup v2 memory and the OOM
+# then giving the size left; without an override a target up to 8 GiB is retained when 8 GiB is free, but not when
+# disk is low; commands report cgroup v2 memory and the OOM
 # counter change, without changing status.
 # Runs in seconds in a throwaway directory, with a
 # stand-in rustc, and a stand-in flock where the system has none (the locking is not under test).
@@ -26,9 +27,19 @@ fail() {
 mkdir -p "$work/bin" "$work/repo/scripts"
 printf '#!/bin/sh\ncat "%s/rustc-version"\n' "$work" >"$work/bin/rustc"
 command -v flock >/dev/null 2>&1 || printf '#!/bin/sh\nexit 0\n' >"$work/bin/flock"
+cat >"$work/bin/df" <<'EOF'
+#!/bin/sh
+if [ -r "$work/free" ]; then
+    read -r free <"$work/free"
+    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nnone 1 1 %s 1 /cache\n' "$((free * 1024))"
+else
+    exec /bin/df "$@"
+fi
+EOF
 chmod +x "$work/bin/"*
 echo "rustc 1.90.0" >"$work/rustc-version"
-export PATH=$work/bin:$PATH ANTS_CI_CACHE=$work/cache ANTS_CI_SLOTS=1
+printf '12000\n' >"$work/free"
+export work PATH=$work/bin:$PATH ANTS_CI_CACHE=$work/cache ANTS_CI_SLOTS=1
 unset ANTS_CI_TARGET_MAX_MB
 
 cp "$script" "$work/repo/scripts/ci-workspace.sh"
@@ -85,6 +96,48 @@ expect kept "a run where rustc cannot answer"
 mv "$work/rustc-version.off" "$work/rustc-version"
 expect kept "the next run with the same toolchain"
 
+# The disk fixture is in MB; a small stand-in for the target size is enough to exercise the real threshold.
+cat >"$work/bin/du" <<'EOF'
+#!/bin/sh
+if [ -r "$work/used" ]; then
+    read -r used <"$work/used"
+    printf '%s\t%s\n' "$((used * 1024))" "$2"
+else
+    exec /usr/bin/du "$@"
+fi
+EOF
+chmod +x "$work/bin/du"
+printf '6800\n' >"$work/used"
+printf '12000\n' >"$work/free"
+expect kept "a 6.8 GiB target on a runner with headroom"
+grep -q 'retaining target 6800 MB above 6144 MB with 12000 MB free' "$work/log" ||
+    fail "a normal full target was not retained with disk headroom"
+grep -q 'target 6800 MB of 8192 MB' "$work/log" || fail "the raised cap was not reported"
+printf '8192\n' >"$work/free"
+expect kept "a target at the headroom boundary"
+printf '12000\n' >"$work/free"
+echo "rustc 1.93.0" >"$work/rustc-version"
+expect built "a toolchain change still removes a large target with disk headroom"
+grep -q 'the toolchain changed since the last build' "$work/log" ||
+    fail "disk headroom hid a toolchain change"
+printf '8191\n' >"$work/free"
+expect built "a 6.8 GiB target without headroom"
+grep -q 'target is 6800 MB, over 6144 MB (only 8191 MB free, needs 8192 MB)' "$work/log" ||
+    fail "low disk did not explain the eviction"
+printf '6144\n' >"$work/used"
+expect kept "a target at the base cap without disk headroom"
+printf '12000\n' >"$work/free"
+printf '8192\n' >"$work/used"
+expect kept "a target at the raised cap"
+printf '8193\n' >"$work/used"
+expect built "a target above the raised cap even with disk headroom"
+grep -q 'target is 8193 MB, over 8192 MB' "$work/log" || fail "the raised cap did not evict an oversized target"
+printf '6800\n' >"$work/used"
+export ANTS_CI_TARGET_MAX_MB=6144
+expect built "an explicit cap remains strict even with disk headroom"
+unset ANTS_CI_TARGET_MAX_MB
+rm "$work/used"
+
 rm "$work/cache/t-1/target/.ants-ci-rustc"
 echo "rustc 1.92.0" >"$work/rustc-version"
 expect kept "a target without a record of its toolchain"
@@ -97,7 +150,7 @@ grep -q "ready in .*, target 0 MB of 1 MB" "$work/log" || fail "the ready line d
 
 unset ANTS_CI_TARGET_MAX_MB
 expect kept "a target below the default bound"
-grep -q 'target 0 MB of 6144 MB' "$work/log" || fail "the default 6 GiB bound was not reported"
+grep -q 'target 0 MB of 8192 MB' "$work/log" || fail "the default headroom bound was not reported"
 
 export ANTS_CI_CGROUP_ROOT=$work/cgroup ANTS_CI_CGROUP_FILE=$work/cgroup-list
 mkdir -p "$work/cgroup/runner/job"

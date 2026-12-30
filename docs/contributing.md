@@ -30,15 +30,17 @@ The tracked API document, vectors and snapshots must show `i/lf` and `w/lf` in
 The required Linux test check runs as four shards of up to 30 minutes each, every one building the tests and
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
 test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/4` reproduces
-a shard). The E2E harness runs its tests serially; four shards separate the leaf move (3), direct move (1), shared
-three-board milestone (2), and the storm and loaded task board (4) by hash. With three shards, the leaf move overrides
+a shard). The E2E harness runs its tests serially; four shards place the leaf and direct moves in shard 3, the shared
+three-board milestone in shard 2, and the worktree scenarios, storm and loaded task board in shard 4. This keeps the
+most expensive cold shard (1) from also running several slow E2Es and the workspace doc tests, which run in shard 4.
+With three shards, the leaf move overrides
 its hash to shard 1 and the milestone overrides to shard 2, keeping the direct move in shard 2; three-shard runs are
 still supported for diagnosis but are not the hosted check. The harness logs start and finish timestamps for the E2E
 binary in each shard. Other tests and shard counts retain their hash assignment; `1/1` still runs everything. Every test binary answers
 libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
 tests, or a built test binary the script does not parse, fails the check. `I/N` takes exactly one slash (`2` or
-`1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
-timestamps in each job's log show its elapsed time. Every shard builds with `ants-server/host` enabled, so shard 1 does not
+`1/2/3` exit 2), and `-- -p PKG` limits the doc tests to that package. Other shard counts run docs in shard 1. Start and finish
+timestamps in each job's log show its elapsed time. Every shard builds with `ants-server/host` enabled, so the test runner does not
 compile the service again for the host and CLI tests; the host tests are assigned like any other test. The node E2E
 fixture uses the `ants-server` binary beside `ants-node` when `ANTS_E2E_SERVICE_BINARY=1` (exported by the shard script)
 and fails if it is missing; local runs retain their default Cargo build, using `ANTS_E2E_SERVICE_HOST=1` and the prepared
@@ -63,8 +65,10 @@ A shard builds in a persistent workspace of its runner rather than in its fresh 
 `~/.cache/ants-ci` (`ANTS_CI_CACHE`), up to three slots named `test-1` to `test-3` (`ANTS_CI_SLOTS`), each held by one
 job at a time with `flock`, moves it to the commit under test, and so recompiles only the crates that changed or
 depend on one that did. A checkout cannot share its build: tests compile their package directory into their binaries
-(`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. A `target` above 6 GiB is removed
-first (`ANTS_CI_TARGET_MAX_MB` overrides that bound). A target built by another toolchain (a hash of
+(`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. By default, a `target` above 6 GiB
+is removed unless at least 8 GiB is free on the cache's file system; then it is retained up to 8 GiB, so a normal
+full build (about 6.8 GiB) need not rebuild from nothing on every shard. `ANTS_CI_TARGET_MAX_MB` sets a strict
+override in MB, without the disk-based increase. A target built by another toolchain (a hash of
 `rustc -vV`, kept in `target/.ants-ci-rustc`) is also removed: cargo would rebuild every crate beside the old
 artifacts, about 3.7 GB more, which the smallest runners have no room for. A change of `Cargo.lock` keeps the target: cargo rebuilds only the packages that
 changed and the crates depending on them, and the size bound covers their growth. The log reports its size before and after the shard and
@@ -75,8 +79,8 @@ run-scoped measurements and include all concurrent processes in the cgroup. `oom
 `oom_kill` increasing together indicate an OOM kill in that cgroup, not which process was killed. The files are read
 from the job's cgroup (`/proc/self/cgroup`, under `/sys/fs/cgroup`); when its path is unavailable the mounted root is
 used. `ANTS_CI_CGROUP_ROOT` and `ANTS_CI_CGROUP_FILE` override those paths. Missing counters are reported as unavailable;
-the disk report does not measure memory. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB
-free: an override should only raise the bound on a runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard
+the disk report does not measure memory. Runners with less than 8 GiB free keep the 6 GiB bound; the larger bound
+leaves at least 8 GiB free before a build, not including its later growth. With no `flock`, no git or no free slot the shard
 builds in the checkout, as it does with `anthub ci run test` on a machine without `flock`. The log's `ci-workspace:`
 line names the host, the slot and the commit of its last run.
 The slots are not a trust boundary: pull request trials and merge queue runs take the same slots, and a job runs as the

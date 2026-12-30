@@ -9,10 +9,11 @@
 # named NAME-1, NAME-2, …, the first one no other job holds: a job takes it with flock, moves it to the commit of the
 # checkout that runs it, which rewrites only the files that differ from the slot's last commit, and so rebuilds only the
 # crates that changed or depend on one that did. Its target directory is removed first when it is above
-# $ANTS_CI_TARGET_MAX_MB (default 6144), or when the toolchain (`rustc -vV`) changed since its last build, which would
-# rebuild everything beside the old artifacts. The log reports its size before and after the command, and the space left on
-# the cache's file system. Linux cgroup v2 memory limits, usage and OOM counters are reported when available, including
-# for successful commands; failures report missing counters too.
+# $ANTS_CI_TARGET_MAX_MB, or when the toolchain (`rustc -vV`) changed since its last build, which would rebuild
+# everything beside the old artifacts. By default the cap is 6144 MB, raised to 8192 MB when at least 8192 MB is
+# free; an explicit cap is always strict. The log reports its size before and after the command, and the space left
+# on the cache's file system. Linux cgroup v2 memory limits, usage and OOM counters are reported when available,
+# including for successful commands; failures report missing counters too.
 #
 # Where this cannot be done (no flock or git, an unwritable cache, no free slot) the command runs in the checkout as it
 # is, as it would without this script.
@@ -31,6 +32,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cache=${ANTS_CI_CACHE:-${HOME:-/nonexistent}/.cache/ants-ci}
 slots=${ANTS_CI_SLOTS:-3}
 max_mb=${ANTS_CI_TARGET_MAX_MB:-6144}
+base_max_mb=6144
+headroom_mb=8192
 
 fall_back() {
     reason=$1
@@ -79,7 +82,7 @@ target_mb() {
     if [ -d "$dir/target" ]; then echo $(($(du -sk "$dir/target" | cut -f 1) / 1024)); else echo 0; fi
 }
 free_mb() {
-    df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1024) }'
+    df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1024); found = 1 } END { if (!found) exit 1 }'
 }
 memory_events() {
     if [ -r "$1/memory.events" ]; then
@@ -113,6 +116,13 @@ memory_report() {
 # full target. A change of locked packages rebuilds only them and their dependents, which the size bound covers.
 rm -rf "$dir/target/tmp"
 used_mb=$(target_mb)
+free=$(free_mb) || free=0
+if [ -z "${ANTS_CI_TARGET_MAX_MB:-}" ] && [ "$free" -ge "$headroom_mb" ]; then
+    max_mb=$headroom_mb
+    if [ "$used_mb" -gt "$base_max_mb" ]; then
+        echo "ci-workspace: retaining target $used_mb MB above $base_max_mb MB with $free MB free" >&2
+    fi
+fi
 # Where rustc cannot answer (rustup fetching the pinned toolchain), the target is neither removed nor stamped.
 compiler=$(cd "$dir" && rustc -vV 2>/dev/null) && compiler=$(printf '%s\n' "$compiler" | cksum | cut -d ' ' -f 1) ||
     compiler=
@@ -120,6 +130,9 @@ stamp=$dir/target/.ants-ci-rustc
 removed=
 if [ "$used_mb" -gt "$max_mb" ]; then
     removed="target is $used_mb MB, over $max_mb MB"
+    if [ -z "${ANTS_CI_TARGET_MAX_MB:-}" ] && [ "$max_mb" -eq "$base_max_mb" ] && [ "$used_mb" -le "$headroom_mb" ]; then
+        removed="$removed (only $free MB free, needs $headroom_mb MB)"
+    fi
 elif [ -n "$compiler" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$compiler" ]; then
     removed="the toolchain changed since the last build"
 fi

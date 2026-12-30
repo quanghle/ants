@@ -22,6 +22,6 @@ date -u "+Linux test check ${ANTHUB_SHARD:-1/1}: build warmup (3 jobs) started a
 CARGO_BUILD_JOBS=3 memory_build warmup cargo test --locked --no-run --workspace --bin ants-node \
     --test api --test host_cli --features ants-server/host
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1}: workspace build (1 job) started at %Y-%m-%dT%H:%M:%SZ"
-# The host tests and node use the same build as the other tests, not a second build in shard 1.
+# The host tests and node use the same build as the other tests, not a second build in another shard.
 CARGO_BUILD_JOBS=1 ANTS_CI_BUILD_PHASE=workspace scripts/test-shard.sh "${ANTHUB_SHARD:-1/1}" -- --features ants-server/host
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1} finished at %Y-%m-%dT%H:%M:%SZ"

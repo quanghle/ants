@@ -2,11 +2,11 @@
 # Run shard I of N of the workspace's tests: `scripts/test-shard.sh I/N` (default $ANTHUB_SHARD, else 1/1).
 #
 # Every test lands in exactly one shard, by a hash of its test binary's target and its name, except for selected slow
-# node E2Es when explicitly running three shards. A test or binary added later needs no list update.
+# node E2Es when explicitly running three or four shards. A test or binary added later needs no list update.
 # Each binary must answer libtest's `--list --format terse` and `--exact`, a
 # `harness = false` one too (the e2e binary does), and list a test: one listing none fails every shard, as its tests
-# would run in none; so does a built test binary whose cargo JSON line is not parsed. Doc tests run in shard 1, for the
-# workspace or, with `-p PKG` among the arguments, for those packages. A malformed shard exits 2. With `--plan`, prints
+# would run in none; so does a built test binary whose cargo JSON line is not parsed. Doc tests run in shard 4 of 4,
+# otherwise shard 1, for the workspace or, with `-p PKG` among the arguments, for those packages. A malformed shard exits 2. With `--plan`, prints
 # the assignment of every test instead of running it. Arguments after `--` go to `cargo test` building them.
 set -eu
 
@@ -51,16 +51,22 @@ BEGIN {
     for (c = 32; c < 127; c++) chars = chars sprintf("%c", c)
 }'
 
-# The node E2E harness runs its tests serially. The hosted four-shard hash already separates the leaf move (3), direct
-# move (1), milestone (2), storm (4) and loaded task board (4). Preserve that default; for explicitly running three
-# shards, separate the leaf move from the direct move and move the milestone off shard 3. Other tests and shard counts
-# retain their hash assignment; in particular a single shard still runs everything.
+# The node E2E harness runs its tests serially. In four shards, leave the longest leaf move (3) and milestone (2)
+# where hashed; move the direct move (3), worktree scenarios (4) and doc tests (4) off shard 1, which has the most
+# pre-E2E tests and the most expensive cold build. With three shards separate the leaf and direct moves and move the
+# milestone off shard 3. Other tests and shard counts retain their hash assignment; a single shard runs everything.
 assign_awk='{
     shard = h(t "::" $0) % n + 1
-    if (n == 3 && t == "ants-node:test:e2e") {
-        if ($0 == "an_ant_moves_between_leaf_machines_and_back") shard = 1
-        if ($0 == "ants_move_between_machines_and_back") shard = 2
-        if ($0 == "a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart") shard = 2
+    if (t == "ants-node:test:e2e") {
+        if (n == 3) {
+            if ($0 == "an_ant_moves_between_leaf_machines_and_back") shard = 1
+            if ($0 == "ants_move_between_machines_and_back") shard = 2
+            if ($0 == "a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart") shard = 2
+        } else if (n == 4) {
+            if ($0 == "ants_move_between_machines_and_back") shard = 3
+            if ($0 == "many_ants_in_worktrees_answer_once_and_clean_up") shard = 4
+            if ($0 == "worktrees_go_when_nothing_is_lost_and_doctor_names_the_rest") shard = 4
+        }
     }
     print shard, $0
 }'
@@ -127,7 +133,9 @@ while read -r dir kind name exe; do
     fi
 done <"$tmp/binaries"
 
-if [ "$plan" = 0 ] && [ "$i" -eq 1 ]; then
+doc_shard=1
+[ "$n" -eq 4 ] && doc_shard=4
+if [ "$plan" = 0 ] && [ "$i" -eq "$doc_shard" ]; then
     echo "test-shard $shard: doc tests"
     # The whole workspace, unless the arguments select packages: --workspace would override their -p.
     scope=--workspace
