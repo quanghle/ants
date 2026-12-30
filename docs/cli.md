@@ -18,8 +18,9 @@ The CLI exposes user commands, including `ask`, `inbox`, `thread`, `post`, `note
 `team`, `trail` and `assistant`. `ants watch` uses a scoped event stream per colony; `ants status` reads the
 home snapshot once without a stream. A disconnected client fails writes immediately and labels cached reads stale.
 Reconnects carry the opaque cursor, retry with backoff and `Retry-After`, and discard a scope on a resync; revoked
-credentials end the stream. `ants chat` is not shipped by this independent CLI; it refuses and names `ants-jbg.18`.
-The shared chat Work views (boards, tasks, milestones and trail runs) are being connected to signed HTTP/SSE:
+credentials end the stream. `ants chat` opens the human terminal UI over signed HTTP/SSE; `ants` opens it on a terminal
+without a subcommand, and prints help otherwise. It needs no bus address.
+The shared chat Work views (boards, tasks, milestones and trail runs) use signed HTTP/SSE:
 `/task`, `/board`, `/milestone` and `/trail` use the public work routes, with the service's keeper supplying task
 and milestone results. Task and board reads retain their primary result when missing-review evidence cannot be read:
 the chat warns explicitly, and JSON includes `reviews: null`, `review_error` and an unknown `missing_review` detector.
@@ -36,19 +37,27 @@ hide the retained edges or its proposals. A waypoint a saved trail no longer dec
 not as a failed read or a removed trail.
 Run detail warns when held route changes or step-thread spend cannot be read. Bare `/trail map` reads all pending
 proposals, including places without edges; `/trail map --outcome OUTCOME` shows proposals touching matching edges.
-The independent command still refuses until the remaining chat surfaces are connected.
-Its HTTP host is tested internally for a single signed SSE connection per colony, reconnect cursors, and signed writes;
+Its HTTP host keeps a single signed SSE connection per colony, reconnect cursors, and signed writes;
 planned scope changes preserve the connection state, and a reconnect rereads without dropping a healthy stream.
 Resync rereads older thread and channel history; a question that already has an answer refuses another.
-The internal host also reads channel and team directories, channel read marks and notify levels, human presence,
+The host also reads channel and team directories, channel read marks and notify levels, human presence,
 ant identities, queues and moves; it also reads ant memories and MCP servers and can sign in to an MCP server.
 Channel and team changes and ant orders use the same HTTP operations as the CLI. An active identical move repeats its
 signed order; move reports show what was copied or left behind, clone reports list the copied sessions and worktrees,
-and add reports include the key. The settings pane names `ants-jbg.18.6` while its HTTP operation is missing.
+and add reports include the key. The settings pane reads shared settings and, for an administrator, rereads and
+changes machine settings through a signed admin order. It marks unverified shared settings and distinguishes cached
+settings from a fresh read; an applied order rereads the settings. The delegation tree reads links and spend; `o`
+lists held assistant orders and tool decisions, `a` confirms and `r` refuses. `/assistant confirm [ACT] [--deny]`
+also lists or answers them. Inline images draw when `[cli] inline_images = true`.
+The credentials view lists device registrations; `a` approves, `r` refuses, and `f`
+supplies distinct fresh credentials when an administrator is challenged. The same device cannot prove a fresh grant.
+Home counts held assistant acts; `o` opens them, and `a` or `r` followed by `y` confirms or denies the selected act.
+The delegation tree reads links and spend over HTTP, and inline images use the same attachment reads as `/save`.
 Human messages use the device's encryption key and refuse when they cannot be sealed; the host also opens sealed
-messages, titles and quotes. `--compact` and `--since` are parsed but the public command remains refused until the
-terminal is shipped.
-The remaining commands are tracked in `ants-jbg.19`. `ants update [--check] [--version TAG] [--pre]` replaces only the independent CLI, verified against
+messages, titles and quotes. `--compact` uses the two-line pane; `--since` sets the initial catch-up window.
+`/pr` and `/queue` read the configured forge directly with the device's signed-in credentials; `/schedules --machine
+MACHINE` reads another machine through an admin order. Local-only assistant enrollment and machine schedules remain
+operator commands. `ants update [--check] [--version TAG] [--pre]` replaces only the independent CLI, verified against
 the GitHub release's `SHA256SUMS`; `--check` exits `10` when a newer release is out, and no bus, daemon or NATS is required.
 `ants ask`
 accepts `--wait`, `--follow`, `--timeout`, `--reply-to`, `--attach` and `--plaintext`; unknown flags are refused. `--wait` waits
@@ -91,7 +100,7 @@ Public reads accept `--cursor` where a command returns an opaque page cursor. `a
 and an optional `--stream` id; watch keeps that id and opaque event cursors for reconnects.
 Commands returning service records or pages (`inbox`, `thread show`, `notes` reads, `questions`, `tools`, `team`,
 `task`, `board`, `milestone`, `trail`, `ant`, `channel`, `queue`, `machines`, `keys` and `remind`) currently print
-JSON even without `--json`; plain output for those commands is tracked in `ants-jbg.19`. Commands with explicit text
+JSON even without `--json`. Commands with explicit text
 output, such as `ask`, `post`, `answer`, `doctor` and `watch`, select machine-readable output with `--json`.
 JSON preserves stored text, escaping unsafe characters rather than removing them.
 `ants task show ID`, `ants task why ID`, `ants board show PREFIX` and `ants board blockers [PREFIX]` include
@@ -131,7 +140,6 @@ that machine with `--key`. `ants tools --rule` is local/operator-owned.
 An active identical `ants ant move` reuses its signed order across invocations, including when only one machine
 received it, resends that order on each invocation, and waits for both machines; ended moves or different settings,
 admin, ant or source machine do not reuse it.
-`ants-jbg.19` tracks the remaining CLI route; #547 is not its completion result.
 `ants keys store|unstore|remove [FILE...]` moves both seeds to/from the OS store or deletes them with the file; a
 refused store deletion keeps the file, and an unparseable file is removed only with a warning that stored seeds may remain.
 `ants tools approve --rule` explicitly refuses: the public API answers approvals but cannot edit a machine's config or

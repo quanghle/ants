@@ -1400,6 +1400,9 @@ pub(crate) async fn run(
     creds: Option<&Path>,
     colony: Option<&str>,
 ) -> Result<()> {
+    if command == "chat" {
+        crate::tui::needs_terminal()?;
+    }
     let mut args = args.values();
     if matches!(command, "ant" | "team" | "channel") {
         let words = words(&args);
@@ -1461,13 +1464,14 @@ pub(crate) async fn run(
     if command == "doctor" {
         return doctor(&api, creds, colony, flag(&args, "--json")).await;
     }
-    if command == "chat" {
-        bail!("ants chat: the SSE terminal UI is tracked by ants-jbg.18");
-    }
     let device = device(creds, colony)?;
     let api = api.with_device(device.jwt.clone(), device.key.clone());
     let base = &device.account;
     let human = &device.human;
+    if command == "chat" {
+        let since = value(&args, "--since").map(|since| duration(&since)).transpose()?.unwrap_or_default();
+        return crate::tui::run(api, device, colony.map(str::to_owned), flag(&args, "--compact"), since).await;
+    }
     if command == "assistant" {
         return crate::remaining::assistant(&api, base, human, &device, &args).await;
     }
@@ -1931,7 +1935,11 @@ fn setting_value(value: &str) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::Value::String(value.to_owned()))
 }
 
-async fn admin_send(api: &HttpApi, base: &str, order: &ants_proto::AdminOrder) -> Result<ants_proto::AdminOutcome> {
+pub(crate) async fn admin_send(
+    api: &HttpApi,
+    base: &str,
+    order: &ants_proto::AdminOrder,
+) -> Result<ants_proto::AdminOutcome> {
     let key = order.id.to_string();
     Ok(serde_json::from_value(call(api, request("POST", path(base, "admin-orders"), Some(order), Some(&key))?).await?)?)
 }
@@ -3377,7 +3385,7 @@ pub(crate) async fn revision_read<T: serde::de::DeserializeOwned>(
     Ok((serde_json::from_slice(&answer.body)?, rev))
 }
 
-async fn revision_write<T: Serialize>(
+pub(crate) async fn revision_write<T: Serialize>(
     api: &HttpApi,
     tail: &str,
     body: &T,

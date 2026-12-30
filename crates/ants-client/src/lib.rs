@@ -50,6 +50,7 @@ pub mod tasks;
 pub mod teams;
 pub mod text;
 pub mod thread;
+pub mod tool_rules;
 pub mod trails;
 
 /// The user named `s`, for the crate's tests.

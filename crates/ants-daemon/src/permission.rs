@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +30,7 @@ use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, ToolCallUpdateFields,
 };
+use ants_client::tool_rules::{command_in, glob, has_shell_control, mcp_title, normalize};
 use ants_proto::{ASSISTANT_ORDER_KINDS, ORDER_RULE, ThreadId, ToolCall, Verdict, pre_allow_rule, tool_kind};
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
@@ -90,11 +91,6 @@ impl Subject {
             _ => Self::Title,
         }
     }
-}
-
-/// The server and the tool of Claude Code's title of an MCP tool call, `mcp__<server>__<tool>`, either empty or not.
-fn mcp_title(title: &str) -> Option<(&str, &str)> {
-    title.strip_prefix("mcp__")?.split_once("__")
 }
 
 impl Rule {
@@ -212,33 +208,7 @@ pub fn rule_for(tool: &ToolCall) -> Option<String> {
 /// pattern must be absolute, and matches only calls whose every location is an absolute, normalised path; a malformed
 /// rule covers nothing.
 pub fn covers(rule: &str, tool: &ToolCall) -> bool {
-    let Ok(rule) = rule.parse::<Rule>() else { return false };
-    if rule.kind.as_deref().is_some_and(|k| k != tool.kind) {
-        return false;
-    }
-    let Some(pattern) = &rule.pattern else { return true };
-    let input = tool.input.as_deref().and_then(|i| serde_json::from_str::<Value>(i).ok());
-    match Subject::of(&tool.kind) {
-        Subject::Command => {
-            input.as_ref().and_then(command_in).is_some_and(|c| !has_shell_control(&c) && glob(pattern, &c))
-        }
-        Subject::Paths => {
-            pattern.starts_with('/')
-                && !tool.locations.is_empty()
-                && tool.locations.iter().all(|l| {
-                    let path = Path::new(l);
-                    path.is_absolute() && normalize(path) == path && glob(pattern, l)
-                })
-        }
-        Subject::Url => {
-            let url = input.as_ref().and_then(|i| i.get("url")).and_then(Value::as_str);
-            glob(pattern, url.unwrap_or(&tool.title))
-        }
-        Subject::Title => {
-            let mcp = mcp_title(&tool.title).map(|(_, tool)| tool);
-            glob(pattern, &tool.title) || mcp.is_some_and(|t| !t.is_empty() && glob(pattern, t))
-        }
-    }
+    ants_client::tool_rules::covers(rule, tool)
 }
 
 /// Refuse a pre-allow rule that the ant's allowlist or the assistant's order rules would not take.
@@ -566,20 +536,6 @@ fn command(fields: &ToolCallUpdateFields) -> Option<String> {
     command_in(fields.raw_input.as_ref()?)
 }
 
-fn command_in(input: &Value) -> Option<String> {
-    match input.get("command")? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(parts) => {
-            parts.iter().map(|p| p.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().map(|p| p.join(" "))
-        }
-        _ => None,
-    }
-}
-
-fn has_shell_control(command: &str) -> bool {
-    command.contains([';', '&', '|', '<', '>', '`', '\n', '\r']) || command.contains("$(")
-}
-
 /// The files a call touches, absolute and lexically normalised.
 fn paths(fields: &ToolCallUpdateFields, workdir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fields.locations.iter().flatten().map(|l| l.path.clone()).collect();
@@ -595,20 +551,6 @@ fn paths(fields: &ToolCallUpdateFields, workdir: &Path) -> Vec<PathBuf> {
     found.iter().map(|p| normalize(&workdir.join(p))).collect()
 }
 
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn path_matches(pattern: &str, path: &Path, workdir: &Path) -> bool {
     if pattern.starts_with('/') {
         return path.to_str().is_some_and(|p| glob(pattern, p));
@@ -617,30 +559,6 @@ fn path_matches(pattern: &str, path: &Path, workdir: &Path) -> bool {
         .ok()
         .and_then(Path::to_str)
         .is_some_and(|rel| !rel.is_empty() && glob(pattern, rel))
-}
-
-/// Whether `text` matches `pattern`, where `*` stands for any run of characters.
-fn glob(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut pi, mut ti) = (0, 0);
-    // Where the last `*` was, and the text position it currently swallows up to.
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some((sp, st)) = star {
-            pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, st + 1));
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
 }
 
 #[cfg(test)]

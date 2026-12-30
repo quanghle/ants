@@ -33,6 +33,14 @@ fn assistant_runs_a_job_of_ants_assistant_and_refuses_malformed_words_on_the_sta
     assert_eq!(m.ui.bar.status, Some(Status { text: "running…".into(), tone: Tone::Busy }));
     assert_eq!(command(submitted(&mut m, "/assistant set @dev-a")), AssistantCommand::Set { ant: user("dev-a") });
     assert_eq!(command(submitted(&mut m, "/assistant show")), AssistantCommand::Show { human: None, json: false });
+    assert_eq!(
+        command(submitted(&mut m, "/assistant confirm")),
+        AssistantCommand::Confirm { act: None, deny: false, json: false }
+    );
+    assert_eq!(
+        command(submitted(&mut m, "/assistant confirm @dev-a/execute --deny")),
+        AssistantCommand::Confirm { act: Some("dev-a/execute".into()), deny: true, json: false }
+    );
     let allow = command(submitted(&mut m, "/assistant allow --remove 'dev-a/execute:cargo test*'"));
     let rules = vec!["dev-a/execute:cargo test*".to_owned()];
     assert_eq!(allow, AssistantCommand::Allow { rules, remove: true, clear: false, json: false });
@@ -44,6 +52,7 @@ fn assistant_runs_a_job_of_ants_assistant_and_refuses_malformed_words_on_the_sta
     for (typed, told) in [
         ("/assistant set", "the following required arguments were not provided: <ANT>"),
         ("/assistant allow --remove", "the following required arguments were not provided: <RULE>"),
+        ("/assistant confirm --deny", "the following required arguments were not provided: <ACT>"),
         ("/assistant clear now", "unexpected argument 'now' found"),
     ] {
         assert_eq!(submitted(&mut m, typed), None, "{typed}");
@@ -51,7 +60,7 @@ fn assistant_runs_a_job_of_ants_assistant_and_refuses_malformed_words_on_the_sta
         assert!(status.tone == Tone::Error && status.text.starts_with(told), "{typed}: {status:?}");
         assert_eq!(m.ui.bar.text(), typed, "kept to correct");
     }
-    for typed in ["/assistant", "/assistant seal on", "/assistant key dev-a", "/assistant confirm"] {
+    for typed in ["/assistant", "/assistant seal on", "/assistant key dev-a"] {
         assert_eq!(submitted(&mut m, typed), None, "{typed}");
         let status = m.ui.bar.status.take().unwrap();
         assert!(status.text.starts_with("usage: /assistant enable"), "{typed}: {status:?}");

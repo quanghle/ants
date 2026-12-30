@@ -58,7 +58,7 @@ unused_dependencies = "warn"
 
 [workspace.lints.clippy]
 # Lint suppressions are `#[expect(lint, reason = "...")]`, which fails once the lint no longer fires. The
-# `allow(linker_messages)` of the node, server and daemon is for macOS linkers: it fires only when a binary is linked,
+# `allow(linker_messages)` of the CLI, node, server and daemon is for macOS linkers: it fires only when a binary is linked,
 # so an expect is unfulfilled under `cargo check` and `cargo clippy`, which link nothing.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"

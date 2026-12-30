@@ -573,6 +573,14 @@ pub(super) const CREDENTIALS: &[Entry] = &[
     Entry::new(&[Key::Char('a')], "a", "approve", "approve or renew the selected request, once y confirms", 5, always),
     Entry::new(&[Key::Char('r')], "r", "reject", "reject the selected request, once y confirms", 6, always),
     Entry::new(&[Key::Char('y')], "y", "confirm", "confirm the order a or r asked for", 1, armed),
+    Entry::new(
+        &[Key::Char('f')],
+        "f",
+        "fresh credentials",
+        "enter a distinct device's credentials file to confirm an admin challenge",
+        11,
+        always,
+    ),
     Entry::new(ENDS, "Home End", "first/last", "select the first or the last", 95, always),
 ];
 

@@ -38,6 +38,7 @@ pub mod faces;
 pub mod find;
 pub mod fold;
 pub mod fold_keys;
+pub mod forge;
 pub mod frame;
 pub mod held;
 pub mod help;

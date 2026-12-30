@@ -55,6 +55,7 @@ pub(crate) async fn handle(
         ("GET", "/v1/colonies/{c}/ants/moves" | "/v1/colonies/{c}/moves") => routes.moves(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}") => routes.ant(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/avatar") => routes.avatar(path).await,
+        ("GET", "/v1/colonies/{c}/ants/{name}/settings") => routes.ant_settings(path).await,
         ("PUT", "/v1/colonies/{c}/ants/{name}/avatar") => routes.set_avatar(path, headers, body).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/memories") => routes.memories(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/orders") => routes.orders(path).await,
@@ -138,6 +139,23 @@ impl Routes<'_> {
         let kv = DirectKv::whole(self.js, self.domain, IDENTITIES_BUCKET).await.map_err(unavailable)?;
         let (record, rev) = identity(&kv, &ant).await?;
         revision(json(record)?, rev)
+    }
+
+    async fn ant_settings(&self, path: &str) -> ApiResult<Response<Body>> {
+        use ants_daemon::profile::shared::{Bucket, Found};
+        let ant = name(path)?;
+        let identities = DirectKv::whole(self.js, self.domain, IDENTITIES_BUCKET).await.map_err(unavailable)?;
+        let devices = DirectKv::whole(self.js, self.domain, ants_proto::DEVICES_BUCKET).await.map_err(unavailable)?;
+        let accounts = [self.colony.key.clone()];
+        let bucket = Bucket { identities: &identities, devices: &devices, accounts: &accounts };
+        let found = ants_daemon::profile::shared::read(bucket, &ant).await.map_err(unavailable)?;
+        let (record, unverified) = match found {
+            Found::Record(record, _) => (Some(record), None),
+            Found::Unverified(record, why, _) => (Some(*record), Some(why.to_string())),
+            Found::Malformed(why, _) => return Err(unavailable(anyhow::anyhow!("{why}"))),
+            Found::None(_) | Found::NoBucket => (None, None),
+        };
+        json(ants_proto::api::AntSharedSettings { record, unverified })
     }
 
     async fn set_avatar(&self, path: &str, headers: &HeaderMap, body: &[u8]) -> ApiResult<Response<Body>> {

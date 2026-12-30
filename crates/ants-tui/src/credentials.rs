@@ -1,11 +1,10 @@
 //! Credentials asked for: the enrollment requests of machines running `ants add --enroll` and the renewal requests of
-//! `ants renew`. Only credentials signed with the bus's account key hear them, so `Io` listens only where that key
-//! is on this machine, as `ants enroll list` and `ants enroll renewals` do, and approves, renews or rejects one once
-//! `y` confirms, as `ants enroll approve`, `renew` and `reject` do. Elsewhere the page tells where they are answered:
-//! on the machine `ants signer` recorded as holding the key ([`AccountHolder`]), when one did.
+//! `ants renew`, and device registrations over HTTP. The bus host listens only where the account key is on this
+//! machine; the HTTP host lists registrations for the authenticated human and relays signed decisions.
 
 use std::path::PathBuf;
 
+use ants_proto::api::{RegistrationChallenge, RegistrationDecisionKind, RegistrationPending, RegistrationPrivilege};
 use ants_proto::{AccountHolder, EnrollRequest, RenewRequest, UserId};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -14,6 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 
+use super::input::Input;
 use super::listed::{Listed, Shown};
 use super::model::{Action, Data, Key, Model, To};
 use super::style;
@@ -27,6 +27,8 @@ pub enum Holder {
     Here(PathBuf),
     /// Not on this machine: not in this auth directory, or no auth directory, for this reason.
     Elsewhere(String),
+    /// The HTTP service lists registrations for the authenticated member.
+    Remote,
 }
 
 /// A request heard.
@@ -36,6 +38,8 @@ pub enum Asked {
     Enroll(EnrollRequest),
     /// A holder of credentials asks for them renewed, for a new key (`ants renew`).
     Renew(RenewRequest),
+    /// A device registration, and when it was first seen here (the public listing has no timestamp).
+    Device(RegistrationPending, DateTime<Utc>),
 }
 
 /// What a request is, as the selection keeps it: whether it is a renewal, the name and the asking key.
@@ -46,6 +50,7 @@ impl Asked {
         match self {
             Self::Enroll(r) => (false, r.ant.to_string(), r.public_key.clone()),
             Self::Renew(r) => (true, r.name.clone(), r.public_key.clone()),
+            Self::Device(r, _) => (false, r.name.to_string(), r.id.clone()),
         }
     }
 
@@ -58,6 +63,7 @@ impl Asked {
         match self {
             Self::Enroll(r) => r.sent_at,
             Self::Renew(r) => r.sent_at,
+            Self::Device(_, seen) => *seen,
         }
     }
 
@@ -76,6 +82,19 @@ impl Asked {
                 r.host,
                 short(&r.public_key)
             ),
+            Self::Device(r, _) => format!(
+                "{} asks for {} on colony {}, key {} · fingerprint {}{}",
+                r.name,
+                match r.privilege {
+                    RegistrationPrivilege::Device => "device",
+                    RegistrationPrivilege::Web => "web",
+                    RegistrationPrivilege::Admin => "admin",
+                },
+                r.colony,
+                short(&r.public_key),
+                r.fingerprint.as_deref().unwrap_or("unknown"),
+                r.label.as_ref().map_or_else(String::new, |label| format!(" · {label}"))
+            ),
         }
     }
 
@@ -86,6 +105,23 @@ impl Asked {
             (Self::Enroll(r), true) => Some(Order::Reject(r.ant.clone(), r.public_key.clone())),
             (Self::Renew(r), false) => Some(Order::Renew(r.name.clone(), r.public_key.clone())),
             (Self::Renew(_), true) => None,
+            (Self::Device(r, _), false) => {
+                let grant = match r.privilege {
+                    RegistrationPrivilege::Device => ants_proto::api::NonAdminGrant::Device,
+                    RegistrationPrivilege::Web => ants_proto::api::NonAdminGrant::Web,
+                    RegistrationPrivilege::Admin => {
+                        return Some(Order::Device(
+                            r.id.clone(),
+                            RegistrationDecisionKind::RequestAdmin { grant: ants_proto::api::AdminGrant::Admin },
+                        ));
+                    }
+                };
+                Some(Order::Device(r.id.clone(), RegistrationDecisionKind::Approve { grant }))
+            }
+            (Self::Device(r, _), true) => Some(Order::Device(
+                r.id.clone(),
+                RegistrationDecisionKind::Refuse { reason: "refused in ants chat".into() },
+            )),
         }
     }
 }
@@ -101,6 +137,10 @@ pub enum Order {
     Approve(UserId, String),
     Reject(UserId, String),
     Renew(String, String),
+    /// A signed decision relayed unchanged for a registration.
+    Device(String, RegistrationDecisionKind),
+    /// Confirm an admin grant with a distinct device's credentials file, after a challenge.
+    Fresh(String, String, PathBuf),
 }
 
 impl Order {
@@ -110,6 +150,13 @@ impl Order {
             Self::Approve(ant, key) => format!("approve {ant} for key {}", short(key)),
             Self::Reject(ant, key) => format!("reject {ant} for key {}", short(key)),
             Self::Renew(name, key) => format!("renew the credentials of {name} for key {}", short(key)),
+            Self::Device(id, RegistrationDecisionKind::Approve { .. }) => format!("approve registration {id}"),
+            Self::Device(id, RegistrationDecisionKind::Refuse { .. }) => format!("refuse registration {id}"),
+            Self::Device(id, RegistrationDecisionKind::RequestAdmin { .. }) => {
+                format!("request admin approval for {id}")
+            }
+            Self::Device(id, RegistrationDecisionKind::ConfirmAdmin { .. }) => format!("confirm admin for {id}"),
+            Self::Fresh(id, _, path) => format!("confirm admin for {id} with {}", path.display()),
         }
     }
 }
@@ -126,6 +173,9 @@ pub struct Heard {
     pub busy: Option<Order>,
     /// Where `ants signer` recorded the account key to be, read when it is not on this machine.
     pub recorded: Option<AccountHolder>,
+    pub challenge: Option<RegistrationChallenge>,
+    /// The registration whose decision was last confirmed, if it returned a challenge.
+    pub challenged: Option<String>,
 }
 
 impl Heard {
@@ -152,6 +202,7 @@ impl Heard {
             .map(|a| match a {
                 Asked::Enroll(r) => format!("{} (enroll)", r.ant),
                 Asked::Renew(r) => format!("{} (renewal)", r.name),
+                Asked::Device(r, _) => format!("{} (registration)", r.name),
             })
             .collect();
         let text = format!("{} asking for credentials: {} · c lists them", self.asked.len(), names.join(", "));
@@ -160,6 +211,10 @@ impl Heard {
 
     pub fn take(&mut self, event: Event, now: DateTime<Utc>) -> Option<Result<String, String>> {
         match event {
+            Event::Holder(holder) => {
+                self.holder = Some(holder);
+                None
+            }
             Event::Heard(Ok(asked)) => {
                 self.asked = asked;
                 self.read = Some(Ok(now));
@@ -173,6 +228,12 @@ impl Heard {
                 self.recorded = recorded;
                 None
             }
+            Event::Challenge(challenge) => {
+                self.busy = None;
+                self.challenged = Some(challenge.id.clone());
+                self.challenge = Some(challenge);
+                None
+            }
             Event::Done(order, done) => {
                 if self.busy.as_ref() == Some(&order) {
                     self.busy = None;
@@ -181,6 +242,17 @@ impl Heard {
                     let answered = match &order {
                         Order::Approve(ant, key) | Order::Reject(ant, key) => (false, ant.to_string(), key.clone()),
                         Order::Renew(name, key) => (true, name.clone(), key.clone()),
+                        Order::Device(id, _) | Order::Fresh(id, _, _) => {
+                            if matches!(&order, Order::Device(_, RegistrationDecisionKind::RequestAdmin { .. })) {
+                                return Some(done);
+                            }
+                            self.asked.retain(|a| !matches!(a, Asked::Device(r, _) if r.id == *id));
+                            if self.challenged.as_ref() == Some(id) {
+                                self.challenge = None;
+                                self.challenged = None;
+                            }
+                            return Some(done);
+                        }
                     };
                     self.asked.retain(|a| a.id() != answered);
                 }
@@ -194,6 +266,7 @@ impl Heard {
 pub struct Page {
     /// The requests, and the order the next `y` gives.
     list: Listed<Id, Order>,
+    fresh: Option<Input>,
 }
 
 impl Page {
@@ -201,23 +274,68 @@ impl Page {
 
     /// Drop the confirmation asked for, if any: whether there was one.
     pub fn disarm(&mut self) -> bool {
-        self.list.disarm()
+        if self.fresh.take().is_some() { true } else { self.list.disarm() }
     }
 
     /// The keys of the order `a` or `r` asked to confirm, while it waits.
     pub fn prompt(&self) -> Option<&'static str> {
-        self.list.armed().map(|_| Self::ARMED_KEYS)
+        if self.fresh.is_some() {
+            Some("Enter confirms with this distinct credentials file · Esc cancels")
+        } else {
+            self.list.armed().map(|_| Self::ARMED_KEYS)
+        }
     }
 
     fn ids(asked: &[Asked]) -> Vec<Id> {
         asked.iter().map(Asked::id).collect()
     }
 
-    pub fn key(&mut self, key: Key, data: &Data, _: DateTime<Utc>) -> Option<To> {
+    pub fn key(&mut self, key: Key, data: &Data, now: DateTime<Utc>) -> Option<To> {
         let heard = &data.credentials;
+        if let Some(fresh) = &mut self.fresh {
+            match key {
+                Key::Esc => self.fresh = None,
+                Key::Enter => {
+                    let path = PathBuf::from(fresh.text());
+                    self.fresh = None;
+                    if let Some(challenge) = &heard.challenge
+                        && !path.as_os_str().is_empty()
+                    {
+                        return Some(To::Do(Action::Credentials(Order::Fresh(
+                            challenge.id.clone(),
+                            challenge.challenge.clone(),
+                            path,
+                        ))));
+                    }
+                }
+                key => _ = fresh.key(key),
+            }
+            return None;
+        }
+        if key == Key::Char('f')
+            && let Some(challenge) = &heard.challenge
+        {
+            if challenge.expires_at > now
+                && heard.asked.iter().any(|asked| matches!(asked, Asked::Device(r, _) if r.id == challenge.id))
+            {
+                self.fresh = Some(Input::default());
+            }
+            return None;
+        }
         let asked = |at: usize, reject| heard.asked.get(at).and_then(|a| a.order(reject));
         let order = self.list.key(key, &Self::ids(&heard.asked), heard.busy.is_some(), asked)?;
         Some(To::Do(Action::Credentials(order)))
+    }
+
+    pub fn typed(&mut self, key: Key, data: &Data) -> Option<Option<To>> {
+        self.fresh.as_ref()?;
+        Some(self.key(key, data, Utc::now()))
+    }
+
+    pub fn paste(&mut self, line: &str) -> bool {
+        let Some(fresh) = &mut self.fresh else { return false };
+        fresh.insert_str(line);
+        true
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, model: &Model, now: DateTime<Utc>, focused: bool) {
@@ -226,6 +344,18 @@ impl Page {
         let mut about = Vec::new();
         match &heard.holder {
             None => about.push(Line::styled("looking for the bus's account key…", style::dim())),
+            Some(Holder::Remote) => {
+                about.push(Line::raw("The service lists device registrations; signed decisions are relayed to the signer. An admin grant needs fresh authentication from a distinct device."));
+                if let Some(challenge) = &heard.challenge {
+                    about.push(Line::styled(
+                        format!(
+                            "admin challenge for {}: f enters a distinct credentials file; expires {}",
+                            challenge.id, challenge.expires_at
+                        ),
+                        style::dim(),
+                    ));
+                }
+            }
             Some(Holder::Elsewhere(why)) => {
                 let there = match &heard.recorded {
                     Some(recorded) => {
@@ -265,10 +395,15 @@ impl Page {
                 let (label, color) = match a {
                     Asked::Enroll(_) => ("enroll", Color::Green),
                     Asked::Renew(_) => ("renew", Color::Blue),
+                    Asked::Device(_, _) => ("device", Color::Cyan),
                 };
                 let keys = match a {
                     Asked::Enroll(_) => "a approve · r reject",
                     Asked::Renew(_) => "a renew",
+                    Asked::Device(r, _) if r.privilege == RegistrationPrivilege::Admin => {
+                        "a request admin · r reject · f fresh credentials after challenge"
+                    }
+                    Asked::Device(_, _) => "a approve · r reject",
                 };
                 Text::from(vec![
                     Line::from(vec![
@@ -285,7 +420,7 @@ impl Page {
             about,
             busy: heard.busy.as_ref(),
             describe: Order::describe,
-            empty: matches!(heard.holder, Some(Holder::Here(_))).then_some("no requests heard"),
+            empty: matches!(heard.holder, Some(Holder::Here(_) | Holder::Remote)).then_some("no requests heard"),
             rows,
             keys: &Self::ids(&heard.asked),
             viewport: super::mouse::Viewport::Credentials,
@@ -293,14 +428,23 @@ impl Page {
         self.list.draw(frame, area, &model.ui.mouse, shown, focused, |frame, area, mouse, id, rows, at, focused| {
             super::mouse::list(frame, area, mouse, id, rows, at, focused);
         });
+        if let Some(fresh) = &self.fresh {
+            let text = fresh.caret(usize::from(area.width.saturating_sub(2)));
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(text).block(style::block(" distinct credentials file ".into(), true)),
+                area,
+            );
+        }
     }
 }
 
 /// What a gathering or an order brought.
 pub enum Event {
     Heard(Result<Vec<Asked>, String>),
+    Holder(Holder),
     /// Where `ants signer` recorded the account key to be, read where it is not on this machine.
     Registered(Option<AccountHolder>),
+    Challenge(RegistrationChallenge),
     /// What carrying the order out did, or why it failed.
     Done(Order, Result<String, String>),
 }
@@ -418,6 +562,71 @@ mod tests {
         assert!(
             shown.contains("requests for credentials are answered on machine keybox, where the bus's account key is"),
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn remote_registrations_approve_refuse_and_request_a_distinct_admin_device() {
+        let mut m = model();
+        m.data.credentials.holder = Some(Holder::Remote);
+        let registration = |privilege| RegistrationPending {
+            id: "registration".into(),
+            colony: "colony".into(),
+            name: user("alice"),
+            public_key: "UPUBLICKEY000".into(),
+            fingerprint: Some("012345".into()),
+            xkey: None,
+            privilege,
+            label: Some("laptop".into()),
+            github: None,
+        };
+        m.data
+            .credentials
+            .take(Event::Heard(Ok(vec![Asked::Device(registration(RegistrationPrivilege::Admin), at(1))])), at(1));
+        m.focus = Focus::View;
+        m.key(Key::Char('c'), at(1));
+        assert!(screen(&m, 140, 30, at(1)).contains("fingerprint 012345 · laptop"));
+        m.key(Key::Char('a'), at(1));
+        assert_eq!(
+            m.key(Key::Char('y'), at(1)),
+            Some(Action::Credentials(Order::Device(
+                "registration".into(),
+                RegistrationDecisionKind::RequestAdmin { grant: ants_proto::api::AdminGrant::Admin }
+            )))
+        );
+        let challenge = RegistrationChallenge {
+            colony: "colony".into(),
+            human: user("alice"),
+            device: "device".into(),
+            id: "registration".into(),
+            name: user("alice"),
+            public_key: "UPUBLICKEY000".into(),
+            xkey: None,
+            grant: ants_proto::api::AdminGrant::Admin,
+            challenge: "challenge".into(),
+            expires_at: at(2),
+        };
+        m.credentials_event(Event::Challenge(challenge), at(1));
+        m.key(Key::Char('f'), at(1));
+        m.key(Key::Char('/'), at(1));
+        assert_eq!(
+            m.key(Key::Enter, at(1)),
+            Some(Action::Credentials(Order::Fresh("registration".into(), "challenge".into(), PathBuf::from("/"))))
+        );
+        m.credentials_event(
+            Event::Done(
+                Order::Fresh("registration".into(), "challenge".into(), PathBuf::from("/")),
+                Err("failed".into()),
+            ),
+            at(1),
+        );
+        m.key(Key::Char('r'), at(1));
+        assert_eq!(
+            m.key(Key::Char('y'), at(1)),
+            Some(Action::Credentials(Order::Device(
+                "registration".into(),
+                RegistrationDecisionKind::Refuse { reason: "refused in ants chat".into() }
+            )))
         );
     }
 }

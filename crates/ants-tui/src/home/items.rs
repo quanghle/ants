@@ -145,7 +145,7 @@ pub(super) fn asker(data: &Data, item: &Item, request: &ApprovalRequest) -> Stri
 /// `text`, then what assistants decided on `request` for their humans: the human's own assistant's to confirm on the
 /// page `o` opens.
 fn decided(data: &Data, request: &ApprovalRequest, mut text: String) -> String {
-    for held in data.live.held.get(&(request.ant.clone(), request.id)).into_iter().flatten() {
+    for held in crate::held::acts(data, request) {
         let (assistant, human, verdict) = (&held.assistant, &held.human, ants_client::text::spelling(held.verdict));
         let _ = write!(text, " · {assistant} chose {verdict} for {human}");
         if human == data.me() {

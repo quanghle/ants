@@ -278,6 +278,8 @@ letter stored.
 identities, sorted by name. The `humans` and `identities` SSE scopes carry only `HumanEntry` and `AntIdentity`;
 dotted human grants and consents, identity-internal keys and records naming another key are never exposed.
 `GET …/ants/{name}` and `GET …/humans/{name}` return the named record; a foreign or absent record is `404`.
+`GET …/ants/{name}/settings` returns `AntSharedSettings`: `record` is the ant's shared settings, and `unverified`
+names the verification failure when present. No record is `null`, not an error; malformed stored data is unavailable.
 `GET …/machines` lists machine records sorted by machine name and includes `account_holder` when known: the
 `AccountHolder` record naming the machine, hostname, version and update time. Its `items` remains the machine list.
 These reads, plus `GET …/teams` and `GET …/settings`, use the internal bus; an unavailable store is `503`, never

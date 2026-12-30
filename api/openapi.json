@@ -1159,6 +1159,29 @@
         ],
         "title": "AntQueue"
       },
+      "AntSharedSettings": {
+        "description": "An ant's public shared settings; an unverified record is shown but never used as an expectation.",
+        "properties": {
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SharedSettings"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unverified": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "AntSharedSettings",
+        "type": "object"
+      },
       "ApprovalDecision": {
         "description": "The answer to an [`ApprovalRequest`]: a human's, published to `ants.approvals.<ant>.<request id>`, or an ant's\nof the ant's chain, on [`Envelope::approval`].",
         "properties": {
@@ -18718,6 +18741,71 @@
         "title": "Session",
         "type": "object"
       },
+      "SharedSettings": {
+        "description": "An ant's shared settings in [`IDENTITIES_BUCKET`], under [`SharedSettings::key_of`] its name: the ant's role\nsettings ([`SHARED_FIELDS`]), the same on every machine. A machine's host connection creates it, when absent, from\nthe ant's table in its config file, with a KV create, so across machines the first creator wins; an admin's\nsettings order changes it by compare-and-set. The daemon serving the ant runs it with these values in place of its\nconfig's. Only host credentials write it; humans and ants read it. Readers should treat unknown fields as\nadditions, not errors.\n\nAs any machine's host credentials may write any ant's record, its writer signs it with credentials of the ant\nitself, which only the machines serving the ant hold ([`SharedSettings::credentials`]); a daemon of a bus with\ncredentials applies only a record it verifies ([`SharedSettings::verify`]).\n\nA record the ant once signed stays signed, so a host may put back one replaced since (a replay). The bucket keeps\none revision per key, so a reader cannot check a record against its predecessor; instead the record is signed for\nthe stream sequence it is stored at ([`SharedSettings::sequence`]), which its writer fixes by publishing it only if\nthe stream's last message is the one before. Stream sequences are never reused, so a record put back is stored at\nanother sequence than the one it was signed for, and every reader refuses it, whether or not it read the record\nreplacing it. As a bucket created again, or restored from a backup, may reach the sequences of the records of the\none before, the record is signed for the bucket's incarnation too ([`SharedSettings::incarnation`]), and readers\nrefuse every record in a bucket without one. A record signed with a key revoked since (a revocation record in\n[`crate::DEVICES_BUCKET`]) counts no more, whenever it was stored.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The admin whose order last changed it; none while it holds what a machine's config seeded it with."
+          },
+          "credentials": {
+            "description": "The user JWT of the ant's credentials whose key signed the record; none on a server without authentication.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fields": {
+            "additionalProperties": true,
+            "description": "The settings, by key of the ant's table, valued as admin orders carry them; a key left out stands for the\nsetting's default.",
+            "type": "object"
+          },
+          "incarnation": {
+            "description": "The incarnation of the bucket the record was written in ([`incarnation`]): its marker's when written, empty\nwithout one on a server without authentication.",
+            "type": "string"
+          },
+          "machine": {
+            "$ref": "#/components/schemas/Machine",
+            "description": "The machine whose daemon last wrote it."
+          },
+          "sequence": {
+            "description": "The sequence of the bucket's stream the record was written to be stored at: its writer publishes it only if the\nstream's last message is at the one before. Stored at any other, it was put back ([`SharedSettings::verify`]).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signature": {
+            "description": "The signature of [`SharedSettings::signed`] by the key of `credentials`, base64url without padding.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ant",
+          "fields",
+          "machine",
+          "updated_at",
+          "sequence",
+          "incarnation"
+        ],
+        "type": "object"
+      },
       "ShowMilestoneFilter": {
         "description": "The filter a milestone's detail answered.",
         "properties": {
@@ -30119,6 +30207,181 @@
           "roles": [
             "human",
             "admin"
+          ],
+          "row": null
+        }
+      }
+    },
+    "/v1/colonies/{c}/ants/{name}/settings": {
+      "get": {
+        "operationId": "get_colonies_c_ants_name_settings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntSharedSettings"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
           ],
           "row": null
         }

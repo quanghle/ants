@@ -61,7 +61,7 @@ pub(super) fn read(args: &str) -> Result<Trail, Option<String>> {
         }
         ("tips", rest) => flags("/trail tips", rest).map(|args| Trail::Job(Job::Tips(args))),
         ("runs", "") => Ok(Trail::Job(Job::Runs)),
-        ("run", rest) if !rest.is_empty() => run(rest),
+        ("run" | "start", rest) if !rest.is_empty() => run(rest),
         ("stop", run) if !run.is_empty() && !run.contains(char::is_whitespace) => {
             run.parse().map(|run| Trail::Job(Job::Stop(run))).map_err(|e: String| Some(e))
         }

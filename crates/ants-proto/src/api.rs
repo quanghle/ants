@@ -413,6 +413,13 @@ pub struct MachinePage {
     pub account_holder: Option<crate::AccountHolder>,
 }
 
+/// An ant's public shared settings; an unverified record is shown but never used as an expectation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AntSharedSettings {
+    pub record: Option<crate::SharedSettings>,
+    pub unverified: Option<String>,
+}
+
 /// The messages waiting for an ant, or no daemon answered within five seconds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]

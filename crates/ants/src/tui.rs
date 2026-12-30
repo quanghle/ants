@@ -1,7 +1,9 @@
 //! The independent chat's HTTP and SSE host.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "independent chat remains refused until slice e"))]
+mod forge;
 mod host;
+#[cfg(test)]
+mod parity;
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -16,6 +18,14 @@ use chrono::Utc;
 use crate::http::HttpApi;
 use crate::remote::{Device, completion_config};
 
+pub(crate) fn needs_terminal() -> Result<()> {
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "`ants chat` needs a terminal; use `ants inbox` or `ants thread list` in scripts"
+    );
+    Ok(())
+}
+
 pub(crate) async fn run(
     api: HttpApi,
     device: Device,
@@ -23,10 +33,7 @@ pub(crate) async fn run(
     compact: bool,
     since: Duration,
 ) -> Result<()> {
-    anyhow::ensure!(
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        "`ants chat` needs a terminal; use `ants inbox` or `ants thread list` in scripts"
-    );
+    needs_terminal()?;
     let mut active = active;
     let mut api = api;
     let mut device = device;
@@ -46,13 +53,13 @@ pub(crate) async fn run(
         let state = config_path.as_ref().map(|path| catchup::state_path(path, active.as_deref()));
         let kept = state.as_ref().map_or_else(|| Ok(catchup::ChatState::default()), |path| catchup::load(path))?;
         let mut model = Model::new(live::State::new(device.human.clone(), since), api.url().to_owned());
+        model.data.credentials.holder = Some(ants_tui::credentials::Holder::Remote);
         model.compact = compact;
         if let Some(notice) = notice.take() {
             model.notify(notice, ants_tui::model::Level::Error, Utc::now());
         }
         model.data.colonies = colonies;
-        model.data.forge =
-            config.get("cli").and_then(|cli| cli.get("forge")).and_then(toml::Value::as_str).map(str::to_owned);
+        model.data.forge = forge(&config, active.as_deref());
         model.catchup.since = kept.ended;
         model.ui.tools = kept.tools;
         model.ui.channel_tabs = kept.channel_tabs;
@@ -69,8 +76,10 @@ pub(crate) async fn run(
         model.load_history(
             state.as_ref().map(|path| path.with_file_name(catchup::scoped(command::HISTORY_FILE, active.as_deref()))),
         )?;
-        let host =
-            host::HttpHost::new(api.clone(), device.account.clone(), device.human.clone()).with_device(device.clone());
+        let host = host::HttpHost::new(api.clone(), device.account.clone(), device.human.clone())
+            .with_device(device.clone())
+            .with_forge(model.data.forge.clone())
+            .with_images(model.ui.inline_images.then(ants_tui::images::picker));
         let chat = Chat {
             host,
             model,
@@ -113,6 +122,14 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+fn forge(config: &toml::Table, active: Option<&str>) -> Option<String> {
+    let colony = active
+        .and_then(|name| config.get("colonies")?.get(name))
+        .and_then(|value| value.get("forge"))
+        .and_then(toml::Value::as_str);
+    colony.or_else(|| config.get("cli")?.get("forge")?.as_str()).map(str::to_owned)
 }
 
 fn switch(
@@ -158,6 +175,18 @@ fn page(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forge_uses_the_selected_colony_then_the_cli_default() {
+        let config = toml::from_str::<toml::Table>(
+            "[cli]\nforge = 'https://default.test'\n[colonies.work]\nforge = 'https://work.test'\n[colonies.empty]",
+        )
+        .unwrap();
+        assert_eq!(forge(&config, Some("work")).as_deref(), Some("https://work.test"));
+        assert_eq!(forge(&config, Some("empty")).as_deref(), Some("https://default.test"));
+        assert_eq!(forge(&config, None).as_deref(), Some("https://default.test"));
+        assert_eq!(forge(&toml::Table::new(), Some("empty")), None);
+    }
 
     #[test]
     fn a_failed_colony_switch_keeps_the_previous_api_device_and_active_name() {

@@ -172,9 +172,9 @@ pub const COMMANDS: &[Row] = &[
     row(
         "assistant",
         "enable [--name NAME] [--harness HARNESS] [--model MODEL] [--on MACHINE] | show [HUMAN] | disable [--retire] \
-         [--name NAME] | set ANT | clear | allow [RULE...] | allow --remove RULE... | allow --clear",
+         [--name NAME] | set ANT | clear | allow [RULE...] | allow --remove RULE... | allow --clear | confirm [ACT] | confirm ACT --deny",
         "enable, show or disable the human's assistant, designate or withdraw it, or sign its pre-allow rules, as ants \
-         assistant does, with its flags; disable asks y before retiring the dedicated one",
+         assistant does, with its flags; confirm lists or answers its held acts; disable asks y before retiring the dedicated one",
         Needs::Nothing,
     ),
     row(

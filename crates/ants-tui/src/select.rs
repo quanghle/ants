@@ -54,6 +54,14 @@ impl<K: PartialEq + Clone> Selection<K> {
         0
     }
 
+    /// Release a pinned item that is no longer waiting when the selection still follows the top.
+    pub fn release_top(&self, key: &K) {
+        if self.top && self.key.borrow().as_ref() == Some(key) {
+            self.key.replace(None);
+            self.at.set(0);
+        }
+    }
+
     /// Select the item at `to` among `keys`, the last one at most.
     pub fn select(&mut self, keys: &[K], to: usize) {
         self.top = false;

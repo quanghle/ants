@@ -35,7 +35,7 @@ async fn where_the_account_key_is_the_io_hears_a_request_and_approves_it() {
                 }
                 Event::Heard(Ok(_)) => io.refresh(),
                 Event::Heard(Err(e)) => panic!("{e}"),
-                Event::Done(..) | Event::Registered(_) => unreachable!(),
+                Event::Done(..) | Event::Registered(_) | Event::Holder(_) | Event::Challenge(_) => unreachable!(),
             }
         }
         assert!(io.order(Order::Approve(dev_c.clone(), key.public_key())));

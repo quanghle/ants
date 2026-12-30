@@ -1073,6 +1073,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/moves", None, "MovePage", policy(Auth::Device, MOVE_READ, None, None), &[]),
     route("GET", "/v1/colonies/{c}/ants/{name}", None, "ColonyEntry", d(), &["colony"]),
     route("GET", "/v1/colonies/{c}/ants/{name}/avatar", None, "AntIdentity", d(), &[]),
+    route("GET", "/v1/colonies/{c}/ants/{name}/settings", None, "AntSharedSettings", d(), &[]),
     route(
         "PUT",
         "/v1/colonies/{c}/ants/{name}/avatar",

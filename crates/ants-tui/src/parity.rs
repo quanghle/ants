@@ -399,6 +399,108 @@ pub fn tools_have_rows(tools: &std::collections::HashSet<String>) {
     fail_on(&problems);
 }
 
+/// The independent binary's own command and positional-operation surface, without the operator's old commands.
+pub fn independent(
+    commands: &[String],
+    tools: &std::collections::HashSet<String>,
+    keys: impl Fn(View) -> Vec<(Key, &'static str)>,
+) {
+    let mut problems = Vec::new();
+    let own = [
+        ("version", Exempt("prints the service version without an authenticated chat session")),
+        ("ant", Shown("the nav's ants")),
+        ("ant list", Shown("the nav's ants")),
+        ("thread", Shown("work's threads")),
+        ("channel", Shown("the nav's channels")),
+        ("attachment", Slash("save")),
+        ("team", Shown("the nav's teams")),
+        ("task", Slash("task")),
+        ("board", Shown("work's boards")),
+        ("assistant", Slash("assistant")),
+        ("trail", Slash("trail")),
+        ("trail start", Slash("trail")),
+        (
+            "trail rate",
+            Exempt("direct rating is CLI-only; /trail credit credits a run and /trail show summarizes trail ratings"),
+        ),
+        ("trail ratings", Shown("/trail show TRAIL summarizes trail ratings")),
+        ("board tasks", Shown("a board's tasks")),
+        ("task note", Slash("task")),
+        ("milestone create", Slash("milestone")),
+        ("milestone invite", Slash("milestone")),
+        ("milestone accept", Slash("milestone")),
+        ("milestone decline", Slash("milestone")),
+        ("milestone leave", Slash("milestone")),
+        ("milestone remove", Slash("milestone")),
+        ("milestone scope-add", Slash("milestone")),
+        ("milestone blocker", Slash("milestone")),
+        ("milestone target", Slash("milestone")),
+        ("milestone attest-containment", Slash("milestone")),
+        ("milestone resolve-disarm", Slash("milestone")),
+        ("milestone activate", Slash("milestone")),
+        ("milestone freeze", Slash("milestone")),
+        ("milestone complete", Slash("milestone")),
+        ("milestone focus", Slash("milestone")),
+        ("milestone policy", Slash("milestone")),
+        ("milestone exception", Slash("milestone")),
+        ("milestone candidate", Slash("milestone")),
+        ("milestone carryover", Slash("milestone")),
+        ("milestone resolve-late-merge", Slash("milestone")),
+        ("channel show", Shown("the channel view")),
+        ("login list", Press(View::Home, Key::Char('c'), "creds")),
+        ("login approve", Press(View::Credentials, Key::Char('a'), "approve")),
+        ("login reject", Press(View::Credentials, Key::Char('r'), "reject")),
+        ("assistant enable", Exempt("local/operator-owned; use ants-node")),
+        ("assistant disable", Exempt("local/operator-owned; use ants-node")),
+        ("assistant key", Exempt("local/operator-owned; use ants-node")),
+        ("assistant seal", Slash("assistant")),
+        ("notify status", Slash("notify")),
+        ("notify show", Slash("notify")),
+        ("notify snooze", Slash("notify")),
+        ("notify resume", Slash("notify")),
+        ("tools decide", Slash("approve reject")),
+        ("dead", Shown("the thread view's gave up lines")),
+        ("tools", Shown("home's tool request cards")),
+        ("remind", Slash("reminders")),
+        ("keys list", Exempt(CREDENTIALS)),
+        ("keys store", Exempt(CREDENTIALS)),
+        ("keys unstore", Exempt(CREDENTIALS)),
+        ("keys remove", Exempt(CREDENTIALS)),
+    ];
+    for command in commands {
+        let at = own
+            .iter()
+            .find(|(name, _)| *name == command)
+            .map(|(_, chat)| chat)
+            .or_else(|| cli().find(|(name, _)| *name == command).map(|(_, chat)| chat));
+        if at.is_none() {
+            problems.push(format!("no independent chat row for `ants {command}`"));
+        }
+        if matches!(at, Some(Missing(_))) {
+            problems.push(format!("open gap for independent `ants {command}`"));
+        }
+        if let Some(Slash(names)) = at {
+            for name in names.split_whitespace() {
+                if !COMMANDS.iter().any(|row| row.name == name) {
+                    problems.push(format!("no /{name} for independent `ants {command}`"));
+                }
+            }
+        }
+        if let Some(Press(view, key, short)) = at
+            && !keys(*view).contains(&(*key, *short))
+        {
+            problems.push(format!("no {short} key for independent `ants {command}`"));
+        }
+    }
+    for (name, chat) in MCP {
+        if matches!(chat, Missing(_)) {
+            problems.push(format!("open gap for MCP tool {name}"));
+        }
+    }
+    tools_have_rows(tools);
+    fail_on(&problems);
+}
+
 /// Check each mapped place against the host's key table and shared slash grammar.
 pub fn places_exist(keys: impl Fn(View) -> Vec<(Key, &'static str)>) {
     let rows = cli().map(|(words, chat)| ("CLI", words, chat)).chain(MCP.iter().map(|(n, c)| ("MCP", n, c)));

@@ -3,6 +3,9 @@
 use super::*;
 use ants_daemon::bus::relayed::{self, GuardedKv as _};
 
+mod approvals;
+mod decisions;
+
 #[derive(Clone, Default)]
 struct ServiceLogs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -469,23 +472,22 @@ impl Events for NoEvents {
     }
 }
 
-#[tokio::test]
-async fn one_signed_stream_reconnects_with_its_cursor_and_writes_are_signed() {
+type SignedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+fn signed_stream_service(listener: tokio::net::TcpListener, received: SignedRequests) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let received = requests.clone();
-    let service = tokio::spawn(async move {
-        for _ in 0..5 {
+    tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
+        loop {
             let (mut stream, _) = listener.accept().await.unwrap();
+            let received = received.clone();
+            clients.spawn(async move {
             let mut bytes = Vec::new();
             while !bytes.ends_with(b"\r\n\r\n") {
                 bytes.push(stream.read_u8().await.unwrap());
             }
-            let text = String::from_utf8(bytes).unwrap();
-            let headers = text.lines().collect::<Vec<_>>();
-            let line = String::from(headers[0]);
+            let headers = String::from_utf8(bytes).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+            let line = headers[0].clone();
             if line.starts_with("GET /v1/colonies/colony/events?") {
                 let cursor = headers
                     .iter()
@@ -500,13 +502,14 @@ async fn one_signed_stream_reconnects_with_its_cursor_and_writes_are_signed() {
             } else if line.starts_with("GET /v1/colonies/colony/humans/bob") {
                 let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 stream.write_all(response).await.unwrap();
-            } else if line.starts_with("GET /v1/colonies/colony/device-keys?") {
+            } else if line.starts_with("GET /v1/colonies/colony/device-keys?")
+                || line.starts_with("GET /v1/colonies/colony/messages/search?")
+            {
                 let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"items\":[]}";
                 stream.write_all(response).await.unwrap();
             } else {
-                let signature = String::from(
-                    *headers.iter().find(|line| line.to_ascii_lowercase().starts_with("x-ants-signature:")).unwrap(),
-                );
+                let signature =
+                    headers.iter().find(|h| h.to_lowercase().starts_with("x-ants-signature:")).unwrap().clone();
                 let length = headers
                     .iter()
                     .find_map(|line| {
@@ -520,8 +523,17 @@ async fn one_signed_stream_reconnects_with_its_cursor_and_writes_are_signed() {
                 let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 stream.write_all(response).await.unwrap();
             }
+            });
         }
-    });
+    })
+}
+
+#[tokio::test]
+async fn one_signed_stream_reconnects_with_its_cursor_and_writes_are_signed() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = signed_stream_service(listener, requests.clone());
     let api = HttpApi::new(&format!("http://{address}")).unwrap().with_device("jwt".into(), nkeys::KeyPair::new_user());
     let mut host = HttpHost::new(api.clone(), "colony".into(), "alice".parse().unwrap());
     host.watch(&[Wanted::new(Part::Feed, Opening(1))]);
@@ -558,7 +570,7 @@ async fn one_signed_stream_reconnects_with_its_cursor_and_writes_are_signed() {
     };
     let update = command(api, "colony".into(), "alice".parse().unwrap(), None, req).await.unwrap();
     assert!(matches!(update, Update::Outcome { result: Ok(_), .. }));
-    service.await.unwrap();
+    service.abort();
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[0].0.contains("scope=messages"));
@@ -1957,20 +1969,175 @@ fn presence_and_identity_updates_reach_the_shared_views() {
 }
 
 #[test]
-fn settings_and_fallbacks_name_the_open_task() {
+fn a_settings_pane_read_before_opening_still_polls_orders() {
     let mut host =
         HttpHost::new(HttpApi::new("http://127.0.0.1:1").unwrap(), "colony".into(), "alice".parse().unwrap());
-    let ant = "dev-a".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
     host.watch(&[Wanted {
         part: Part::Views,
         opening: Opening(1),
-        views: Some(ants_tui::host::Views { settings: Some((ant, true)), ..Default::default() }),
+        views: Some(ants_tui::host::Views { settings: Some((ant.clone(), false)), ..Default::default() }),
     }]);
-    assert!(host.ready.iter().any(|update| matches!(update,
+    assert_eq!(host.settings, Some(ant));
+    assert!(host.settings_orders.is_some());
+    assert!(host.ready.iter().all(|update| !matches!(update,
         Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. }
-        if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(_, Err(error)))
-            if error.contains("ants-jbg.18.6")))));
-    assert!(unsupported_job(&exec::Job::Notify(ants_tui::notify::Job::Status)).contains("ants-jbg.18.6"));
+        if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(_, Err(_)))))));
+}
+
+#[tokio::test]
+async fn forge_views_sign_in_and_bearer_read_only_the_named_repository() {
+    let (origin, mut requests, mut headers, server) = recording_headers(|line, _| {
+        if line.starts_with("POST /api/session ") {
+            Some(serde_json::json!({"account":"alice", "token":"session-token"}))
+        } else if line.starts_with("GET /api/repos/alice/repo/pulls/7 ") {
+            Some(serde_json::json!({"number":7, "title":"A pull", "body":"Details"}))
+        } else if line.starts_with("GET /api/repos/quang/repo/queue ") {
+            Some(serde_json::json!([]))
+        } else {
+            None
+        }
+    })
+    .await;
+    let key = nkeys::KeyPair::new_user();
+    let device = crate::remote::Device {
+        human: "alice".parse().unwrap(),
+        account: "account".into(),
+        jwt: "device-jwt".into(),
+        key: key.clone(),
+        path: PathBuf::from("device.creds"),
+    };
+    let pull = super::super::forge::pull(&origin, &device, "repo#7").await.unwrap();
+    assert!(pull.line.contains("alice/repo#7"));
+    assert!(pull.page.unwrap().contains("A pull"));
+    let (line, body) = requests.recv().await.unwrap();
+    assert!(line.starts_with("POST /api/session "));
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["jwt"], "device-jwt");
+    let signature = data_encoding::BASE64URL_NOPAD.decode(value["signature"].as_str().unwrap().as_bytes()).unwrap();
+    key.verify(format!("anthub-sign-in\n{origin}\n{}", value["at"]).as_bytes(), &signature).unwrap();
+    assert!(headers.recv().await.unwrap().to_ascii_lowercase().contains("anthub-version: 0.5.0"));
+    assert!(requests.recv().await.unwrap().0.starts_with("GET /api/repos/alice/repo/pulls/7 "));
+    assert!(headers.recv().await.unwrap().to_ascii_lowercase().contains("authorization: bearer session-token"));
+    let queue = super::super::forge::queue(&origin, &device, "quang/repo").await.unwrap();
+    assert!(queue.line.contains("quang/repo is empty"));
+    assert!(queue.page.is_none());
+    assert!(requests.recv().await.unwrap().0.starts_with("POST /api/session "));
+    assert!(requests.recv().await.unwrap().0.starts_with("GET /api/repos/quang/repo/queue "));
+    assert!(headers.recv().await.unwrap().to_ascii_lowercase().contains("anthub-version: 0.5.0"));
+    assert!(headers.recv().await.unwrap().to_ascii_lowercase().contains("authorization: bearer session-token"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_registration_decisions_are_signed_and_relayed_without_reinterpretation() {
+    use ants_proto::api::{NonAdminGrant, RegistrationDecisionKind};
+    let (url, mut received, mut headers, server) = recording_headers(move |line, _| {
+        assert!(line.contains("/registrations/registration/decision"), "{line}");
+        Some(serde_json::json!({"state":"accepted","id":"registration"}))
+    })
+    .await;
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let api = HttpApi::new(&url).unwrap().with_device(jwt(&account, &key, "alice", false), key);
+    for decision in [
+        RegistrationDecisionKind::Approve { grant: NonAdminGrant::Device },
+        RegistrationDecisionKind::Refuse { reason: "refused in ants chat".into() },
+    ] {
+        let body = ants_proto::api::RegistrationDecision { id: "registration".into(), decision };
+        let expected = serde_json::to_value(&body).unwrap();
+        let reply = get_registration_decision(&api, "colony", Uuid::new_v4(), "registration", body).await.unwrap();
+        assert!(matches!(reply, ants_proto::api::RegistrationDecisionReply::Accepted { id } if id == "registration"));
+        let (_, body) = received.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value, expected);
+        assert!(headers.recv().await.unwrap().to_ascii_lowercase().contains("x-ants-signature:"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_admin_registration_requires_a_distinct_device_and_replays_the_fresh_proof() {
+    use ants_tui::credentials::{Event, Order};
+    let (url, mut received, server) = recording(move |line, _| {
+        assert!(line.contains("/registrations/registration/decision"), "{line}");
+        Some(serde_json::json!({"state":"accepted","id":"registration"}))
+    })
+    .await;
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let fresh = nkeys::KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("chat-fresh-registration");
+    let file = dir.join("fresh.creds");
+    let fresh_jwt = jwt(&account, &fresh, "alice", false);
+    let creds = |key: &nkeys::KeyPair, token: &str| {
+        format!(
+            "-----BEGIN NATS USER JWT-----\n{token}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n",
+            key.seed().unwrap()
+        )
+    };
+    std::fs::write(&file, creds(&fresh, &fresh_jwt)).unwrap();
+    let current = crate::remote::Device {
+        human: "alice".parse().unwrap(),
+        account: account.public_key(),
+        jwt: jwt(&account, &key, "alice", false),
+        key,
+        path: file.clone(),
+    };
+    let api = HttpApi::new(&url).unwrap();
+    let order = Order::Fresh("registration".into(), "challenge".into(), file.clone());
+    let event = registration_order(&api, "colony", Some(&current), Uuid::new_v4(), &order).await.unwrap();
+    assert!(matches!(event, Event::Done(_, Ok(_))));
+    let (_, body) = received.recv().await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["decision"], "confirm_admin");
+    assert_eq!(value["proof"]["credentials"], fresh_jwt);
+    let signature =
+        data_encoding::BASE64URL_NOPAD.decode(value["proof"]["signature"].as_str().unwrap().as_bytes()).unwrap();
+    fresh.verify(b"ants-registration-fresh-v1\nchallenge", &signature).unwrap();
+    std::fs::write(&file, creds(&current.key, &current.jwt)).unwrap();
+    assert!(
+        registration_order(&api, "colony", Some(&current), Uuid::new_v4(), &order)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("distinct device")
+    );
+    server.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn remaining_notify_snooze_and_resume_use_the_public_preferences() {
+    use ants_tui::notify::Job;
+    let (url, mut received, server) = recording(move |line, _| {
+        assert!(line.contains("/notifications/alice"), "{line}");
+        Some(if line.starts_with("GET") { serde_json::json!({}) } else { serde_json::json!({"ok":true}) })
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    assert_eq!(work_done(&api, exec::Job::Notify(Job::Status)).await.unwrap().line, "not snoozed");
+    assert_eq!(
+        work_done(&api, exec::Job::Notify(Job::Snooze(Duration::from_secs(60)))).await.unwrap().line,
+        "notifications snoozed"
+    );
+    let (line, body) = received.recv().await.unwrap();
+    assert!(line.starts_with("GET"), "{line}");
+    let (line, body_get) = received.recv().await.unwrap();
+    assert!(line.starts_with("GET"), "{line}");
+    assert!(body.is_empty() && body_get.is_empty());
+    let (line, body) = received.recv().await.unwrap();
+    assert!(line.starts_with("PUT"), "{line}");
+    let prefs: ants_proto::NotifyPrefs = serde_json::from_slice(&body).unwrap();
+    assert!(prefs.snoozed_until.is_some());
+    assert_eq!(work_done(&api, exec::Job::Notify(Job::Resume)).await.unwrap().line, "notifications resumed");
+    let (_, _) = received.recv().await.unwrap();
+    let (line, body) = received.recv().await.unwrap();
+    assert!(line.starts_with("PUT"), "{line}");
+    let prefs: ants_proto::NotifyPrefs = serde_json::from_slice(&body).unwrap();
+    assert!(prefs.snoozed_until.is_none());
+    server.abort();
 }
 
 #[test]
@@ -1994,6 +2161,8 @@ fn slash_commands_and_ant_keys_go_through_the_shared_model() {
 #[tokio::test]
 async fn work_commands_store_board_and_task_changes_and_refuse_bad_writes() {
     use ants_tui::cmd::board::BoardCommand;
+    let logs = ServiceLogs::default();
+    let _guard = logs.capture();
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let account = nkeys::KeyPair::new_account();
     let service_key = nkeys::KeyPair::new_user();
@@ -2003,19 +2172,7 @@ async fn work_commands_store_board_and_task_changes_and_refuse_bad_writes() {
     std::fs::write(&creds, format!("-----BEGIN NATS USER JWT-----\n{}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n", jwt(&account, &service_key, "server", true), service_key.seed().unwrap())).unwrap();
     let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
     fixture(&js, &account, &nkeys::KeyPair::new_user(), &nkeys::XKey::new()).await;
-    let teams = js.get_key_value(ants_proto::TEAMS_BUCKET).await.unwrap();
-    let team = ants_proto::Team::unled("dev".parse().unwrap(), "alice".parse().unwrap());
-    teams
-        .put(
-            ants_proto::TEAM_DIRECTORY_KEY,
-            serde_json::to_vec(&ants_proto::TeamDirectory { teams: vec![team] }).unwrap().into(),
-        )
-        .await
-        .unwrap();
-    let colony = js.get_key_value(ants_proto::COLONY_BUCKET).await.unwrap();
-    colony.put("dev", serde_json::to_vec(&ants_test_support::colony_entry("dev", "m1")).unwrap().into()).await.unwrap();
-    let identities = js.get_key_value(ants_proto::IDENTITIES_BUCKET).await.unwrap();
-    identities.put("dev", serde_json::to_vec(&serde_json::json!({})).unwrap().into()).await.unwrap();
+    let identities = work_directory(&js).await;
     let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -2043,6 +2200,8 @@ async fn work_commands_store_board_and_task_changes_and_refuse_bad_writes() {
     .unwrap();
     let base = account.public_key();
     let human: ants_proto::UserId = "alice".parse().unwrap();
+    let ant: ants_proto::UserId = "dev".parse().unwrap();
+    check_shared_settings(&api, &base, &ant, &identities).await;
     let board = "work".parse().unwrap();
     let job = exec::Job::Board(BoardCommand::Create {
         prefix: board,
@@ -2093,6 +2252,34 @@ async fn work_commands_store_board_and_task_changes_and_refuse_bad_writes() {
     Box::pin(work_trail_commands(&js, &nats.url, &api, &base, &human)).await;
     server.abort();
     ants_test_support::remove_scratch(&dir);
+}
+
+async fn work_directory(js: &async_nats::jetstream::Context) -> async_nats::jetstream::kv::Store {
+    let teams = js.get_key_value(ants_proto::TEAMS_BUCKET).await.unwrap();
+    let team = ants_proto::Team::unled("dev".parse().unwrap(), "alice".parse().unwrap());
+    teams
+        .put(
+            ants_proto::TEAM_DIRECTORY_KEY,
+            serde_json::to_vec(&ants_proto::TeamDirectory { teams: vec![team] }).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    let colony = js.get_key_value(ants_proto::COLONY_BUCKET).await.unwrap();
+    colony.put("dev", serde_json::to_vec(&ants_test_support::colony_entry("dev", "m1")).unwrap().into()).await.unwrap();
+    let identities = js.get_key_value(ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    identities.put("dev", serde_json::to_vec(&serde_json::json!({})).unwrap().into()).await.unwrap();
+    identities
+}
+
+async fn check_shared_settings(api: &HttpApi, base: &str, ant: &UserId, identities: &async_nats::jetstream::kv::Store) {
+    assert!(get::<ants_proto::api::AntSharedSettings>(api, base, "ants/dev/settings").await.unwrap().record.is_none());
+    let shared = ants_proto::SharedSettings::new(ant.clone(), serde_json::Map::new(), "m1".parse().unwrap(), None);
+    identities.put(shared.key(), serde_json::to_vec(&shared).unwrap().into()).await.unwrap();
+    let unverified = get::<ants_proto::api::AntSharedSettings>(api, base, "ants/dev/settings").await.unwrap();
+    assert_eq!(unverified.record, Some(shared));
+    assert!(unverified.unverified.is_some());
+    let reading = settings_read(api, base, None, ant, false).await.unwrap();
+    assert!(matches!(reading.shared.as_deref(), Some(ants_tui::settings::SharedRecord::Unverified(_, _))));
 }
 
 async fn work_save_trail(js: &async_nats::jetstream::Context, human: &UserId) {
@@ -4147,7 +4334,6 @@ async fn fixture(
         ants_proto::COLONY_BUCKET,
         ants_proto::NOTIFY_BUCKET,
         ants_proto::TEAMS_BUCKET,
-        ants_proto::IDENTITIES_BUCKET,
         ants_proto::SESSIONS_BUCKET,
         ants_proto::MACHINES_BUCKET,
         ants_proto::BOARDS_BUCKET,
@@ -4168,6 +4354,7 @@ async fn fixture(
         .put(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&ants_proto::TeamDirectory::default()).unwrap().into())
         .await
         .unwrap();
+    js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
     let humans = js.get_key_value(ants_proto::HUMANS_BUCKET).await.unwrap();
     for name in ["alice", "bob"] {
         humans
@@ -5557,4 +5744,995 @@ fn work_trail_snapshot_burst_queues_only_one_refresh() {
         }));
     }
     assert!(host.jobs.len() <= before + 1, "queued {} reads", host.jobs.len() - before);
+}
+
+struct Quiet;
+
+impl Events for Quiet {
+    fn next(&mut self, _: Option<Duration>) -> ants_client::api::Pending<'_, Result<ApiEvent, ApiError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn review_device() -> (crate::remote::Device, String) {
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let token = jwt_role(&account, &key, "alice", false, true, None);
+    let device = crate::remote::Device {
+        human: "alice".parse().unwrap(),
+        account: account.public_key(),
+        jwt: token.clone(),
+        key,
+        path: "x".into(),
+    };
+    (device, token)
+}
+
+#[tokio::test]
+async fn held_orders_and_decisions_are_read_and_answers_are_signed() {
+    let (device, token) = review_device();
+    let order = ants_proto::AdminOrder::new(
+        "pa".parse().unwrap(),
+        "m1".parse().unwrap(),
+        "dev-a".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        token.clone(),
+    );
+    let request = ants_proto::ApprovalRequest::new(
+        "dev-a".parse().unwrap(),
+        ThreadId::generate(),
+        ants_proto::ToolCall { kind: "execute".into(), title: "cargo test".into(), ..Default::default() },
+        vec![ants_proto::Verdict::AllowOnce],
+        Duration::from_secs(3600),
+    );
+    let decision = ants_proto::api::AssistantDecision {
+        assistant: "pa".parse().unwrap(),
+        act: ants_proto::Act::Decision {
+            ant: request.ant.clone(),
+            request_id: request.id,
+            verdict: ants_proto::Verdict::AllowOnce,
+        },
+        request,
+        sent_at: Utc::now(),
+    };
+    let (held_order, held_decision) = (order.clone(), decision.clone());
+    let (url, mut received, server) = recording(move |line, body| {
+        if line.contains("/assistant/held") {
+            Some(serde_json::json!({"orders":[held_order],"decisions":[held_decision]}))
+        } else if line.starts_with("PUT") && line.contains("/confirmations") {
+            Some(serde_json::from_slice(body).unwrap())
+        } else {
+            None
+        }
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap().with_device(token, device.key.clone());
+    let mut host = HttpHost::new(api, "colony".into(), device.human.clone()).with_device(device.clone());
+    host.watch(&[Wanted { part: Part::Views, opening: Opening(8), views: Some(Default::default()) }]);
+    host.connected = true;
+    host.events = Some(Box::new(Quiet));
+    let update = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let update = host.next().await;
+            if matches!(&update, Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Gathered(Ok(_))))) {
+                break update;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update else { panic!("{update:?}") };
+    let ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Gathered(Ok(held))) = *event else {
+        panic!("wrong held event")
+    };
+    assert_eq!(held.orders.as_slice(), std::slice::from_ref(&order));
+    assert_eq!(held.decisions.as_slice(), std::slice::from_ref(&decision));
+    let mut model =
+        ants_tui::model::Model::new(live::State::new(device.human.clone(), Duration::from_secs(60)), "real".into());
+    model.held_event(ants_tui::held::Event::Gathered(Ok(held)), Utc::now());
+    assert_eq!(ants_tui::held::items(&model.data).len(), 2);
+    let acts = ants_tui::held::acts(&model.data, &decision.request);
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].assistant, decision.assistant);
+    model.data.live.approval(&ants_tui::tools::Update::Held(decision.request.clone(), acts));
+    assert_eq!(ants_tui::held::acts(&model.data, &decision.request).len(), 1);
+    let item = ants_tui::held::Item::Order(Box::new(order.clone()));
+    host.start(Request {
+        id: Uuid::now_v7(),
+        command: Command::Other(Action::Answer(ants_tui::held::Answer {
+            held: item,
+            answer: ants_proto::ActAnswer::Deny,
+        })),
+    });
+    let update = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let update = host.jobs.next().await.unwrap();
+            if matches!(&update, Update::Outcome { .. }) {
+                break update;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let Update::Outcome { result, detail, .. } = update else { panic!("{update:?}") };
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(detail, Some(Read::Value(HostEvent::Viewed(event))) if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Done(_, _))))
+    );
+    let mut written = Vec::new();
+    while let Ok((line, body)) = received.try_recv() {
+        if line.starts_with("PUT") && line.contains("/confirmations") {
+            written.push(serde_json::from_slice::<ants_proto::Confirmations>(&body).unwrap());
+        }
+    }
+    server.abort();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].acts[0].answer, ants_proto::ActAnswer::Deny);
+    assert_eq!(written[0].acts[0].act, ants_proto::Act::Order { machine: order.machine, ant: order.ant, id: order.id });
+    written[0].verify(&ants_proto::confirmations_key(&device.human), &device.account, Utc::now()).unwrap();
+}
+
+#[tokio::test]
+async fn assistant_allow_reports_rules_without_printing_the_device_credential() {
+    let (device, token) = review_device();
+    let record = ants_proto::PreAllow::new(
+        device.human.clone(),
+        "pa".parse().unwrap(),
+        vec!["dev-a/execute:cargo test*".into()],
+        Utc::now(),
+        token.clone(),
+    );
+    let (url, _, server) = recording(move |line, _| {
+        if line.contains("/pre-allow") {
+            Some(serde_json::to_value(&record).unwrap())
+        } else if line.contains("/assistants/alice") {
+            Some(serde_json::json!({"human":"alice","assistant":"pa","verified":true,"signer_revoked":false}))
+        } else {
+            None
+        }
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let mut model =
+        ants_tui::model::Model::new(live::State::new(device.human.clone(), Duration::from_secs(60)), "real".into());
+    model.follow_drafts();
+    model.ui.bar.focused = true;
+    model.ui.bar.set_text("/assistant allow");
+    let Some(Action::Run(job, _)) = model.key(ants_tui::model::Key::Enter, Utc::now()) else {
+        panic!("no assistant job")
+    };
+    let update = command(
+        api,
+        "colony".into(),
+        device.human.clone(),
+        Some(device),
+        Request { id: Uuid::now_v7(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("{update:?}")
+    };
+    let done = outcome.result.unwrap();
+    server.abort();
+    assert!(done.line.contains("dev-a/execute:cargo test*"), "{done:?}");
+    assert!(!done.line.contains(&token), "{done:?}");
+    assert!(!done.line.starts_with('{'), "{done:?}");
+}
+
+#[tokio::test]
+async fn the_open_thread_reads_its_marks_done_muting_and_spend() {
+    let thread = ThreadId::generate();
+    let (read_thread, shown_thread) = (thread.clone(), thread.clone());
+    let (url, _, server) = recording(move |line, _| {
+        if line.contains("/marks") {
+            let mut marks = ants_proto::ThreadMarks::default();
+            marks.pin(&read_thread);
+            Some(serde_json::to_value(marks).unwrap())
+        } else if line.contains("/done?thread=") {
+            Some(serde_json::to_value(ants_proto::ThreadDone::new(
+                read_thread.clone(),
+                "alice".parse().unwrap(),
+                ants_proto::LogSeq::of_stream(3),
+            )).unwrap())
+        } else if line.contains("/notifications/") {
+            Some(serde_json::json!({"muted":{read_thread.to_string():"2026-12-31T00:00:00Z"}}))
+        } else if line.contains("/spend?thread=") {
+            Some(serde_json::json!({"items":[{"ant":"dev-a","thread":read_thread,"spent":{"tokens":10,"cost":1.25},"total":{"tokens":20,"cost":2.5}}],"next_cursor":null}))
+        } else {
+            None
+        }
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let mut host = HttpHost::new(api, "colony".into(), "alice".parse().unwrap());
+    host.connected = true;
+    host.events = Some(Box::new(Quiet));
+    host.watch(&[Wanted {
+        part: Part::Views,
+        opening: Opening(8),
+        views: Some(ants_tui::host::Views { open: Some(shown_thread.clone()), ..Default::default() }),
+    }]);
+    let update = pane_value(&mut host, |event| {
+        matches!(event, ants_tui::watched::ViewEvent::Acted(ants_tui::acts::Acted::About(_, _)))
+    })
+    .await;
+    server.abort();
+    let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update else { panic!("{update:?}") };
+    let ants_tui::watched::ViewEvent::Acted(ants_tui::acts::Acted::About(thread, result)) = *event else {
+        panic!("wrong open thread event")
+    };
+    assert_eq!(thread, shown_thread);
+    let about = result.unwrap();
+    assert!(about.marks.pinned.contains_key(&thread));
+    assert_eq!(about.done.unwrap().thread_id, thread);
+    assert!(about.muted.is_some());
+    assert_eq!(about.spend.unwrap()[0].ant.as_str(), "dev-a");
+}
+
+#[tokio::test]
+async fn tree_reads_links_and_spend_including_threads_known_only_from_links() {
+    let root = ThreadId::generate();
+    let child = ThreadId::generate();
+    let linked = ThreadId::generate();
+    let (read_root, read_child, read_linked) = (root.clone(), child.clone(), linked.clone());
+    let (url, mut received, server) = recording(move |line, _| {
+        if line.contains("/links") {
+            Some(serde_json::json!([{"from":"dev-a","to":"dev-b","on":read_linked}]))
+        } else if line.contains("/spend?thread=") {
+            let thread = if line.contains(&read_linked.to_string()) { &read_linked } else if line.contains(&read_child.to_string()) { &read_child } else { &read_root };
+            Some(serde_json::json!({"items":[{"ant":"dev-a","thread":thread,"spent":{"tokens":10,"cost":1.25},"total":{"tokens":20,"cost":2.5}}],"next_cursor":null}))
+        } else { None }
+    }).await;
+    let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted {
+        part: Part::Views,
+        opening: Opening(8),
+        views: Some(ants_tui::host::Views {
+            tree: Some((root.clone(), vec![root.clone(), child.clone()])),
+            ..Default::default()
+        }),
+    }]);
+    let update = pane_value(&mut host, |event| {
+        matches!(event, ants_tui::watched::ViewEvent::Tree(ants_tui::tree::Event::Read(..)))
+    })
+    .await;
+    let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update else { panic!("{update:?}") };
+    let ants_tui::watched::ViewEvent::Tree(ants_tui::tree::Event::Read(got, Some(links), Some(spend))) = *event else {
+        panic!("wrong tree")
+    };
+    assert_eq!(got, root);
+    assert_eq!(links[0].on, Some(linked.clone()));
+    assert_eq!(spend.len(), 3);
+    assert!(spend.iter().all(|r| r.spent.cost == 1.25 && r.total.cost == 2.5));
+    let mut calls = Vec::new();
+    while let Ok((line, _)) = received.try_recv() {
+        calls.push(line);
+    }
+    server.abort();
+    assert!(calls.iter().any(|line| line.contains(&format!("spend?thread={linked}"))), "{calls:?}");
+}
+
+#[tokio::test]
+async fn an_applied_setting_rereads_the_pane_without_reopening_it() {
+    let (device, token) = review_device();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let model = std::sync::Arc::new(std::sync::Mutex::new("gpt-5".to_owned()));
+    let stored = model.clone();
+    let (url, mut received, server) = recording(move |line, body| {
+        if line.starts_with("POST") && line.contains("/admin-orders") {
+            let order: ants_proto::AdminOrder = serde_json::from_slice(body).unwrap();
+            let mut outcome = serde_json::json!({"id":order.id,"machine":order.machine,"ant":order.ant,"op":order.op,"state":"applied","decided_at":Utc::now()});
+            if order.op == ants_proto::AdminOp::ReadSettings {
+                outcome["result"] = serde_json::json!({"fields":{"model":*stored.lock().unwrap()},"hidden":[]});
+            } else { *stored.lock().unwrap() = "gpt-6".into(); }
+            Some(outcome)
+        } else if line.contains("/ants/dev-a/orders") {
+            Some(serde_json::json!({"items":[],"next_cursor":null}))
+        } else if line.contains("/ants/dev-a/settings") {
+            Some(serde_json::json!({}))
+        } else if line.contains("/ants/dev-a") {
+            Some(serde_json::json!({"ant":"dev-a","machine":"m1","instance":"i","harness":"copilot","capabilities":[],"started_at":Utc::now(),"heartbeat_at":Utc::now(),"activity":"idle","handling":0,"harnesses":0,"version":"0.17.0","perms":ants_proto::PERMISSIONS_VERSION}))
+        } else { None }
+    }).await;
+    let api = HttpApi::new(&url).unwrap().with_device(token, device.key.clone());
+    let mut host = HttpHost::new(api, "colony".into(), device.human.clone()).with_device(device);
+    host.connected = true;
+    host.events = Some(Box::new(Quiet));
+    host.watch(&[Wanted {
+        part: Part::Views,
+        opening: Opening(8),
+        views: Some(ants_tui::host::Views { settings: Some((ant.clone(), true)), ..Default::default() }),
+    }]);
+    let first = pane_value(&mut host, |event| {
+        matches!(event, ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(_, Ok(_))))
+    })
+    .await;
+    let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = first else { panic!("{first:?}") };
+    let ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(_, Ok(first))) = *event else {
+        panic!("wrong read")
+    };
+    assert_eq!(first.read.unwrap().settings.fields["model"], "gpt-5");
+    let op = ants_tui::settings::order(
+        &serde_json::from_value(serde_json::json!({"fields":{"model":"gpt-5"},"hidden":[]})).unwrap(),
+        None,
+        &["model = gpt-6".parse().unwrap()],
+    );
+    host.start(Request {
+        id: Uuid::now_v7(),
+        command: Command::Other(Action::Settings(ants_tui::settings::Ask::Set(ant.clone(), "m1".parse().unwrap(), op))),
+    });
+    let update = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let update = host.next().await;
+            if matches!(&update, Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(_, Ok(read))) if read.read.as_ref().is_some_and(|r| r.settings.fields["model"] == "gpt-6"))) {
+                break update;
+            }
+        }
+    }).await.unwrap();
+    assert!(matches!(update, Update::Read { .. }));
+    let mut ops = Vec::new();
+    while let Ok((line, body)) = received.try_recv() {
+        if line.starts_with("POST") && line.contains("/admin-orders") {
+            let order: ants_proto::AdminOrder = serde_json::from_slice(&body).unwrap();
+            ops.push(order.op);
+        }
+    }
+    server.abort();
+    assert_eq!(ops.len(), 3);
+    assert_eq!(ops[0], ants_proto::AdminOp::ReadSettings);
+    assert_eq!(ops[2], ants_proto::AdminOp::ReadSettings);
+}
+
+#[tokio::test]
+async fn inline_images_are_fetched_checked_encoded_and_redrawn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (device, token) = review_device();
+    let png = data_encoding::BASE64
+        .decode(b"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8DA8B+MgBgAHfAD/dPQfSYAAAAASUVORK5CYII=")
+        .unwrap();
+    let attachment = ants_tui::attachments::reference("shot.png", "image/png", &png).unwrap();
+    let message = ants_proto::Envelope::new(device.human.clone(), "dev-a".parse().unwrap(), "look");
+    let listed =
+        ants_client::attachments::listed(std::slice::from_ref(&attachment), |id| message.attachment_handle(id))
+            .remove(0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(bytes).unwrap();
+            let line = headers.lines().next().unwrap().to_owned();
+            let _ = send.send(line);
+            let (kind, body) = if headers.to_ascii_lowercase().contains("accept: application/octet-stream") {
+                ("application/octet-stream", png.clone())
+            } else {
+                ("application/json", serde_json::to_vec(&attachment).unwrap())
+            };
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    });
+    let api = HttpApi::new(&url).unwrap().with_device(token, device.key.clone());
+    let mut host = HttpHost::new(api, "colony".into(), device.human.clone())
+        .with_device(device)
+        .with_images(Some(ants_tui::images::Picker::halfblocks()));
+    host.connected = true;
+    host.events = Some(Box::new(Quiet));
+    let wanted = Wanted {
+        part: Part::Views,
+        opening: Opening(8),
+        views: Some(ants_tui::host::Views { images: vec![listed.clone()], ..Default::default() }),
+    };
+    host.watch(std::slice::from_ref(&wanted));
+    let update = pane_value(&mut host, |event| matches!(event, ants_tui::watched::ViewEvent::Image(..))).await;
+    let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update else { panic!("{update:?}") };
+    assert!(matches!(*event, ants_tui::watched::ViewEvent::Image(handle, Some(_)) if handle == listed.handle));
+    host.watch(&[wanted]);
+    assert!(host.images.iter().any(|image| image.handle == listed.handle));
+    host.start(Request { id: Uuid::now_v7(), command: Command::RedrawImages });
+    let update = pane_value(&mut host, |event| matches!(event, ants_tui::watched::ViewEvent::Image(..))).await;
+    let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update else { panic!("{update:?}") };
+    assert!(matches!(*event, ants_tui::watched::ViewEvent::Image(handle, Some(_)) if handle == listed.handle));
+    let mut calls = Vec::new();
+    while let Ok(line) = received.try_recv() {
+        if line.contains("/attachments/") {
+            calls.push(line);
+        }
+    }
+    server.abort();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(calls.iter().all(|line| line.contains(&format!("attachments/{}", listed.handle.id))), "{calls:?}");
+}
+
+struct ProbeQuiet;
+impl ants_client::api::Events for ProbeQuiet {
+    fn next(&mut self, wait: Option<Duration>) -> ants_client::api::Pending<'_, Result<ApiEvent, ApiError>> {
+        Box::pin(async move {
+            tokio::time::sleep(wait.unwrap_or(Duration::from_secs(1))).await;
+            Err(ApiError::TimedOut)
+        })
+    }
+}
+
+async fn probe_settings_drive(host: &mut HttpHost, seconds: u64) -> Vec<String> {
+    use ants_tui::settings::{Event, Sent};
+    use ants_tui::watched::ViewEvent;
+    let mut got = Vec::new();
+    let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    while let Ok(update) = tokio::time::timeout_at(end, host.next()).await {
+        let value = match update {
+            Update::Read { value, .. } => Some(value),
+            Update::Outcome { detail, .. } => detail,
+            _ => None,
+        };
+        if let Some(Read::Value(HostEvent::Viewed(view))) = value
+            && let ViewEvent::Settings(event) = *view
+        {
+            got.push(match event {
+                Event::Read(_, Ok(r)) => format!("read {:?} stale {:?}", r.read.map(|r| r.settings.fields), r.stale),
+                Event::Read(_, Err(e)) => format!("read failed {e}"),
+                Event::Listed(_, l) => format!("listed {:?}", l.map(|l| l.len())),
+                Event::Sent(_, Sent::Applied(_)) => "applied".into(),
+                Event::Sent(_, s) => format!("sent {s:?}"),
+            });
+        }
+    }
+    got
+}
+
+#[tokio::test]
+async fn probe633_an_applied_setting_is_read_again() {
+    use ants_tui::settings::Ask;
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let token = jwt_role(&account, &key, "alice", false, true, None);
+    let model = std::sync::Arc::new(std::sync::Mutex::new("gpt-5".to_owned()));
+    let read_model = std::sync::Arc::new(std::sync::Mutex::new("gpt-5".to_owned()));
+    let (url, mut received, server) = recording(move |line, body| {
+        let now = Utc::now();
+        if line.starts_with("POST") && line.contains("/admin-orders") {
+            let order: ants_proto::AdminOrder = serde_json::from_slice(body).unwrap();
+            let mut outcome = serde_json::json!({"id":order.id,"machine":order.machine,"ant":order.ant,"op":order.op,
+                "state":"applied","decided_at":now});
+            if order.op == ants_proto::AdminOp::ReadSettings {
+                *read_model.lock().unwrap() = model.lock().unwrap().clone();
+                outcome["result"] = serde_json::json!({"fields":{"model":*model.lock().unwrap()},"hidden":[]});
+            } else {
+                *model.lock().unwrap() = "gpt-6".into();
+            }
+            return Some(outcome);
+        }
+        if line.contains("/ants/dev-a/orders") {
+            return Some(serde_json::json!({"items":[{"id":Uuid::now_v7(),"machine":"m1","ant":"dev-a","op":ants_proto::AdminOp::ReadSettings,
+                "state":"applied","decided_at":now,"result":{"fields":{"model":*read_model.lock().unwrap()},"hidden":[]}}],"next_cursor":null}));
+        }
+        if line.contains("/ants/dev-a/settings") {
+            return Some(serde_json::json!({}));
+        }
+        if line.contains("/ants/dev-a") {
+            return Some(serde_json::json!({"ant":"dev-a","machine":"m1","instance":"i","harness":"copilot","capabilities":[],
+                "started_at":now,"heartbeat_at":now,"activity":"idle","handling":0,"harnesses":0,"version":"0.17.0",
+                "perms":ants_proto::PERMISSIONS_VERSION}));
+        }
+        None
+    })
+    .await;
+    let device = crate::remote::Device {
+        human: "alice".parse().unwrap(),
+        account: account.public_key(),
+        jwt: token.clone(),
+        key: nkeys::KeyPair::from_seed(&key.seed().unwrap()).unwrap(),
+        path: "x".into(),
+    };
+    let api = HttpApi::new(&url).unwrap().with_device(token, key);
+    let mut host = HttpHost::new(api, "colony".into(), "alice".parse().unwrap());
+    host.device = Some(device);
+    let ant: UserId = "dev-a".parse().unwrap();
+    let watch = |host: &mut HttpHost, read| {
+        host.watch(&[Wanted {
+            part: Part::Views,
+            opening: Opening(8),
+            views: Some(ants_tui::host::Views { settings: Some((ant.clone(), read)), ..Default::default() }),
+        }]);
+    };
+    let ops = |received: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>| {
+        let mut ops = Vec::new();
+        while let Ok((line, body)) = received.try_recv() {
+            if line.starts_with("POST") && line.contains("/admin-orders") {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                ops.push(v["op"].to_string());
+            }
+        }
+        ops
+    };
+    watch(&mut host, true);
+    host.connecting = None;
+    host.retry = None;
+    host.connected = true;
+    host.events = Some(Box::new(ProbeQuiet));
+    let opened = probe_settings_drive(&mut host, 1).await;
+    println!("PROBE opened: {opened:?} orders {:?}", ops(&mut received));
+    let op: ants_proto::AdminOp = ants_tui::settings::order(
+        &serde_json::from_value(serde_json::json!({"fields":{"model":"gpt-5"},"hidden":[]})).unwrap(),
+        None,
+        &["model = gpt-6".parse().unwrap()],
+    );
+    let set = Action::Settings(Ask::Set(ant.clone(), "m1".parse().unwrap(), op));
+    host.start(Request { id: Uuid::now_v7(), command: Command::Other(set) });
+    watch(&mut host, false);
+    println!("PROBE connected {}", host.connected);
+    let after = probe_settings_drive(&mut host, 11).await;
+    println!("PROBE after set: {after:?} orders {:?}", ops(&mut received));
+    host.start(Request { id: Uuid::now_v7(), command: Command::Other(Action::Settings(Ask::Read(ant.clone()))) });
+    let control = probe_settings_drive(&mut host, 1).await;
+    println!("PROBE control read: {control:?} orders {:?}", ops(&mut received));
+    assert!(control.iter().any(|e| e.contains("gpt-6")), "control");
+    server.abort();
+    assert!(after.iter().any(|e| e.contains("gpt-6")), "the pane keeps the old value: {after:?}");
+}
+
+#[tokio::test]
+async fn probe633_assistant_allow_reads_as_text_without_the_credential() {
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let token = jwt(&account, &key, "alice", false);
+    let rules = vec!["dev-a/execute:cargo test*".to_owned()];
+    let record =
+        ants_proto::PreAllow::new("alice".parse().unwrap(), "pa".parse().unwrap(), rules, Utc::now(), token.clone());
+    let (url, _received, server) = recording(move |line, _| {
+        if line.contains("/pre-allow") {
+            return Some(serde_json::to_value(&record).unwrap());
+        }
+        line.contains("/assistants/alice")
+            .then(|| serde_json::json!({"human":"alice","assistant":"pa","verified":true,"signer_revoked":false}))
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let device = crate::remote::Device {
+        human: "alice".parse().unwrap(),
+        account: account.public_key(),
+        jwt: token.clone(),
+        key,
+        path: "x".into(),
+    };
+    let mut model =
+        ants_tui::model::Model::new(live::State::new("alice".parse().unwrap(), Duration::from_secs(60)), "real".into());
+    model.follow_drafts();
+    model.ui.bar.focused = true;
+    model.ui.bar.set_text("/assistant allow");
+    let action = model.key(ants_tui::model::Key::Enter, Utc::now());
+    let Some(Action::Run(job, _)) = action else { panic!("no job: {action:?}") };
+    let done = exec_done(
+        command(
+            api,
+            "colony".into(),
+            "alice".parse().unwrap(),
+            Some(device),
+            Request { id: Uuid::now_v7(), command: Command::Run(job, String::new()) },
+        )
+        .await
+        .unwrap(),
+    );
+    server.abort();
+    println!(
+        "PROBE assistant line starts {:?} page {:?} credential {}",
+        done.line.chars().take(90).collect::<String>(),
+        done.page.is_some(),
+        done.line.contains(&token)
+    );
+    assert!(!done.line.contains(&token), "the status line shows the device's credential");
+    assert!(!done.line.starts_with('{'), "raw JSON");
+}
+
+fn exec_done(update: Update) -> exec::Done {
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("not finished")
+    };
+    outcome.result.unwrap()
+}
+
+#[tokio::test]
+async fn probe633_the_host_feeds_the_held_tree_and_image_views() {
+    use ants_tui::watched::ViewEvent;
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let token = jwt_role(&account, &key, "alice", false, true, None);
+    let order = ants_proto::AdminOrder::new(
+        "pa".parse().unwrap(),
+        "m1".parse().unwrap(),
+        "dev-a".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        token.clone(),
+    );
+    let held = order.clone();
+    let (url, mut received, server) = recording(move |line, _| {
+        if line.contains("/assistant/held") {
+            return Some(serde_json::json!({"orders":[held],"decisions":[]}));
+        }
+        if line.contains("/links") {
+            return Some(serde_json::json!([]));
+        }
+        if line.starts_with("GET") && line.contains("/confirmations") {
+            return None;
+        }
+        if line.starts_with("PUT") && line.contains("/confirmations") {
+            return Some(serde_json::json!({}));
+        }
+        line.starts_with("GET").then(|| serde_json::json!({"items":[],"next_cursor":null}))
+    })
+    .await;
+    let device = crate::remote::Device {
+        human: "alice".parse().unwrap(),
+        account: account.public_key(),
+        jwt: token.clone(),
+        key: nkeys::KeyPair::from_seed(&key.seed().unwrap()).unwrap(),
+        path: "x".into(),
+    };
+    let api = HttpApi::new(&url).unwrap().with_device(token, key);
+    let mut host = HttpHost::new(api, "colony".into(), "alice".parse().unwrap());
+    host.device = Some(device);
+    let thread = ThreadId::generate();
+    let image: ants_client::attachments::Listed = serde_json::from_value(serde_json::json!({
+        "id": Uuid::now_v7(), "name":"shot.png","size":3,"mime":"image/png","media_type":"image/png",
+        "sha256":"00".repeat(32),"digest":"00".repeat(32),"object":"o","handle":format!("dev-a.inbox.alice.{}", Uuid::now_v7())
+    })).map_err(|e| println!("PROBE image fixture: {e}")).ok().unwrap_or_else(|| panic!("fixture"));
+    host.watch(&[Wanted {
+        part: Part::Views,
+        opening: Opening(8),
+        views: Some(ants_tui::host::Views {
+            tree: Some((thread.clone(), vec![thread.clone()])),
+            images: vec![image],
+            ..Default::default()
+        }),
+    }]);
+    host.connecting = None;
+    host.retry = None;
+    host.connected = true;
+    host.events = Some(Box::new(ProbeQuiet));
+    host.start(Request {
+        id: Uuid::now_v7(),
+        command: Command::Other(Action::Answer(ants_tui::held::Answer {
+            held: ants_tui::held::Item::Order(Box::new(order)),
+            answer: ants_proto::ActAnswer::Confirm,
+        })),
+    });
+    let (mut views, mut outcomes) = (Vec::new(), Vec::new());
+    let end = tokio::time::Instant::now() + Duration::from_secs(17);
+    while let Ok(update) = tokio::time::timeout_at(end, host.next()).await {
+        match update {
+            Update::Read { value: Read::Value(HostEvent::Viewed(view)), .. } => views.push(match *view {
+                ViewEvent::Held(_) => "held",
+                ViewEvent::Tree(_) => "tree",
+                ViewEvent::Image(..) => "image",
+                ViewEvent::Credentials(_) => "credentials",
+                _ => "other",
+            }),
+            Update::Outcome { result, detail, .. } => outcomes.push((result.map(|_| ()), detail.is_some())),
+            _ => {}
+        }
+    }
+
+    let mut lines = Vec::new();
+    while let Ok((line, _)) = received.try_recv() {
+        lines.push(line);
+    }
+    println!("PROBE views {views:?}\nPROBE answer {outcomes:?}\nPROBE requests {lines:#?}");
+    server.abort();
+    assert!(views.contains(&"credentials"), "control");
+    assert!(outcomes.iter().any(|(result, detail)| result.is_ok() && *detail), "{outcomes:?}");
+    for want in ["held", "tree", "image"] {
+        assert!(views.contains(&want), "never fed: {want}; {views:?}");
+    }
+}
+
+async fn held_tree_updates(
+    host: &mut HttpHost,
+    model: &mut ants_tui::model::Model,
+    root: &ThreadId,
+    linked: &ThreadId,
+    ant: &UserId,
+    request: &ants_proto::ApprovalRequest,
+) -> (bool, bool) {
+    use ants_tui::watched::ViewEvent;
+    let mut seen = (false, false);
+    for _ in 0..8 {
+        let update = tokio::time::timeout(Duration::from_secs(3), host.next()).await.unwrap();
+        match update {
+            Update::Read { value: Read::Value(HostEvent::Feed(event)), .. } => {
+                model.take(*event, Utc::now());
+            }
+            Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } => {
+                if let ViewEvent::Tree(ants_tui::tree::Event::Read(got, Some(links), Some(spend))) = event.as_ref() {
+                    assert_eq!(got, root);
+                    assert_eq!(links[0].on, Some(linked.clone()));
+                    assert_eq!(&spend[0].thread, linked);
+                    assert_eq!(spend[0].spent.tokens, 10);
+                    seen.1 = true;
+                }
+                if matches!(event.as_ref(), ViewEvent::Held(_)) {
+                    seen.0 = true;
+                }
+                model.view_event(*event, Utc::now());
+            }
+            _ => {}
+        }
+        if seen == (true, true) && model.data.live.held.contains_key(&(ant.clone(), request.id)) {
+            break;
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn held_decisions_tree_links_and_spend_reach_the_model_and_answers_refresh() {
+    use ants_tui::watched::ViewEvent;
+    let account = nkeys::KeyPair::new_account();
+    let key = nkeys::KeyPair::new_user();
+    let token = jwt_role(&account, &key, "alice", false, true, None);
+    let human: UserId = "alice".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let assistant: UserId = "pa".parse().unwrap();
+    let root = ThreadId::generate();
+    let linked = ThreadId::generate();
+    let mut request = ants_proto::ApprovalRequest::new(
+        ant.clone(),
+        root.clone(),
+        ants_proto::ToolCall::default(),
+        vec![],
+        Duration::from_secs(60),
+    );
+    request.human = Some(human.clone());
+    let decision = ants_proto::api::AssistantDecision {
+        assistant: assistant.clone(),
+        act: ants_proto::Act::Decision {
+            ant: ant.clone(),
+            request_id: request.id,
+            verdict: ants_proto::Verdict::AllowOnce,
+        },
+        request: request.clone(),
+        sent_at: Utc::now(),
+    };
+    let held = serde_json::json!({"orders": [], "decisions": [decision]});
+    let reports = serde_json::json!({"items":[{"ant":ant,"thread":linked,"spent":{"tokens":10,"cost":0.5},"total":{"tokens":20,"cost":1.0}}],"next_cursor":null});
+    let links = serde_json::json!([{"from":human,"to":ant,"on":linked}]);
+    let (url, mut received, server) = recording(move |line, _| {
+        if line.contains("/assistant/held") {
+            Some(held.clone())
+        } else if line.contains("/links") {
+            Some(links.clone())
+        } else if line.contains("/spend") {
+            Some(reports.clone())
+        } else if line.starts_with("GET") && line.contains("/confirmations") {
+            None
+        } else {
+            Some(serde_json::json!({}))
+        }
+    })
+    .await;
+    let device = crate::remote::Device {
+        human: human.clone(),
+        account: account.public_key(),
+        jwt: token.clone(),
+        key: nkeys::KeyPair::from_seed(&key.seed().unwrap()).unwrap(),
+        path: "x".into(),
+    };
+    let api = HttpApi::new(&url).unwrap().with_device(token, key);
+    let mut host = HttpHost::new(api, "colony".into(), human.clone()).with_device(device);
+    host.connected = true;
+    host.events = Some(Box::new(ProbeQuiet));
+    host.opening.insert(Part::Views, Opening(2));
+    host.opening.insert(Part::Feed, Opening(3));
+    host.held(Opening(2));
+    host.tree(Opening(2), root.clone(), vec![root.clone()]);
+    let mut model = ants_tui::model::Model::new(live::State::new(human, Duration::from_secs(60)), "test".into());
+    assert_eq!(held_tree_updates(&mut host, &mut model, &root, &linked, &ant, &request).await, (true, true));
+    assert_eq!(model.data.live.held[&(ant.clone(), request.id)][0].assistant, assistant);
+    assert!(ants_tui::held::items(&model.data).iter().any(|item| item.id() == request.id));
+    let answer = ants_tui::held::Answer {
+        held: ants_tui::held::Item::Decision(Box::new(ants_tui::held::Decision {
+            request: request.clone(),
+            act: model.data.live.held[&(ant.clone(), request.id)][0].clone(),
+        })),
+        answer: ants_proto::ActAnswer::Deny,
+    };
+    host.start(Request { id: Uuid::now_v7(), command: Command::Other(Action::Answer(answer.clone())) });
+    let mut done = false;
+    for _ in 0..8 {
+        let update = tokio::time::timeout(Duration::from_secs(3), host.next()).await.unwrap();
+        if let Update::Outcome { detail: Some(Read::Value(HostEvent::Viewed(event))), .. } = update
+            && let ViewEvent::Held(ants_tui::held::Event::Done(got, result)) = *event
+        {
+            assert_eq!(*got, answer);
+            assert!(result.unwrap().starts_with("denied"));
+            done = true;
+            break;
+        }
+    }
+    assert!(done);
+    assert!(host.held.is_some_and(|next| next <= Instant::now()));
+    let calls: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).map(|(line, _)| line).collect();
+    assert!(calls.iter().any(|line| line.contains(&format!("spend?thread={linked}"))), "{calls:?}");
+    assert!(calls.iter().any(|line| line.starts_with("PUT") && line.contains("/confirmations")), "{calls:?}");
+    server.abort();
+}
+
+fn probe633_take(model: &mut ants_tui::model::Model, update: Update) {
+    let Update::Outcome { detail, .. } = update else { panic!("{update:?}") };
+    match detail {
+        Some(Read::Value(HostEvent::Viewed(event))) => drop(model.view_event(*event, Utc::now())),
+        Some(Read::Value(HostEvent::Feed(event))) => drop(model.take(*event, Utc::now())),
+        Some(other) => panic!("{other:?}"),
+        None => {}
+    }
+}
+
+#[tokio::test]
+async fn probe633_a_second_request_can_be_answered_after_the_first() {
+    let (device, _) = review_device();
+    let (url, mut received, server) =
+        recording(move |line, _| line.contains("/decision").then(|| serde_json::json!({}))).await;
+    let api = HttpApi::new(&url).unwrap();
+    let ask = |title: &str| {
+        ants_proto::ApprovalRequest::new(
+            "dev-a".parse().unwrap(),
+            ThreadId::generate(),
+            ants_proto::ToolCall { kind: "execute".into(), title: title.into(), ..Default::default() },
+            vec![ants_proto::Verdict::AllowOnce, ants_proto::Verdict::Reject],
+            Duration::from_secs(3600),
+        )
+    };
+    let (first, second) = (ask("cargo test"), ask("git push"));
+    let mut model =
+        ants_tui::model::Model::new(live::State::new(device.human.clone(), Duration::from_secs(60)), "real".into());
+    let now = Utc::now();
+    model.take(live::Event::Approval(ants_tui::tools::Update::Pending(first.clone())), now);
+    let decide =
+        |model: &mut ants_tui::model::Model| (0..3).find_map(|_| model.key(ants_tui::model::Key::Char('a'), now));
+    let Some(action @ Action::Decide(..)) = decide(&mut model) else { panic!("the first is not decided") };
+    let update = command(
+        api,
+        "colony".into(),
+        device.human.clone(),
+        Some(device),
+        Request { id: Uuid::now_v7(), command: Command::Other(action) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&update, Update::Outcome { result: Ok(_), .. }), "{update:?}");
+    assert!(received.try_recv().unwrap().0.contains("/decision"));
+    probe633_take(&mut model, update);
+    model.take(live::Event::Approval(ants_tui::tools::Update::Resolved(first, ants_tui::tools::State::Expired)), now);
+    server.abort();
+    model.take(live::Event::Approval(ants_tui::tools::Update::Pending(second)), now);
+    let again = decide(&mut model);
+    assert!(
+        matches!(again, Some(Action::Decide(..))),
+        "second: {again:?}, still storing: {:?}",
+        model.asking().map(|asking| asking.storing)
+    );
+}
+
+#[tokio::test]
+async fn probe633_a_disconnected_refusal_ends_every_pending_state() {
+    let order = ants_proto::AdminOrder::new(
+        "pa".parse().unwrap(),
+        "m1".parse().unwrap(),
+        "dev-a".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        "x",
+    );
+    let actions = [
+        (
+            "held answer",
+            Action::Answer(ants_tui::held::Answer {
+                held: ants_tui::held::Item::Order(Box::new(order)),
+                answer: ants_proto::ActAnswer::Confirm,
+            }),
+        ),
+        (
+            "credentials",
+            Action::Credentials(ants_tui::credentials::Order::Approve("dev-a".parse().unwrap(), "k".into())),
+        ),
+        (
+            "settings",
+            Action::Settings(ants_tui::settings::Ask::Set(
+                "dev-a".parse().unwrap(),
+                "m1".parse().unwrap(),
+                ants_proto::AdminOp::Pause,
+            )),
+        ),
+        ("tldr", Action::Summarise(ants_tui::catchup::Ask::Tldr { thread: ThreadId::generate(), ahead: false })),
+        ("digest", Action::Summarise(ants_tui::catchup::Ask::Digest(Utc::now()))),
+        ("search", Action::Search(ants_tui::search_filter::Search::default())),
+        ("allow all", Action::AllowAll(Vec::new())),
+    ];
+    for (name, action) in actions {
+        let mut host =
+            HttpHost::new(HttpApi::new("http://127.0.0.1:1").unwrap(), "colony".into(), "alice".parse().unwrap());
+        host.start(Request { id: Uuid::now_v7(), command: Command::Other(action) });
+        let update = host.jobs.next().await.unwrap();
+        let Update::Outcome { result: Err(why), detail, .. } = update else { panic!("{update:?}") };
+        assert!(why.contains("disconnected"), "{why}");
+        assert!(detail.is_some(), "{name}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn decision_failures_and_batch_outcomes_always_reach_the_model() {
+    let (device, _) = review_device();
+    let request = || {
+        ants_proto::ApprovalRequest::new(
+            "dev-a".parse().unwrap(),
+            ThreadId::generate(),
+            ants_proto::ToolCall { kind: "execute".into(), title: "cargo test".into(), ..Default::default() },
+            vec![ants_proto::Verdict::AllowOnce, ants_proto::Verdict::Reject],
+            Duration::from_secs(3600),
+        )
+    };
+    let first = request();
+    let second = request();
+    let failed_id = first.id.to_string();
+    let (url, _, _, server) = recording_statuses(move |line, _| {
+        line.contains("/decision").then(|| {
+            if line.contains(&failed_id) {
+                (503, serde_json::json!({"error": "down"}))
+            } else {
+                (200, serde_json::json!({}))
+            }
+        })
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let mut model =
+        ants_tui::model::Model::new(live::State::new(device.human.clone(), Duration::from_secs(60)), "real".into());
+    let now = Utc::now();
+    model.take(live::Event::Approval(ants_tui::tools::Update::Pending(first.clone())), now);
+    let action = model.key(ants_tui::model::Key::Char('a'), now).unwrap();
+    let run = |api, action| {
+        command(
+            api,
+            "colony".into(),
+            device.human.clone(),
+            Some(device.clone()),
+            Request { id: Uuid::now_v7(), command: Command::Other(action) },
+        )
+    };
+    let failed = run(api.clone(), action).await.unwrap();
+    let Update::Outcome { result: Err(_), detail: Some(Read::Value(HostEvent::Feed(event))), .. } = &failed else {
+        panic!("{failed:?}");
+    };
+    assert!(matches!(**event, live::Event::Decided(Err(_))));
+    probe633_take(&mut model, failed);
+    assert!(model.asking().is_none());
+    model.take(live::Event::Approval(ants_tui::tools::Update::Pending(second.clone())), now);
+    model.key(ants_tui::model::Key::Down, now);
+    assert!(
+        matches!(model.key(ants_tui::model::Key::Char('a'), now), Some(Action::Decide(approval, _)) if approval.id == second.id)
+    );
+    let failed = run(api.clone(), Action::AllowAll(vec![first.clone()])).await.unwrap();
+    assert!(matches!(failed, Update::Outcome { result: Err(_), detail: Some(Read::Value(HostEvent::Feed(_))), .. }));
+    let stored = run(api, Action::AllowAll(vec![first, second])).await.unwrap();
+    let Update::Outcome { result: Ok(_), detail: Some(Read::Value(HostEvent::Feed(event))), .. } = stored else {
+        panic!("{stored:?}")
+    };
+    assert!(
+        matches!(*event, live::Event::Decided(Ok(line)) if line.contains("allowed once 1 of 2") && line.contains("1 failed"))
+    );
+    server.abort();
 }

@@ -56,7 +56,7 @@ impl Io {
         };
         let dir = match &holder {
             Holder::Here(dir) => Some(dir.clone()),
-            Holder::Elsewhere(_) => None,
+            Holder::Elsewhere(_) | Holder::Remote => None,
         };
         let every = tokio::time::interval(GATHER_EVERY);
         let io = Self {
@@ -181,6 +181,9 @@ impl Io {
                     renewed.finding.holder(),
                     renewed.previous
                 )
+            }
+            Order::Device(_, _) | Order::Fresh(_, _, _) => {
+                anyhow::bail!("device registrations are answered by the independent HTTP chat")
             }
         })
     }

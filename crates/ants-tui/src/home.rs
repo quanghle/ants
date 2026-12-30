@@ -204,6 +204,11 @@ impl Default for Page {
 }
 
 impl Page {
+    /// Follow the next waiting item when the selected request settles and no key moved the selection.
+    pub fn settled(&self, request: &ApprovalRequest) {
+        self.selected.release_top(&Id::Request(request.ant.clone(), request.id));
+    }
+
     pub fn mouse_question(&mut self, question: Uuid, at: usize, data: &Data, now: DateTime<Utc>) -> bool {
         if self.card(data, now).is_none() {
             self.key(Key::Enter, data, now);

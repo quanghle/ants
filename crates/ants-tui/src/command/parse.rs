@@ -331,10 +331,10 @@ fn channel(args: &str) -> Result<Slash, Option<String>> {
     Ok(Slash::Channel { channel, manage })
 }
 
-/// What `/assistant`'s `args` ask, read as `ants assistant enable|show|disable|set|clear|allow` reads its words, or
+/// What `/assistant`'s `args` ask, read as `ants assistant` reads its words, or
 /// why not: None for its usage.
 fn assistant(args: &str) -> Result<AssistantCommand, Option<String>> {
-    if !matches!(first_word(args).0, "enable" | "show" | "disable" | "set" | "clear" | "allow") {
+    if !matches!(first_word(args).0, "enable" | "show" | "disable" | "set" | "clear" | "allow" | "confirm") {
         return Err(None);
     }
     subcommand("/assistant", args)
@@ -593,6 +593,7 @@ pub(super) mod tests {
             "HARNESS" => "claude",
             "MODEL" => "gpt-5",
             "HUMAN" => "@bob",
+            "ACT" => "dev-a/019a",
             "RULE..." => "'dev-a/execute:cargo test*' '*/read:/work/*'",
             "RULE" => "optional",
             "TASK" => "sq-1rm",

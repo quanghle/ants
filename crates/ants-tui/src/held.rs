@@ -37,7 +37,7 @@ pub enum Item {
 impl Eq for Item {}
 
 impl Item {
-    fn id(&self) -> Uuid {
+    pub fn id(&self) -> Uuid {
         match self {
             Self::Order(order) => order.id,
             Self::Decision(decision) => decision.request.id,
@@ -45,7 +45,7 @@ impl Item {
     }
 
     /// The assistant that sent it.
-    fn assistant(&self) -> &UserId {
+    pub fn assistant(&self) -> &UserId {
         match self {
             Self::Order(order) => &order.admin,
             Self::Decision(decision) => &decision.act.assistant,
@@ -59,7 +59,7 @@ impl Item {
         }
     }
 
-    fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> DateTime<Utc> {
         match self {
             Self::Order(order) => order.sent_at + ORDER_HOLD,
             Self::Decision(decision) => decision.request.expires_at,
@@ -76,10 +76,17 @@ impl Item {
     }
 
     /// As the command line names it: `MACHINE/ANT/ID` for an order, `ANT/ID` for a decision.
-    fn qualified(&self) -> String {
+    pub fn qualified(&self) -> String {
         match self {
             Self::Order(o) => Act::Order { machine: o.machine.clone(), ant: o.ant.clone(), id: o.id }.qualified(),
             Self::Decision(decision) => tools::qualified(&decision.request),
+        }
+    }
+
+    pub fn act(&self) -> Act {
+        match self {
+            Self::Order(order) => Act::Order { machine: order.machine.clone(), ant: order.ant.clone(), id: order.id },
+            Self::Decision(decision) => decision.act.act(&decision.request),
         }
     }
 
@@ -115,14 +122,55 @@ impl Item {
 pub fn items(data: &Data) -> Vec<Item> {
     let me = data.me();
     let mut items: Vec<Item> = data.held.orders.iter().map(|order| Item::Order(Box::new(order.clone()))).collect();
+    items.extend(data.held.decisions.iter().filter_map(|decision| {
+        let Act::Decision { verdict, .. } = decision.act else { return None };
+        Some(Item::Decision(Box::new(Decision {
+            request: decision.request.clone(),
+            act: HeldAct {
+                human: me.clone(),
+                assistant: decision.assistant.clone(),
+                verdict,
+                sent_at: decision.sent_at,
+            },
+        })))
+    }));
     for request in &data.live.approvals {
         let acts = data.live.held.get(&(request.ant.clone(), request.id)).into_iter().flatten();
-        for act in acts.filter(|act| act.human == *me) {
-            items.push(Item::Decision(Box::new(Decision { request: request.clone(), act: act.clone() })));
-        }
+        let more = acts
+            .filter(|act| {
+                act.human == *me
+                    && !items
+                        .iter()
+                        .any(|item| matches!(item, Item::Decision(d) if d.request.id == request.id && &d.act == *act))
+            })
+            .map(|act| Item::Decision(Box::new(Decision { request: request.clone(), act: act.clone() })))
+            .collect::<Vec<_>>();
+        items.extend(more);
     }
     items.sort_by_key(Item::sent_at);
     items
+}
+
+/// What assistants decided on `request`: live updates plus the service's snapshot for the human.
+pub fn acts(data: &Data, request: &ApprovalRequest) -> Vec<HeldAct> {
+    let mut acts = data.live.held.get(&(request.ant.clone(), request.id)).cloned().unwrap_or_default();
+    for decision in &data.held.decisions {
+        if decision.request.ant == request.ant
+            && decision.request.id == request.id
+            && let Act::Decision { verdict, .. } = decision.act
+        {
+            let act = HeldAct {
+                human: data.me().clone(),
+                assistant: decision.assistant.clone(),
+                verdict,
+                sent_at: decision.sent_at,
+            };
+            if !acts.contains(&act) {
+                acts.push(act);
+            }
+        }
+    }
+    acts
 }
 
 /// What waits for an answer, as home's line counts it; None when nothing does.
@@ -180,6 +228,8 @@ fn left(expires: DateTime<Utc>, now: DateTime<Utc>) -> String {
 pub struct Held {
     /// Oldest first.
     pub orders: Vec<AdminOrder>,
+    /// The service's latest snapshot of held decisions, separate from live approval updates.
+    decisions: Vec<ants_proto::api::AssistantDecision>,
     /// When the orders were last gathered, or why that failed.
     pub read: Option<Result<DateTime<Utc>, String>>,
     /// The answer being recorded.
@@ -202,6 +252,11 @@ impl Held {
 
     pub fn take(&mut self, event: Event, now: DateTime<Utc>) -> Option<Result<String, String>> {
         match event {
+            Event::Gathered(Ok(held)) => {
+                self.decisions = held.decisions;
+                self.take(Event::Read(Ok(held.orders)), now)
+            }
+            Event::Gathered(Err(error)) => self.take(Event::Read(Err(error)), now),
             Event::Read(Ok(orders)) => {
                 self.answered.retain(|a| match &a.held {
                     Item::Order(order) => orders.iter().any(|o| o.id == order.id),
@@ -338,6 +393,7 @@ impl Page {
 /// What a gathering or an answer brought.
 pub enum Event {
     Read(Result<Vec<AdminOrder>, String>),
+    Gathered(Result<ants_proto::api::AssistantHeld, String>),
     /// What recording the answer did, or why it failed.
     Done(Box<Answer>, Result<String, String>),
 }

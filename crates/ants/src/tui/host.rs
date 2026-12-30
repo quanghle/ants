@@ -16,18 +16,26 @@ use ants_tui::host::{
 use ants_tui::{exec, live, model::Action};
 use anyhow::{Context, Result};
 use chrono::Utc;
-use futures::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use serde::de::DeserializeOwned;
 
 use crate::http::HttpApi;
 use crate::remote::{path, request};
 
+mod approvals;
 mod work;
 
 const POLL: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_secs(1);
 
 type OpenedEvent = (Event, Option<String>, Option<String>);
+type ApprovalKey = (UserId, Uuid);
+type ConsentRecords = (Option<UserId>, Option<ants_proto::Confirmations>, Option<ants_proto::PreAllow>);
+
+enum ApprovalJob {
+    History(Uuid, Result<Vec<(u64, ants_proto::api::Message)>>),
+    Consent(ApprovalKey, ants_tui::tools::HeldAct, Box<Result<ConsentRecords>>),
+}
 
 pub(super) struct HttpHost {
     api: HttpApi,
@@ -41,6 +49,7 @@ pub(super) struct HttpHost {
     connecting: Option<LocalBoxFuture<'static, Result<Box<dyn Events>, ApiError>>>,
     event: Option<LocalBoxFuture<'static, OpenedEvent>>,
     device: Option<crate::remote::Device>,
+    forge: Option<String>,
     cursor: Option<String>,
     connected: bool,
     down: Option<chrono::DateTime<Utc>>,
@@ -57,7 +66,10 @@ pub(super) struct HttpHost {
     humans: Option<ants_proto::Humans>,
     identities: ants_tui::avatars::Identities,
     presence: HashMap<(UserId, ants_proto::DeviceId, ants_proto::Following), Instant>,
-    approvals: HashMap<Uuid, ants_proto::ApprovalRequest>,
+    approvals: approvals::Approvals,
+    approval_history: Option<Uuid>,
+    approval_jobs: FuturesUnordered<LocalBoxFuture<'static, ApprovalJob>>,
+    consent_next: HashMap<(ApprovalKey, UserId), Instant>,
     cards: Vec<ThreadId>,
     ant: Option<UserId>,
     ant_next: Option<Instant>,
@@ -65,6 +77,19 @@ pub(super) struct HttpHost {
     mcp: Option<(UserId, u32)>,
     mcp_sign: Option<(UserId, u32)>,
     settings: Option<UserId>,
+    settings_orders: Option<Instant>,
+    open: Option<ThreadId>,
+    open_read: Option<Instant>,
+    tree: Option<(ThreadId, Vec<ThreadId>)>,
+    tree_next: Option<Instant>,
+    held: Option<Instant>,
+    held_in_flight: bool,
+    held_decisions: HashMap<(UserId, Uuid), ants_proto::ApprovalRequest>,
+    picker: Option<ants_tui::images::Picker>,
+    images: Vec<ants_client::attachments::Listed>,
+    asked_images: HashSet<ants_proto::AttachmentHandle>,
+    credentials: Option<Instant>,
+    registrations: HashMap<String, chrono::DateTime<Utc>>,
     board_read: Option<Instant>,
     board_in_flight: bool,
     board_pending: bool,
@@ -95,6 +120,7 @@ impl HttpHost {
             connecting: None,
             event: None,
             device: None,
+            forge: None,
             cursor: None,
             connected: false,
             down: None,
@@ -110,7 +136,10 @@ impl HttpHost {
             humans: None,
             identities: Default::default(),
             presence: HashMap::new(),
-            approvals: HashMap::new(),
+            approvals: approvals::Approvals::default(),
+            approval_history: None,
+            approval_jobs: FuturesUnordered::new(),
+            consent_next: HashMap::new(),
             cards: Vec::new(),
             ant: None,
             ant_next: None,
@@ -118,6 +147,19 @@ impl HttpHost {
             mcp: None,
             mcp_sign: None,
             settings: None,
+            settings_orders: None,
+            open: None,
+            open_read: None,
+            tree: None,
+            tree_next: None,
+            held: None,
+            held_in_flight: false,
+            held_decisions: HashMap::new(),
+            picker: Some(ants_tui::images::Picker::halfblocks()),
+            images: Vec::new(),
+            asked_images: HashSet::new(),
+            credentials: None,
+            registrations: HashMap::new(),
             board_read: None,
             board_in_flight: false,
             board_pending: false,
@@ -138,6 +180,16 @@ impl HttpHost {
 
     pub(super) fn with_device(mut self, device: crate::remote::Device) -> Self {
         self.device = Some(device);
+        self
+    }
+
+    pub(super) fn with_forge(mut self, forge: Option<String>) -> Self {
+        self.forge = forge;
+        self
+    }
+
+    pub(super) fn with_images(mut self, picker: Option<ants_tui::images::Picker>) -> Self {
+        self.picker = picker;
         self
     }
 
@@ -220,6 +272,124 @@ impl HttpHost {
     fn read(&mut self, part: Part, value: HostEvent) {
         if let Some(opening) = self.opening.get(&part).copied() {
             self.ready.push_back(Update::Read { part, opening, value: Read::Value(value) });
+        }
+    }
+
+    fn approval_updates(&mut self, updates: Vec<ants_tui::tools::Update>) {
+        for update in updates {
+            self.read(Part::Feed, HostEvent::Feed(Box::new(live::Event::Approval(update))));
+        }
+    }
+
+    fn approval_history(&mut self) {
+        if !self.opening.contains_key(&Part::Feed) {
+            return;
+        }
+        let (api, base, token) = (self.api.clone(), self.base.clone(), Uuid::now_v7());
+        self.approval_history = Some(token);
+        self.approval_jobs.push(Box::pin(async move {
+            let result = async {
+                let mut rows = page_items::<ants_proto::api::SequencedMessage>(
+                    &api,
+                    &base,
+                    "messages/search?type=approval,decision&since=0&limit=1000",
+                )
+                .await?
+                .into_iter()
+                .map(|row| (row.seq, row.message))
+                .collect::<Vec<_>>();
+                rows.sort_by_key(|(seq, _)| *seq);
+                Ok(rows)
+            }
+            .await;
+            ApprovalJob::History(token, result)
+        }));
+    }
+
+    fn check_consents(&mut self) {
+        if !self.connected {
+            return;
+        }
+        let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
+        let now = Instant::now();
+        let assistants = self.approvals.assistants();
+        self.consent_next
+            .retain(|(key, assistant), _| assistants.iter().any(|(of, act)| of == key && &act.assistant == assistant));
+        for (key, act) in assistants {
+            let consent_key = (key.clone(), act.assistant.clone());
+            if self.consent_next.get(&consent_key).is_some_and(|next| *next > now) {
+                continue;
+            }
+            self.consent_next.insert(consent_key, now + Duration::from_secs(15));
+            let (api, base, human) = (api.clone(), base.clone(), human.clone());
+            self.approval_jobs.push(Box::pin(async move {
+                let result = async {
+                    let root = format!("humans/{human}/assistant");
+                    let standing =
+                        optional::<ants_proto::api::AssistantStanding>(&api, &base, &format!("assistants/{human}"))
+                            .await?
+                            .filter(|standing| standing.verified && !standing.signer_revoked)
+                            .and_then(|standing| standing.assistant);
+                    let confirmations =
+                        optional::<ants_proto::Confirmations>(&api, &base, &format!("{root}/confirmations")).await?;
+                    if let Some(record) = &confirmations {
+                        record.verify(&ants_proto::confirmations_key(&human), &base, Utc::now())?;
+                    }
+                    let pre_allow = optional::<ants_proto::PreAllow>(&api, &base, &format!("{root}/pre-allow")).await?;
+                    if let Some(record) = &pre_allow {
+                        record.verify(&ants_proto::pre_allow_key(&human), &base, Utc::now())?;
+                    }
+                    Ok((standing, confirmations, pre_allow))
+                }
+                .await;
+                ApprovalJob::Consent(key, act, Box::new(result))
+            }));
+        }
+    }
+
+    fn approval_job(&mut self, job: ApprovalJob) {
+        match job {
+            ApprovalJob::History(token, result) if self.approval_history == Some(token) => match result {
+                Ok(rows) => {
+                    for (_, message) in rows {
+                        let updates = self.approval_message(message);
+                        self.approval_updates(updates);
+                    }
+                    self.check_consents();
+                }
+                Err(error) => {
+                    self.read(Part::Feed, HostEvent::Log(format!("reading pending tool requests: {error:#}")));
+                }
+            },
+            ApprovalJob::History(_, _) => {}
+            ApprovalJob::Consent(key, act, result) => match *result {
+                Ok((standing, confirmations, pre_allow)) => {
+                    let updates = self.approvals.consent(
+                        &key,
+                        &act,
+                        standing.as_ref(),
+                        confirmations.as_ref(),
+                        pre_allow.as_ref(),
+                    );
+                    self.approval_updates(updates);
+                }
+                Err(error) => self.read(Part::Feed, HostEvent::Log(format!("reading assistant consent: {error:#}"))),
+            },
+        }
+    }
+
+    fn approval_message(&mut self, message: ants_proto::api::Message) -> Vec<ants_tui::tools::Update> {
+        match message {
+            ants_proto::api::Message::ApprovalRequest(request) => {
+                let mut updates = self.approvals.request(request, &self.human, Utc::now());
+                updates.extend(self.approvals.colony(&self.colony));
+                updates
+            }
+            ants_proto::api::Message::ApprovalDecision(decision) => self.approvals.decision(decision),
+            ants_proto::api::Message::Envelope(envelope) => {
+                self.approvals.envelope(*envelope, &self.human, &self.colony)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -319,6 +489,7 @@ impl HttpHost {
 
     fn directory_reads(&mut self, opening: Opening) {
         self.directory(opening);
+        self.credentials(opening);
         let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
         self.jobs.push(Box::pin(async move {
             let teams = get::<ants_proto::TeamDirectory>(&api, &base, "teams").await.map(Some);
@@ -381,6 +552,214 @@ impl HttpHost {
             }
         }));
         self.moves(opening, ant);
+    }
+
+    fn credentials(&mut self, opening: Opening) {
+        let (api, base) = (self.api.clone(), self.base.clone());
+        let known = self.registrations.clone();
+        self.jobs.push(Box::pin(async move {
+            let result: anyhow::Result<Vec<_>> = async {
+                let items =
+                    page_items::<ants_proto::api::RegistrationPending>(&api, &base, "registrations?limit=1000").await?;
+                let now = Utc::now();
+                Ok(items
+                    .into_iter()
+                    .map(|item| {
+                        let at = known.get(&item.id).copied().unwrap_or(now);
+                        (item.id.clone(), at, item)
+                    })
+                    .collect::<Vec<_>>())
+            }
+            .await;
+            let event = match result {
+                Ok(items) => ants_tui::credentials::Event::Heard(Ok(items
+                    .into_iter()
+                    .map(|(_, at, item)| ants_tui::credentials::Asked::Device(item, at))
+                    .collect())),
+                Err(error) => ants_tui::credentials::Event::Heard(Err(format!("{error:#}"))),
+            };
+            viewed(Part::Views, opening, ants_tui::watched::ViewEvent::Credentials(event))
+        }));
+    }
+
+    fn held(&mut self, opening: Opening) {
+        if self.held_in_flight {
+            return;
+        }
+        self.held_in_flight = true;
+        let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
+        let previous = self.held_decisions.clone();
+        self.jobs.push(Box::pin(async move {
+            let result =
+                get::<ants_proto::api::AssistantHeld>(&api, &base, &format!("humans/{human}/assistant/held")).await;
+            let mut updates = Vec::new();
+            let event = match result {
+                Ok(held) => {
+                    let mut grouped = HashMap::<(UserId, Uuid), (ants_proto::ApprovalRequest, Vec<_>)>::new();
+                    for decision in &held.decisions {
+                        let act = match decision.act {
+                            ants_proto::Act::Decision { verdict, .. } => ants_tui::tools::HeldAct {
+                                human: human.clone(),
+                                assistant: decision.assistant.clone(),
+                                verdict,
+                                sent_at: decision.sent_at,
+                            },
+                            ants_proto::Act::Order { .. } => continue,
+                        };
+                        grouped
+                            .entry((decision.request.ant.clone(), decision.request.id))
+                            .or_insert_with(|| (decision.request.clone(), Vec::new()))
+                            .1
+                            .push(act);
+                    }
+                    for (key, (request, acts)) in &grouped {
+                        if !previous.contains_key(key) {
+                            updates.push(ants_tui::tools::Update::Pending(request.clone()));
+                        }
+                        updates.push(ants_tui::tools::Update::Held(request.clone(), acts.clone()));
+                    }
+                    for (key, request) in previous {
+                        if !grouped.contains_key(&key) {
+                            updates.push(ants_tui::tools::Update::Held(request, Vec::new()));
+                        }
+                    }
+                    Ok(held)
+                }
+                Err(error) => Err(format!("{error:#}")),
+            };
+            viewed(Part::Views, opening, ants_tui::watched::ViewEvent::HeldBatch(updates, event))
+        }));
+    }
+
+    fn about(&mut self, opening: Opening, thread: ThreadId) {
+        let (api, base, human) = (self.api.clone(), self.base.clone(), self.human.clone());
+        self.jobs.push(Box::pin(async move {
+            let about = async {
+                let marks =
+                    get::<ants_proto::ThreadMarks>(&api, &base, &format!("thread-states/{human}/marks")).await?;
+                let done = optional::<ants_proto::ThreadDone>(
+                    &api,
+                    &base,
+                    &format!("thread-states/{human}/done?thread={thread}"),
+                )
+                .await?;
+                let prefs = optional::<ants_proto::NotifyPrefs>(&api, &base, &format!("notifications/{human}"))
+                    .await?
+                    .unwrap_or_default();
+                let spend =
+                    page_items::<ants_proto::api::ThreadSpendReport>(&api, &base, &format!("spend?thread={thread}"))
+                        .await
+                        .inspect_err(|e| tracing::debug!(%thread, "reading the thread spend: {e:#}"))
+                        .ok()
+                        .map(|items| {
+                            items
+                                .into_iter()
+                                .map(|item| ants_tui::spend::ThreadReport {
+                                    ant: item.ant,
+                                    thread: item.thread,
+                                    spent: item.spent,
+                                    total: item.total,
+                                    caps: None,
+                                })
+                                .collect()
+                        });
+                Ok(ants_tui::acts::About { marks, muted: prefs.muted.get(&thread).copied(), done, spend })
+            }
+            .await;
+            viewed(
+                Part::Views,
+                opening,
+                ants_tui::watched::ViewEvent::Acted(ants_tui::acts::Acted::About(thread, about)),
+            )
+        }));
+    }
+
+    fn tree(&mut self, opening: Opening, root: ThreadId, threads: Vec<ThreadId>) {
+        let (api, base) = (self.api.clone(), self.base.clone());
+        self.jobs.push(Box::pin(async move {
+            let links = get::<Vec<ants_proto::api::ThreadLink>>(&api, &base, &format!("threads/{root}/links"))
+                .await
+                .inspect_err(|e| tracing::debug!("reading the tree links: {e:#}"))
+                .ok()
+                .map(|links| {
+                    links
+                        .into_iter()
+                        .map(|link| ants_tui::host::Passed { from: link.from, to: link.to, on: link.on })
+                        .collect::<Vec<_>>()
+                });
+            let mut threads = threads;
+            for on in links.iter().flatten().filter_map(|link| link.on.as_ref()) {
+                if !threads.contains(on) {
+                    threads.push(on.clone());
+                }
+            }
+            let mut spend = Some(Vec::new());
+            for thread in threads {
+                match page_items::<ants_proto::api::ThreadSpendReport>(
+                    &api,
+                    &base,
+                    &format!("spend?thread={thread}&limit=1000"),
+                )
+                .await
+                {
+                    Ok(reports) => {
+                        if let Some(spend) = &mut spend {
+                            spend.extend(reports.into_iter().map(|report| ants_tui::spend::ThreadReport {
+                                ant: report.ant,
+                                thread: report.thread,
+                                spent: report.spent,
+                                total: report.total,
+                                caps: None,
+                            }));
+                        }
+                    }
+                    Err(error) => {
+                        spend = None;
+                        tracing::debug!(%thread, "reading the tree spend: {error:#}");
+                    }
+                }
+            }
+            viewed(
+                Part::Views,
+                opening,
+                ants_tui::watched::ViewEvent::Tree(ants_tui::tree::Event::Read(root, links, spend)),
+            )
+        }));
+    }
+
+    fn images(&mut self, opening: Opening) {
+        let Some(picker) = self.picker.clone() else { return };
+        for listed in &self.images {
+            if !self.asked_images.insert(listed.handle.clone()) {
+                continue;
+            }
+            let (api, base, device, picker, listed) =
+                (self.api.clone(), self.base.clone(), self.device.clone(), picker.clone(), listed.clone());
+            self.jobs.push(Box::pin(async move {
+                let image = async {
+                    let device = device.as_ref().context("device credentials are needed to open an image")?;
+                    let (_, bytes) = crate::remote::attachment_value(&api, &base, device, &listed.handle).await?;
+                    tokio::task::spawn_blocking(move || ants_tui::images::encode(&picker, &bytes)).await?
+                }
+                .await
+                .inspect_err(|e| tracing::debug!(handle = %listed.handle, "showing an image: {e:#}"))
+                .ok();
+                viewed(Part::Views, opening, ants_tui::watched::ViewEvent::Image(listed.handle, image))
+            }));
+        }
+    }
+
+    fn settings(&mut self, opening: Opening, ant: UserId, read: bool) {
+        let (api, base, device) = (self.api.clone(), self.base.clone(), self.device.clone());
+        self.jobs.push(Box::pin(async move {
+            let reading = settings_read(&api, &base, device.as_ref(), &ant, read).await;
+            let event = if read {
+                ants_tui::settings::Event::Read(ant, reading.map_err(|e| format!("{e:#}")))
+            } else {
+                ants_tui::settings::Event::Listed(ant, reading.map(|r| r.orders).map_err(|e| format!("{e:#}")))
+            };
+            viewed(Part::Views, opening, ants_tui::watched::ViewEvent::Settings(event))
+        }));
     }
 
     fn moves(&mut self, opening: Opening, ant: UserId) {
@@ -696,6 +1075,8 @@ impl HttpHost {
                 if let Ok(entry) = serde_json::from_value::<ants_proto::ColonyEntry>(body) {
                     self.colony.retain(|old| old.ant != entry.ant);
                     self.colony.push(entry);
+                    let updates = self.approvals.colony(&self.colony);
+                    self.approval_updates(updates);
                     self.ready.retain(|update| !matches!(update, Update::Read { part: Part::Feed, value: Read::Value(HostEvent::Feed(event)), .. } if matches!(event.as_ref(), live::Event::Colony(_))));
                     self.read(
                         Part::Feed,
@@ -829,33 +1210,9 @@ impl HttpHost {
 
     fn message(&mut self, scope: &str, rev: u64, body: serde_json::Value) {
         if let Ok(message) = serde_json::from_value::<ants_proto::api::Message>(body.clone()) {
-            match message {
-                ants_proto::api::Message::ApprovalRequest(request) => {
-                    if request.human.as_ref() == Some(&self.human) {
-                        self.approvals.insert(request.id, request.clone());
-                        self.read(
-                            Part::Feed,
-                            HostEvent::Feed(Box::new(live::Event::Approval(ants_tui::tools::Update::Pending(request)))),
-                        );
-                    }
-                }
-                ants_proto::api::Message::ApprovalDecision(decision) => {
-                    if let Some(request) = self.approvals.remove(&decision.request_id) {
-                        let state = if decision.ant == self.human {
-                            ants_tui::tools::State::Decided(decision)
-                        } else {
-                            ants_tui::tools::State::DecidedByAnt(decision.ant.clone(), decision)
-                        };
-                        self.read(
-                            Part::Feed,
-                            HostEvent::Feed(Box::new(live::Event::Approval(ants_tui::tools::Update::Resolved(
-                                request, state,
-                            )))),
-                        );
-                    }
-                }
-                _ => {}
-            }
+            let updates = self.approval_message(message);
+            self.approval_updates(updates);
+            self.check_consents();
         }
         if let Some(entry) = message(&mut self.parser, rev, &body) {
             self.batches.entry(scope.to_owned()).or_default().push(entry);
@@ -968,6 +1325,9 @@ impl HttpHost {
                 self.revisions.retain(|(s, _, _), _| s != scope);
                 self.batches.remove(scope);
                 self.resynced.insert(scope.to_owned());
+                if scope == "messages" {
+                    self.approval_history();
+                }
             }
             Event::Revoked(revoked) => return Some(Update::Ended(revoked.reason)),
             Event::Status(status) => {
@@ -1057,8 +1417,10 @@ impl HttpHost {
         if let Some(update) = self.online() {
             self.ready.push_back(update);
         }
+        self.approval_history();
     }
 
+    #[cfg(test)]
     async fn connect(&mut self) -> Result<()> {
         self.begin_connect();
         if let Some(future) = &mut self.connecting {
@@ -1087,9 +1449,14 @@ impl HttpHost {
 
     fn command(&mut self, request: Request) {
         let (api, base, human, device) = (self.api.clone(), self.base.clone(), self.human.clone(), self.device.clone());
+        let forge = self.forge.clone();
         let connected = self.connected;
         let job = match &request.command {
             Command::Run(job, text) => Some((text.clone(), job.quoting(), job.answers())),
+            _ => None,
+        };
+        let action = match &request.command {
+            Command::Other(action) => Some(action.clone()),
             _ => None,
         };
         self.jobs.push(Box::pin(async move {
@@ -1098,17 +1465,63 @@ impl HttpHost {
                 && !matches!(request.command, Command::Refresh | Command::RedrawImages | Command::RefreshPart(_))
             {
                 let error = anyhow::anyhow!("disconnected: writes are not queued");
-                failed_command(id, error, job)
+                failed_command(id, error, job, action.as_ref())
             } else {
-                match command(api, base, human, device, request).await {
+                match command_with_forge(api, base, human, device, forge, request).await {
                     Ok(update) => update,
-                    Err(e) => failed_command(id, e, job),
+                    Err(e) => failed_command(id, e, job, action.as_ref()),
                 }
             }
         }));
     }
 
+    fn poll(&mut self) {
+        self.check_consents();
+        if self.ant_next.is_some_and(|next| next <= Instant::now())
+            && let Some(ant) = self.ant.clone()
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.ant_next = Some(Instant::now() + Duration::from_secs(10));
+            self.ant(opening, ant);
+        }
+        if self.credentials.is_some_and(|next| next <= Instant::now())
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.credentials = Some(Instant::now() + Duration::from_secs(15));
+            self.credentials(opening);
+        }
+        if self.held.is_some_and(|next| next <= Instant::now())
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.held = Some(Instant::now() + Duration::from_secs(15));
+            self.held(opening);
+        }
+        if self.tree_next.is_some_and(|next| next <= Instant::now())
+            && let Some((root, threads)) = self.tree.clone()
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.tree_next = Some(Instant::now() + Duration::from_secs(10));
+            self.tree(opening, root, threads);
+        }
+        if self.open_read.is_some_and(|next| next <= Instant::now())
+            && let Some(thread) = self.open.clone()
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.open_read = Some(Instant::now() + Duration::from_secs(10));
+            self.about(opening, thread);
+        }
+        if self.settings_orders.is_some_and(|next| next <= Instant::now())
+            && let Some(ant) = self.settings.clone()
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.settings_orders = Some(Instant::now() + Duration::from_secs(10));
+            self.settings(opening, ant, false);
+        }
+        work::poll(self);
+    }
+
     fn refresh(&mut self) {
+        self.approval_history();
         for (part, wanted) in self.watched.clone() {
             match part {
                 Part::Thread(thread) => self.spawn(
@@ -1134,8 +1547,15 @@ impl HttpHost {
                     if !self.cards.is_empty() {
                         self.cards(wanted.opening, self.cards.clone());
                     }
+                    self.held(wanted.opening);
+                    if let Some((root, threads)) = self.tree.clone() {
+                        self.tree(wanted.opening, root, threads);
+                    }
                     if let Some(ant) = &self.ant {
                         self.ant(wanted.opening, ant.clone());
+                    }
+                    if let Some(thread) = &self.open {
+                        self.about(wanted.opening, thread.clone());
                     }
                 }
                 _ => {}
@@ -1144,27 +1564,69 @@ impl HttpHost {
     }
 
     fn watch_views(&mut self, views: &ants_tui::host::Views, opening: Opening, old: Option<&Wanted>) {
-        if old.is_none() || self.cards != views.cards {
-            self.cards.clone_from(&views.cards);
-            self.cards(opening, views.cards.clone());
+        let ants_tui::host::Views { cards, open, tree, steps, ant, memories, mcp, settings, milestones, images } =
+            views;
+        if old.is_none() || self.cards != *cards {
+            self.cards.clone_from(cards);
+            self.cards(opening, cards.clone());
         }
-        if let Some(ant) = &views.ant
+        if let Some(thread) = open
+            && !cards.contains(thread)
+            && old.and_then(|old| old.views.as_ref()).and_then(|views| views.open.as_ref()) != Some(thread)
+        {
+            self.cards(opening, vec![thread.clone()]);
+        }
+        if self.open.as_ref() != open.as_ref() {
+            self.open.clone_from(open);
+            self.open_read = open.as_ref().map(|_| Instant::now() + Duration::from_secs(10));
+            if let Some(thread) = open {
+                self.about(opening, thread.clone());
+            }
+        }
+        if self.milestones.as_ref() != Some(milestones) {
+            self.milestones = Some(milestones.clone());
+            work::milestones(self, opening);
+        }
+        if self.steps.as_ref() != steps.as_ref() {
+            self.steps = steps.clone();
+            if self.steps.is_some() {
+                work::steps(self, opening);
+            }
+        }
+        if tree != &self.tree {
+            self.tree = tree.clone();
+            self.tree_next = tree.as_ref().map(|_| Instant::now() + Duration::from_secs(10));
+            if let Some((root, threads)) = tree {
+                self.tree(opening, root.clone(), threads.clone());
+            }
+        }
+        if let Some(held) = &mut self.held {
+            if old.is_none() {
+                *held = Instant::now();
+            }
+        } else {
+            self.held = Some(Instant::now());
+        }
+        self.images.clone_from(images);
+        self.asked_images.retain(|handle| images.iter().any(|listed| &listed.handle == handle));
+        self.images(opening);
+        if let Some(ant) = ant
             && (self.ant.as_ref() != Some(ant) || old.is_none_or(|old| old.opening != opening))
         {
             self.ant = Some(ant.clone());
             self.ant_next = Some(Instant::now() + Duration::from_secs(10));
             self.ant(opening, ant.clone());
-        } else if views.ant.is_none() {
+        } else if ant.is_none() {
             self.ant = None;
             self.ant_next = None;
         }
-        if let Some((ant, asked)) = &views.memories
+        if let Some((ant, asked)) = memories
             && self.memories.as_ref() != Some(&(ant.clone(), *asked))
         {
             self.memories = Some((ant.clone(), *asked));
             self.memories(ant.clone(), *asked, opening);
         }
-        if let Some(mcp) = &views.mcp {
+        if let Some(mcp) = mcp {
             if self.mcp.as_ref() != Some(&(mcp.ant.clone(), mcp.asked)) {
                 self.mcp = Some((mcp.ant.clone(), mcp.asked));
                 self.mcp(mcp.ant.clone(), mcp.asked, opening);
@@ -1176,20 +1638,23 @@ impl HttpHost {
                 self.mcp_sign(mcp.ant.clone(), *sign, server.clone(), callback.clone(), opening);
             }
         }
-        if let Some((ant, read)) = &views.settings {
+        if let Some((ant, read)) = settings {
             if *read && self.settings.as_ref() != Some(ant) {
                 self.settings = Some(ant.clone());
-                self.ready.push_back(viewed(
-                    Part::Views,
-                    opening,
-                    ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(
-                        ant.clone(),
-                        Err("reading ant settings has no HTTP operation yet; tracked in ants-jbg.18.6".into()),
-                    )),
-                ));
-            } else if !read && self.settings.as_ref() == Some(ant) {
-                self.settings = None;
+                self.settings_orders = Some(Instant::now() + Duration::from_secs(10));
+                self.settings(opening, ant.clone(), true);
+            } else if !read {
+                self.settings = Some(ant.clone());
+                if self.settings_orders.is_none() {
+                    self.settings_orders = Some(Instant::now() + Duration::from_secs(10));
+                }
             }
+        } else {
+            self.settings = None;
+            self.settings_orders = None;
+        }
+        if self.credentials.is_none() {
+            self.credentials = Some(Instant::now() + Duration::from_secs(15));
         }
     }
 }
@@ -1223,20 +1688,6 @@ impl Host for HttpHost {
             }
             if old.as_ref() == Some(item) {
                 continue;
-            }
-            if item.part == Part::Views
-                && let Some(views) = &item.views
-            {
-                if self.milestones.as_ref() != Some(&views.milestones) {
-                    self.milestones = Some(views.milestones.clone());
-                    work::milestones(self, item.opening);
-                }
-                if self.steps.as_ref() != views.steps.as_ref() {
-                    self.steps = views.steps.clone();
-                    if self.steps.is_some() {
-                        work::steps(self, item.opening);
-                    }
-                }
             }
             if old.map(|old| old.opening) != Some(item.opening) {
                 match &item.part {
@@ -1273,6 +1724,12 @@ impl Host for HttpHost {
                 self.retry = None;
             }
         }
+        if let Command::RedrawImages = request.command {
+            self.asked_images.clear();
+            if let Some(opening) = self.opening.get(&Part::Views).copied() {
+                self.images(opening);
+            }
+        }
         if let Command::RefreshHistory(thread) = &request.command {
             let opening = self.opening(&Part::Thread(thread.clone()));
             self.spawn(Part::Thread(thread.clone()), opening, format!("threads/{thread}/messages?limit=1000"));
@@ -1281,6 +1738,16 @@ impl Host for HttpHost {
             && let Some(wanted) = self.watched.get(&Part::Views).cloned()
         {
             self.directory_reads(wanted.opening);
+        }
+        if let Command::Refresh = &request.command
+            && let Some(opening) = self.opening.get(&Part::Views).copied()
+        {
+            self.credentials(opening);
+            self.held(opening);
+            if let Some(ant) = self.settings.clone() {
+                self.settings = None;
+                self.settings(opening, ant, true);
+            }
         }
         if let Command::RefreshPart(part) = &request.command
             && let Some(opening) = self.opening.get(part).copied()
@@ -1305,17 +1772,18 @@ impl Host for HttpHost {
             if let Some(update) = self.expire_presence() {
                 return update;
             }
-            if self.ant_next.is_some_and(|next| next <= Instant::now())
-                && let Some(ant) = self.ant.clone()
-                && let Some(opening) = self.opening.get(&Part::Views).copied()
+            let updates = self.approvals.expire(Utc::now());
+            self.approval_updates(updates);
+            if !self.approval_jobs.is_empty()
+                && let Some(Some(job)) = self.approval_jobs.next().now_or_never()
             {
-                self.ant_next = Some(Instant::now() + Duration::from_secs(10));
-                self.ant(opening, ant);
+                self.approval_job(job);
             }
-            work::poll(self);
+            self.poll();
             if let Some(update) = self.ready.pop_front() {
                 return update;
             }
+            let wait = self.approvals.next_expiry(Utc::now()).unwrap_or(POLL);
             if self.events.is_none()
                 && self.connecting.is_none()
                 && self.retry.is_none_or(|retry| retry <= Instant::now())
@@ -1324,16 +1792,20 @@ impl Host for HttpHost {
             }
             if let Some(pending) = &mut self.event {
                 tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    job = self.approval_jobs.next(), if !self.approval_jobs.is_empty() => if let Some(job) = job { self.approval_job(job); },
                     (event, cursor, error) = pending => {
                         self.event = None;
                         if let Some(cursor) = cursor { self.cursor = Some(cursor); }
                         if let Some(error) = error { self.ready.push_back(Update::Read { part: Part::Feed, opening: self.opening(&Part::Feed), value: Read::Value(HostEvent::Log(format!("opening chat event: {error:#}"))) }); }
                         if let Some(update) = self.event(event) { return update; }
                     }
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return self.completed(update); },
                 }
             } else if let Some(pending) = &mut self.connecting {
                 tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    job = self.approval_jobs.next(), if !self.approval_jobs.is_empty() => if let Some(job) = job { self.approval_job(job); },
                     result = pending => {
                         self.connecting = None;
                         match result {
@@ -1349,10 +1821,12 @@ impl Host for HttpHost {
                             }
                         }
                     }
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return self.completed(update); },
                 }
             } else if let Some(events) = &mut self.events {
                 tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    job = self.approval_jobs.next(), if !self.approval_jobs.is_empty() => if let Some(job) = job { self.approval_job(job); },
                     event = events.next(Some(POLL)) => match event {
                         Ok(ApiEvent::Api(event)) => {
                             let cursor = events.cursor().map(str::to_owned);
@@ -1371,16 +1845,114 @@ impl Host for HttpHost {
                         }
                         Err(error) => self.disconnected_after(Some(&error)),
                     },
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return self.completed(update); },
                 }
             } else {
                 let wait = self.retry.map_or(RETRY, |retry| retry.saturating_duration_since(Instant::now()));
                 tokio::select! {
+                    job = self.approval_jobs.next(), if !self.approval_jobs.is_empty() => if let Some(job) = job { self.approval_job(job); },
                     _ = tokio::time::sleep(wait) => {}
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return self.completed(update); },
                 }
             }
         }
+    }
+}
+
+impl HttpHost {
+    fn completed(&mut self, update: Update) -> Update {
+        work::completed(self, &update);
+        if let Update::Read { part, opening, value: Read::Value(HostEvent::Viewed(event)) } = &update
+            && let ants_tui::watched::ViewEvent::Acted(ants_tui::acts::Acted::About(thread, _)) = event.as_ref()
+            && self.open.as_ref() != Some(thread)
+        {
+            return Update::Unanswered { part: part.clone(), opening: *opening };
+        }
+        if let Update::Read { part, opening, value: Read::Value(HostEvent::Viewed(event)) } = &update
+            && let ants_tui::watched::ViewEvent::Image(handle, _) = event.as_ref()
+            && !self.asked_images.contains(handle)
+        {
+            return Update::Unanswered { part: part.clone(), opening: *opening };
+        }
+        if let Update::Read { part, opening, value: Read::Value(HostEvent::Viewed(event)) } = &update
+            && let ants_tui::watched::ViewEvent::HeldBatch(updates, held) = event.as_ref()
+        {
+            self.held_in_flight = false;
+            if held.is_ok() {
+                self.held_decisions.clear();
+                for update in updates {
+                    if let ants_tui::tools::Update::Held(request, acts) = update
+                        && !acts.is_empty()
+                    {
+                        self.held_decisions.insert((request.ant.clone(), request.id), request.clone());
+                    }
+                }
+            }
+            for update in updates {
+                let updates = match update {
+                    ants_tui::tools::Update::Pending(request) => {
+                        self.approvals.request(request.clone(), &self.human, Utc::now())
+                    }
+                    ants_tui::tools::Update::Held(request, acts) if !acts.is_empty() => {
+                        self.approvals.held(request.clone(), acts.clone(), &self.human, Utc::now())
+                    }
+                    _ => vec![update.clone()],
+                };
+                self.approval_updates(updates);
+            }
+            self.check_consents();
+            return viewed(
+                part.clone(),
+                *opening,
+                ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Gathered(held.clone())),
+            );
+        }
+        if let Update::Outcome { detail: Some(Read::Value(HostEvent::Viewed(event))), .. } = &update {
+            match event.as_ref() {
+                ants_tui::watched::ViewEvent::Acted(ants_tui::acts::Acted::Changed(thread, ..)) => {
+                    if self.open.as_ref() == Some(thread)
+                        && let Some(opening) = self.opening.get(&Part::Views).copied()
+                    {
+                        self.about(opening, thread.clone());
+                    }
+                }
+                ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Sent(
+                    ant,
+                    ants_tui::settings::Sent::Applied(_),
+                )) => {
+                    if let Some(opening) = self.opening.get(&Part::Views).copied() {
+                        self.settings(opening, ant.clone(), true);
+                    }
+                }
+                ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Done(answer, result)) => {
+                    self.held = Some(Instant::now());
+                    if result.is_ok()
+                        && answer.answer == ants_proto::ActAnswer::Confirm
+                        && let ants_tui::held::Item::Decision(decision) = &answer.held
+                    {
+                        let updates = self.approvals.confirmed(decision.request.clone(), decision.act.clone());
+                        self.approval_updates(updates);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = &update
+            && let ants_tui::watched::ViewEvent::Credentials(ants_tui::credentials::Event::Heard(Ok(asked))) =
+                event.as_ref()
+        {
+            for item in asked {
+                if let ants_tui::credentials::Asked::Device(item, at) = item {
+                    self.registrations.entry(item.id.clone()).or_insert(*at);
+                }
+            }
+            self.registrations.retain(|id, _| {
+                asked
+                    .iter()
+                    .any(|asked| matches!(asked, ants_tui::credentials::Asked::Device(item, _) if &item.id == id))
+            });
+        }
+        update
     }
 }
 
@@ -1483,15 +2055,73 @@ fn outcome(lines: Vec<String>, refresh: Vec<Part>) -> Outcome {
 
 type JobContext = (String, Option<(ThreadId, exec::Quoted)>, Option<Uuid>);
 
-fn failed_command(id: Uuid, error: anyhow::Error, job: Option<JobContext>) -> Update {
+fn failed_command(id: Uuid, error: anyhow::Error, job: Option<JobContext>, action: Option<&Action>) -> Update {
     let text = format!("{error:#}");
-    let detail = job.map(|(text, quoting, answered)| {
-        Read::Value(HostEvent::Finished(exec::Finished::Requested(
-            id,
-            Box::new(exec::Outcome { result: Err(error), text, quoting, answered }),
-        )))
-    });
+    let detail = if let Some(action) = action {
+        action_failure(action, error)
+    } else {
+        job.map(|(text, quoting, answered)| {
+            Read::Value(HostEvent::Finished(exec::Finished::Requested(
+                id,
+                Box::new(exec::Outcome { result: Err(error), text, quoting, answered }),
+            )))
+        })
+    };
     Update::Outcome { id, result: Err(text), detail }
+}
+
+fn action_failure(action: &Action, error: anyhow::Error) -> Option<Read> {
+    use ants_tui::{catchup, credentials, held, settings, watched::ViewEvent};
+    let text = format!("{error:#}");
+    let event = match action {
+        Action::Decide(..) | Action::AllowAll(_) => HostEvent::Feed(Box::new(live::Event::Decided(Err(error)))),
+        Action::Answer(answer) => {
+            HostEvent::Viewed(Box::new(ViewEvent::Held(held::Event::Done(Box::new(answer.clone()), Err(text)))))
+        }
+        Action::Credentials(order) => {
+            HostEvent::Viewed(Box::new(ViewEvent::Credentials(credentials::Event::Done(order.clone(), Err(text)))))
+        }
+        Action::Settings(settings::Ask::Set(ant, _, _)) => HostEvent::Viewed(Box::new(ViewEvent::Settings(
+            settings::Event::Sent(ant.clone(), settings::Sent::Failed(text)),
+        ))),
+        Action::Settings(settings::Ask::Read(ant)) => {
+            HostEvent::Viewed(Box::new(ViewEvent::Settings(settings::Event::Read(ant.clone(), Err(text)))))
+        }
+        Action::Summarise(ask) => HostEvent::Viewed(Box::new(ViewEvent::Summarised(catchup::Summarised {
+            ask: ask.clone(),
+            result: Err(error),
+            warnings: Vec::new(),
+        }))),
+        Action::Search(_) => HostEvent::Viewed(Box::new(ViewEvent::Found(Err(error)))),
+        Action::Change(thread, change, _) => HostEvent::Viewed(Box::new(ViewEvent::Acted(
+            ants_tui::acts::Acted::Changed(thread.clone(), change.clone(), Err(error)),
+        ))),
+        Action::CancelSubtree(prompts) => {
+            let failed = prompts
+                .iter()
+                .map(|(ant, thread)| (ant.clone(), thread.clone(), Err(anyhow::anyhow!("{text}"))))
+                .collect();
+            HostEvent::Viewed(Box::new(ViewEvent::Tree(ants_tui::tree::Event::Cancelled(failed))))
+        }
+        Action::Open(_)
+        | Action::MarkRead(_)
+        | Action::MarkUnread(_, _)
+        | Action::MarkChannel(_, _)
+        | Action::Reactions(_)
+        | Action::Copy(_)
+        | Action::Suspend
+        | Action::Refresh
+        | Action::Run(_, _)
+        | Action::Switch(_)
+        | Action::Edit(_)
+        | Action::Page(_)
+        | Action::React(_, _, _)
+        | Action::KeepTools(_)
+        | Action::KeepChannelTab(_, _)
+        | Action::KeepFolds(_)
+        | Action::Quit => return None,
+    };
+    Some(Read::Value(event))
 }
 
 async fn get<T: DeserializeOwned>(api: &HttpApi, base: &str, tail: &str) -> Result<T> {
@@ -1543,9 +2173,8 @@ async fn run_job(
     base: String,
     human: UserId,
     device: Option<crate::remote::Device>,
-    id: Uuid,
-    job: exec::Job,
-    text: String,
+    forge: Option<String>,
+    (id, job, text): (Uuid, exec::Job, String),
 ) -> Result<Update> {
     let mut done = exec::Done::default();
     let quoting = job.quoting();
@@ -1568,6 +2197,16 @@ async fn run_job(
             let reminders: ants_proto::Reminders =
                 get(&api, &base, &format!("thread-states/{human}/reminders")).await?;
             reminders_page(&mut done, reminders);
+        }
+        job @ (exec::Job::Notify(_)
+        | exec::Job::Colony(_)
+        | exec::Job::Schedules(_)
+        | exec::Job::Assistant(_)
+        | exec::Job::DeadReplay(_)
+        | exec::Job::DeadDrop(_)
+        | exec::Job::Pull(_)
+        | exec::Job::Queue(_)) => {
+            done = remaining_job(&api, &base, &human, device.as_ref(), forge.as_deref(), id, job).await?;
         }
         job @ (exec::Job::Task(_) | exec::Job::Board(_) | exec::Job::Milestone(_) | exec::Job::Trail(_)) => {
             done = work::command(&api, &base, &human, id, job).await?;
@@ -1622,6 +2261,255 @@ async fn run_job(
         Box::new(exec::Outcome { result: Ok(done), text, quoting, answered }),
     ))));
     Ok(Update::Outcome { id, result: Ok(outcome(Vec::new(), refresh)), detail })
+}
+
+async fn remaining_job(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: Option<&crate::remote::Device>,
+    forge: Option<&str>,
+    id: Uuid,
+    job: exec::Job,
+) -> Result<exec::Done> {
+    let mut done = exec::Done::default();
+    match job {
+        exec::Job::Notify(job) => done = notify_job(api, base, human, job).await?,
+        exec::Job::Colony(command) => {
+            done.line = colony_job(api, base, command).await?;
+        }
+        exec::Job::Schedules(machine) => {
+            let Some(machine) = machine else {
+                anyhow::bail!(
+                    "reading schedules on this machine belongs to ants-node; use /schedules --machine MACHINE to read them remotely"
+                );
+            };
+            let device = device.context("reading a machine's schedules needs admin credentials")?;
+            let ant = page_items::<ants_proto::ColonyEntry>(api, base, "ants?limit=1000")
+                .await?
+                .into_iter()
+                .find(|entry| entry.machine == machine.as_str())
+                .context(format!("no ant is known on {machine} to carry the schedule order"))?
+                .ant;
+            let outcome =
+                ant_admin(api, base, device, &ant, ants_proto::AdminOp::ReadSchedules, Duration::from_secs(10)).await?;
+            let schedules: ants_proto::Schedules =
+                serde_json::from_value(outcome.result.context("the daemon returned no schedules")?)?;
+            done.line = format!("{} schedules on {machine}", schedules.schedules.len());
+            done.page = Some(serde_json::to_string_pretty(&schedules)?);
+        }
+        exec::Job::Assistant(command) => {
+            let device = device.context("assistant changes need device credentials")?;
+            let args = assistant_args(command)?;
+            if matches!(args.first().map(String::as_str), Some("set" | "clear")) {
+                let line = crate::remaining::assistant_text(api, base, human, device, &args).await?;
+                done = ants_tui::assistant::said(vec![line], "ants assistant");
+            } else {
+                let value = crate::remaining::assistant_value(api, base, human, device, &args).await?;
+                done = assistant_done(human, &args, value)?;
+            }
+        }
+        job @ (exec::Job::DeadReplay(_) | exec::Job::DeadDrop(_)) => {
+            let (seq, op) = match job {
+                exec::Job::DeadReplay(seq) => (seq, "replay"),
+                exec::Job::DeadDrop(seq) => (seq, "drop"),
+                _ => unreachable!(),
+            };
+            let value = crate::remote::call(
+                api,
+                request("POST", path(base, &format!("dead/{seq}/{op}")), None::<()>, Some(&id.to_string()))?,
+            )
+            .await?;
+            done.line = format!("dead letter {seq} {op}: {}", value);
+            done.dead = Some(seq);
+        }
+        job @ (exec::Job::Pull(_) | exec::Job::Queue(_)) => {
+            let origin = forge.context("the colony has no forge: `forge` in the config file names one")?;
+            let device = device.context("the CLI has no credentials to sign in to the forge with")?;
+            done = match job {
+                exec::Job::Pull(text) => super::forge::pull(origin, device, &text).await?,
+                exec::Job::Queue(text) => super::forge::queue(origin, device, &text).await?,
+                _ => unreachable!(),
+            };
+        }
+        _ => anyhow::bail!("this is not a remaining chat job"),
+    }
+    Ok(done)
+}
+
+async fn notify_job(api: &HttpApi, base: &str, human: &UserId, job: ants_tui::notify::Job) -> Result<exec::Done> {
+    let tail = path(base, &format!("notifications/{human}"));
+    if job == ants_tui::notify::Job::Status {
+        let prefs = get::<ants_proto::NotifyPrefs>(api, base, &format!("notifications/{human}")).await?;
+        return Ok(ants_tui::notify::shown(&prefs));
+    }
+    for attempt in 0..3 {
+        let (mut prefs, revision): (ants_proto::NotifyPrefs, _) = crate::remote::revision_read(api, &tail).await?;
+        prefs.snoozed_until = match job {
+            ants_tui::notify::Job::Snooze(hold) => Some(Utc::now() + chrono::TimeDelta::from_std(hold)?),
+            _ => None,
+        };
+        match crate::remote::revision_write(api, &tail, &prefs, revision).await {
+            Ok(_) => {
+                let line =
+                    if prefs.snoozed_until.is_some() { "notifications snoozed" } else { "notifications resumed" };
+                return Ok(exec::Done { line: line.into(), ..Default::default() });
+            }
+            Err(error)
+                if attempt < 2
+                    && error
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|e| e.http_answer().is_some_and(|a| a.status == 409)) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!("notification settings changed repeatedly; try again")
+}
+
+async fn colony_job(
+    api: &HttpApi,
+    base: &str,
+    command: Option<ants_tui::cmd::colony::ColonyCommand>,
+) -> Result<String> {
+    let tail = path(base, "settings");
+    if let Some(ants_tui::cmd::colony::ColonyCommand::Set { trails, navigator, json }) = command {
+        let (mut settings, revision): (ants_proto::ColonySettings, _) =
+            crate::remote::revision_read(api, &tail).await?;
+        anyhow::ensure!(trails.is_some() || navigator.is_some(), "nothing to change");
+        if let Some(trails) = trails {
+            settings.trails = trails;
+        }
+        if let Some(navigator) = navigator {
+            settings.navigator = navigator.0;
+        }
+        let value = crate::remote::revision_write(api, &tail, &settings, revision).await?;
+        if json {
+            Ok(serde_json::to_string(&value)?)
+        } else {
+            Ok(format!("colony settings: {}", serde_json::to_string(&value)?))
+        }
+    } else {
+        let settings = get::<ants_proto::ColonySettings>(api, base, "settings").await?;
+        Ok(serde_json::to_string(&settings)?)
+    }
+}
+
+fn assistant_args(command: ants_tui::cmd::assistant::AssistantCommand) -> Result<Vec<String>> {
+    use ants_tui::cmd::assistant::{AssistantCommand, SealCommand};
+    let mut args = Vec::new();
+    match command {
+        AssistantCommand::Show { human, json } => {
+            args.push("show".into());
+            args.extend(human.map(|human| human.to_string()));
+            if json {
+                args.push("--json".into());
+            }
+        }
+        AssistantCommand::Set { ant } => args.extend(["set".into(), ant.to_string()]),
+        AssistantCommand::Clear => args.push("clear".into()),
+        AssistantCommand::Allow { rules, remove, clear, json } => {
+            args.push("allow".into());
+            if remove {
+                args.push("--remove".into());
+            }
+            if clear {
+                args.push("--clear".into());
+            }
+            if json {
+                args.push("--json".into());
+            }
+            args.extend(rules);
+        }
+        AssistantCommand::Seal(SealCommand::On { key }) => {
+            args.extend(["seal".into(), "on".into()]);
+            if let Some(key) = key {
+                args.extend(["--key".into(), key.to_string()]);
+            }
+        }
+        AssistantCommand::Seal(SealCommand::Off) => args.extend(["seal".into(), "off".into()]),
+        AssistantCommand::Confirm { act, deny, json } => {
+            args.push("confirm".into());
+            args.extend(act);
+            if deny {
+                args.push("--deny".into());
+            }
+            if json {
+                args.push("--json".into());
+            }
+        }
+        _ => anyhow::bail!("this assistant operation is local/operator-owned; use ants-node"),
+    };
+    Ok(args)
+}
+
+fn assistant_done(human: &UserId, args: &[String], value: serde_json::Value) -> Result<exec::Done> {
+    use serde_json::{Value, json};
+    let op = args.first().map_or("show", String::as_str);
+    let json_requested = args.iter().any(|arg| arg == "--json");
+    let field = |name: &str| value.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let mut lines = Vec::new();
+    match op {
+        "show" => {
+            if json_requested {
+                let mut safe = value.clone();
+                if let Some(object) = safe.as_object_mut() {
+                    object.remove("grant");
+                }
+                lines.push(serde_json::to_string(&safe)?);
+            } else if let Some(refused) = value.get("refused").and_then(Value::as_str) {
+                lines.push(format!("{} has no assistant: its grant is not honoured ({refused})", field("human")));
+            } else if let Some(assistant) = value.get("assistant").and_then(Value::as_str) {
+                lines.push(format!("{} has assistant {assistant}", field("human")));
+            } else {
+                lines.push(format!("{} has no assistant", field("human")));
+            }
+        }
+        "set" | "clear" => {
+            if let Some(assistant) = value.get("assistant").and_then(Value::as_str) {
+                lines.push(format!("{human} has assistant {assistant}"));
+            } else {
+                lines.push(format!("{human} has no assistant"));
+            }
+        }
+        "allow" => {
+            let assistant = field("assistant");
+            let rules = value.get("rules").and_then(Value::as_array).cloned().unwrap_or_default();
+            if json_requested {
+                let stored = !rules.is_empty();
+                lines.push(serde_json::to_string(&json!({
+                    "human": human, "assistant": stored.then_some(assistant), "stand": stored, "rules": rules
+                }))?);
+            } else if rules.is_empty() {
+                lines.push(format!("{human} has no pre-allow rules"));
+            } else {
+                lines.push(format!("decisions of {assistant} for {human} take effect unconfirmed on:"));
+                lines.extend(rules.iter().filter_map(Value::as_str).map(|rule| format!("  {rule}")));
+            }
+        }
+        "confirm" if args.len() == 1 || (args.len() == 2 && json_requested) => {
+            let held: ants_proto::api::AssistantHeld = serde_json::from_value(value)?;
+            for order in held.orders {
+                let act =
+                    ants_proto::Act::Order { machine: order.machine.clone(), ant: order.ant.clone(), id: order.id };
+                lines.push(format!("{}: {} ({})", act.qualified(), order.admin, order.op.describe()));
+            }
+            for decision in held.decisions {
+                lines.push(format!("{}: {}", decision.act.qualified(), decision.assistant));
+            }
+            if lines.is_empty() {
+                lines.push("nothing waits for confirmation".into());
+            }
+        }
+        "confirm" => {
+            lines.push(if args.iter().any(|arg| arg == "--deny") { "denied".into() } else { "confirmed".into() });
+        }
+        "seal" => lines.push("assistant sealing changed".into()),
+        _ => anyhow::bail!("this assistant operation is local/operator-owned; use ants-node"),
+    }
+    Ok(ants_tui::assistant::said(lines, "ants assistant"))
 }
 
 async fn thread_job(
@@ -2248,6 +3136,189 @@ async fn ant_machine(api: &HttpApi, base: &str, ant: &UserId) -> Result<ants_pro
     Ok(entry.machine.parse()?)
 }
 
+async fn settings_read(
+    api: &HttpApi,
+    base: &str,
+    device: Option<&crate::remote::Device>,
+    ant: &UserId,
+    fresh: bool,
+) -> Result<ants_tui::settings::Reading> {
+    use ants_tui::settings::{Read, Reading, SharedRecord};
+    let mut orders =
+        page_items::<ants_proto::AdminOrderItem>(api, base, &format!("ants/{ant}/orders?limit=1000")).await?;
+    orders.sort_by_key(|item| item.id);
+    let mut stale = None;
+    let admin = device.filter(|device| {
+        ants_proto::verified_jwt(&device.jwt).is_ok_and(|(_, claims)| {
+            claims["nats"]["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(ants_proto::ADMIN_TAG)))
+        })
+    });
+    if fresh {
+        if let Some(device) = admin {
+            if let Some(pending) = orders.iter().rev().find(|o| {
+                o.op == Some(ants_proto::AdminOp::ReadSettings)
+                    && matches!(
+                        o.state,
+                        ants_proto::OrderState::Pending
+                            | ants_proto::OrderState::Underway
+                            | ants_proto::OrderState::Held
+                    )
+            }) {
+                if !orders.iter().any(|o| {
+                    o.op == Some(ants_proto::AdminOp::ReadSettings) && o.state == ants_proto::OrderState::Applied
+                }) {
+                    let machine = pending.machine.clone();
+                    let id = pending.id;
+                    let outcome = get::<ants_proto::AdminOutcome>(api, base, &format!("admin-orders/{id}")).await?;
+                    let outcome = crate::remote::admin_wait(api, base, &id, outcome, Duration::from_secs(5)).await?;
+                    if outcome.state != ants_proto::OrderState::Applied {
+                        stale = Some(format!("the read waits for the daemon of {machine}: {}", outcome.state.as_str()));
+                    }
+                    orders = page_items(api, base, &format!("ants/{ant}/orders?limit=1000")).await?;
+                    orders.sort_by_key(|item| item.id);
+                } else {
+                    stale = Some(format!("the read waits for the daemon of {}", pending.machine));
+                }
+            } else {
+                let machine = ant_machine(api, base, ant).await?;
+                let mut order = ants_proto::AdminOrder::new(
+                    device.human.clone(),
+                    machine,
+                    ant.clone(),
+                    ants_proto::AdminOp::ReadSettings,
+                    device.jwt.clone(),
+                );
+                order.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&order.signed())?);
+                let outcome = crate::remote::admin_send(api, base, &order).await?;
+                let outcome = crate::remote::admin_wait(api, base, &order.id, outcome, Duration::from_secs(5)).await?;
+                if outcome.state != ants_proto::OrderState::Applied {
+                    stale = Some(format!(
+                        "the read waits for the daemon of {}: {}",
+                        outcome.machine,
+                        outcome.reason.as_deref().unwrap_or(outcome.state.as_str())
+                    ));
+                }
+                orders = page_items(api, base, &format!("ants/{ant}/orders?limit=1000")).await?;
+                orders.sort_by_key(|item| item.id);
+                if outcome.state == ants_proto::OrderState::Applied
+                    && !orders.iter().any(|o| o.id == order.id && o.state == ants_proto::OrderState::Applied)
+                {
+                    orders.push(outcome.into());
+                }
+            }
+        } else {
+            stale = Some("as last read: an admin's credentials read them afresh".into());
+        }
+    }
+    let read = orders.iter().rev().find_map(|item| {
+        if item.op != Some(ants_proto::AdminOp::ReadSettings) || item.state != ants_proto::OrderState::Applied {
+            return None;
+        }
+        Some(Read {
+            machine: item.machine.clone(),
+            order: item.id,
+            read_at: item.decided_at?,
+            settings: serde_json::from_value(item.result.clone()?).ok()?,
+        })
+    });
+    let shared = get::<ants_proto::api::AntSharedSettings>(api, base, &format!("ants/{ant}/settings")).await?;
+    let shared = shared.record.map(|record| {
+        Box::new(match shared.unverified {
+            Some(why) => SharedRecord::Unverified(record, why),
+            None => SharedRecord::Verified(record),
+        })
+    });
+    Ok(Reading { read, stale, orders, shared })
+}
+
+async fn settings_set(
+    api: &HttpApi,
+    base: &str,
+    device: Option<&crate::remote::Device>,
+    ant: &UserId,
+    machine: ants_proto::Machine,
+    op: ants_proto::AdminOp,
+) -> Result<ants_tui::settings::Sent> {
+    let device = device.context("changing settings needs an admin device's credentials")?;
+    let mut order = ants_proto::AdminOrder::new(device.human.clone(), machine, ant.clone(), op, device.jwt.clone());
+    order.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&order.signed())?);
+    let outcome = crate::remote::admin_send(api, base, &order).await?;
+    let outcome = crate::remote::admin_wait(api, base, &order.id, outcome, Duration::from_secs(10)).await?;
+    Ok(match outcome.state {
+        ants_proto::OrderState::Applied => ants_tui::settings::Sent::Applied(outcome.id),
+        ants_proto::OrderState::Refused => {
+            ants_tui::settings::Sent::Refused(outcome.id, outcome.reason.unwrap_or_default())
+        }
+        _ => ants_tui::settings::Sent::Pending(outcome.id, outcome.machine),
+    })
+}
+
+async fn registration_order(
+    api: &HttpApi,
+    base: &str,
+    device: Option<&crate::remote::Device>,
+    id: Uuid,
+    order: &ants_tui::credentials::Order,
+) -> Result<ants_tui::credentials::Event> {
+    use ants_tui::credentials::{Event, Order};
+    let (registration, decision) = match order {
+        Order::Device(registration, decision) => (registration, decision.clone()),
+        Order::Fresh(registration, challenge, file) => {
+            let current = device.context("a device is required to confirm an admin grant")?;
+            let fresh = crate::remote::device(Some(file), None)?;
+            anyhow::ensure!(
+                fresh.human == current.human && fresh.account == current.account,
+                "fresh credentials must be for the same human and colony"
+            );
+            anyhow::ensure!(
+                fresh.key.public_key() != current.key.public_key(),
+                "fresh credentials must name a distinct device"
+            );
+            let signature = data_encoding::BASE64URL_NOPAD
+                .encode(&fresh.key.sign(&[b"ants-registration-fresh-v1\n".as_slice(), challenge.as_bytes()].concat())?);
+            (
+                registration,
+                ants_proto::api::RegistrationDecisionKind::ConfirmAdmin {
+                    grant: ants_proto::api::AdminGrant::Admin,
+                    challenge: challenge.clone(),
+                    proof: serde_json::json!({"credentials":fresh.jwt,"signature":signature}),
+                },
+            )
+        }
+        _ => anyhow::bail!("this enrollment or renewal needs the account key on the operator machine; use ants-node"),
+    };
+    let body = ants_proto::api::RegistrationDecision { id: registration.clone(), decision };
+    let reply = get_registration_decision(api, base, id, registration, body).await?;
+    Ok(match reply {
+        ants_proto::api::RegistrationDecisionReply::Challenge { challenge } => Event::Challenge(challenge),
+        ants_proto::api::RegistrationDecisionReply::Accepted { id } => {
+            Event::Done(order.clone(), Ok(format!("registration {id} decided")))
+        }
+    })
+}
+
+async fn get_registration_decision(
+    api: &HttpApi,
+    base: &str,
+    id: Uuid,
+    registration: &str,
+    body: ants_proto::api::RegistrationDecision,
+) -> Result<ants_proto::api::RegistrationDecisionReply> {
+    let result = crate::remote::call(
+        api,
+        request(
+            "POST",
+            path(base, &format!("registrations/{}/decision", ants_proto::api::encode_query(registration))),
+            Some(body),
+            Some(&id.to_string()),
+        )?,
+    )
+    .await?;
+    Ok(serde_json::from_value(result)?)
+}
+
 async fn ant_order(
     api: &HttpApi,
     base: &str,
@@ -2435,17 +3506,7 @@ fn move_open(machine: &ants_proto::Machine, state: ants_proto::OrderState) -> St
 }
 
 fn unsupported_job(job: &exec::Job) -> String {
-    let (name, task) = match job {
-        exec::Job::Assistant(_) => ("assistant", "ants-jbg.18.6"),
-        exec::Job::Colony(_) => ("colony", "ants-jbg.18.6"),
-        exec::Job::Notify(_) => ("notify", "ants-jbg.18.6"),
-        exec::Job::Schedules(_) => ("schedules", "ants-jbg.18.6"),
-        exec::Job::Pull(_) => ("pull request", "ants-jbg.18.6"),
-        exec::Job::Queue(_) => ("merge queue", "ants-jbg.18.6"),
-        exec::Job::DeadReplay(_) | exec::Job::DeadDrop(_) => ("dead letter", "ants-jbg.18.6"),
-        _ => ("command", "ants-jbg.18.6"),
-    };
-    format!("this chat {name} command has no HTTP operation yet; tracked in {task}")
+    format!("this chat command has no HTTP operation: {job:?}")
 }
 
 fn attachment_file(attachment: &ants_proto::Attachment, bytes: &[u8]) -> Result<PathBuf> {
@@ -2951,30 +4012,30 @@ async fn mark_job(
     anyhow::bail!("thread marks changed repeatedly; try again")
 }
 
-async fn command(
+#[cfg(test)]
+fn command(
     api: HttpApi,
     base: String,
     human: UserId,
     device: Option<crate::remote::Device>,
     req: Request,
+) -> LocalBoxFuture<'static, Result<Update>> {
+    Box::pin(command_with_forge(api, base, human, device, None, req))
+}
+
+async fn command_with_forge(
+    api: HttpApi,
+    base: String,
+    human: UserId,
+    device: Option<crate::remote::Device>,
+    forge: Option<String>,
+    req: Request,
 ) -> Result<Update> {
     let id = req.id;
-    let (mut lines, mut refresh) = (Vec::new(), Vec::new());
-    let mut detail = None;
-    let mut failure = None;
+    let mut refresh = Vec::new();
     match req.command {
-        Command::Run(job, text) => return run_job(api, base, human, device, id, job, text).await,
-        Command::Other(Action::Reactions(messages)) => {
-            for message in messages {
-                let reactions: ants_proto::api::MessageReactions =
-                    get(&api, &base, &format!("reactions?message={message}")).await?;
-                detail = Some(Read::Value(HostEvent::Read(ants_tui::reads::Read::Reactions(
-                    vec![message],
-                    reactions.into_iter().collect(),
-                ))));
-            }
-        }
-        Command::React(message, reaction, remove) => {
+        Command::Run(job, text) => return run_job(api, base, human, device, forge, (id, job, text)).await,
+        Command::React(message, reaction, remove) | Command::Other(Action::React(message, reaction, remove)) => {
             let body =
                 ants_proto::ReactionsRequest::change(human, message, ants_proto::ReactionChange::new(reaction, remove));
             crate::remote::call(
@@ -2984,26 +4045,52 @@ async fn command(
             .await?;
             refresh.push(Part::Reactions(message));
         }
-        Command::MarkRead(thread) | Command::Open(thread) => {
+        Command::MarkRead(thread)
+        | Command::Open(thread)
+        | Command::Other(Action::Open(thread) | Action::MarkRead(thread)) => {
             return mark_thread(&api, &base, &human, id, thread, false, Vec::new()).await;
         }
-        Command::MarkUnread(thread, seqs) => {
+        Command::MarkUnread(thread, seqs) | Command::Other(Action::MarkUnread(thread, seqs)) => {
             return mark_thread(&api, &base, &human, id, thread, true, seqs).await;
         }
-        Command::MarkChannel(channel, marking) => {
+        Command::MarkChannel(channel, marking) | Command::Other(Action::MarkChannel(channel, marking)) => {
             return mark_channel(&api, &base, &human, id, channel, marking).await;
         }
-        Command::Other(Action::Decide(approval, verdict)) => {
-            decide(&api, &base, id, approval.id, verdict).await?;
-            lines.push("decision stored".into());
+        Command::Other(action) => return action_command(&api, &base, &human, device.as_ref(), id, action).await,
+        Command::Refresh | Command::RefreshHistory(_) | Command::RefreshPart(_) | Command::RedrawImages => {}
+    }
+    Ok(Update::Outcome { id, result: Ok(outcome(Vec::new(), refresh)), detail: None })
+}
+
+async fn action_command(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: Option<&crate::remote::Device>,
+    id: Uuid,
+    action: Action,
+) -> Result<Update> {
+    let mut lines = Vec::new();
+    let detail;
+    let mut failure = None;
+    match action {
+        Action::Reactions(messages) => {
+            detail = reactions(api, base, messages).await?;
         }
-        Command::Other(Action::AllowAll(requests)) => {
-            for approval in requests {
-                decide(&api, &base, Uuid::new_v4(), approval.id, ants_proto::Verdict::AllowOnce).await?;
-            }
+        Action::Decide(approval, verdict) => {
+            let result = decide(api, base, id, approval.id, verdict).await.map(|()| {
+                format!("answered request {}/{}: {}", approval.ant, approval.id, ants_client::text::spelling(verdict))
+            });
+            failure = result.as_ref().err().map(|e| format!("{e:#}"));
+            detail = Some(Read::Value(HostEvent::Feed(Box::new(live::Event::Decided(result)))));
         }
-        Command::Other(Action::Change(thread, change, last)) => {
-            let result = change_thread(&api, &base, &human, &thread, change.clone(), last).await;
+        Action::AllowAll(requests) => {
+            let result = allow_all(api, base, &requests).await;
+            failure = result.as_ref().err().map(|e| format!("{e:#}"));
+            detail = Some(Read::Value(HostEvent::Feed(Box::new(live::Event::Decided(result)))));
+        }
+        Action::Change(thread, change, last) => {
+            let result = change_thread(api, base, human, &thread, change.clone(), last).await;
             let changed = result.as_ref().copied().unwrap_or(false);
             failure = result.as_ref().err().map(|e| format!("{e:#}"));
             let event = ants_tui::watched::ViewEvent::Acted(ants_tui::acts::Acted::Changed(thread, change, result));
@@ -3012,49 +4099,125 @@ async fn command(
                 lines.push("changed".into());
             }
         }
-        Command::Other(Action::Search(search)) => {
-            let result = search_messages(&api, &base, device.as_ref(), search).await;
+        Action::Search(search) => {
+            let result = search_messages(api, base, device, search).await;
             failure = result.as_ref().err().map(|e| format!("{e:#}"));
             detail = Some(Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Found(result)))));
         }
-        Command::Other(Action::CancelSubtree(prompts)) => {
-            let mut outcomes = Vec::new();
-            for (ant, thread) in prompts {
-                let op = ants_proto::CancelRequest::new(ant.clone(), thread.clone(), human.clone());
-                let result = crate::remote::call(
-                    &api,
-                    request("POST", path(&base, "queue"), Some(&op), Some(&op.id.to_string()))?,
-                )
-                .await;
-                outcomes.push((ant, thread, result.map(|_| Some(true))));
-            }
+        Action::CancelSubtree(prompts) => {
             detail = Some(Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Tree(
-                ants_tui::tree::Event::Cancelled(outcomes),
+                ants_tui::tree::Event::Cancelled(cancel_subtree(api, base, human, prompts).await?),
             )))));
         }
-        Command::Other(Action::Summarise(ask)) => {
-            let result = summarise(&api, &base, device.as_ref(), &ask).await;
+        Action::Summarise(ask) => {
+            let result = summarise(api, base, device, &ask).await;
             failure = result.as_ref().err().map(|e| format!("{e:#}"));
             detail = Some(Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Summarised(
                 ants_tui::catchup::Summarised { ask, result, warnings: Vec::new() },
             )))));
         }
-        Command::Refresh | Command::RefreshHistory(_) | Command::RefreshPart(_) | Command::RedrawImages => {}
-        Command::Other(Action::Settings(ants_tui::settings::Ask::Set(..))) => {
-            anyhow::bail!("changing ant settings has no HTTP operation yet; tracked in ants-jbg.18.6")
+        action @ (Action::Settings(_) | Action::Credentials(_)) => {
+            detail =
+                Some(Read::Value(HostEvent::Viewed(Box::new(settings_action(api, base, device, id, action).await?))));
         }
-        Command::Other(Action::Settings(ants_tui::settings::Ask::Read(ant))) => {
-            detail = Some(Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Settings(
-                ants_tui::settings::Event::Read(
-                    ant,
-                    Err("reading ant settings has no HTTP operation yet; tracked in ants-jbg.18.6".into()),
-                ),
+        Action::Answer(answer) => {
+            let result = answer_held(api, base, human, device, &answer).await;
+            failure = result.as_ref().err().cloned();
+            detail = Some(Read::Value(HostEvent::Viewed(Box::new(ants_tui::watched::ViewEvent::Held(
+                ants_tui::held::Event::Done(Box::new(answer), result),
             )))));
         }
-        _ => anyhow::bail!("this chat action has no HTTP operation yet; tracked in ants-jbg.18.6"),
+        Action::Open(_)
+        | Action::MarkRead(_)
+        | Action::MarkUnread(_, _)
+        | Action::MarkChannel(_, _)
+        | Action::Copy(_)
+        | Action::Suspend
+        | Action::Refresh
+        | Action::Run(_, _)
+        | Action::Switch(_)
+        | Action::Edit(_)
+        | Action::Page(_)
+        | Action::React(_, _, _)
+        | Action::KeepTools(_)
+        | Action::KeepChannelTab(_, _)
+        | Action::KeepFolds(_)
+        | Action::Quit => anyhow::bail!("this chat action is handled by the chat loop, not by HTTP"),
     }
+    Ok(Update::Outcome { id, result: failure.map_or_else(|| Ok(outcome(lines, Vec::new())), Err), detail })
+}
 
-    Ok(Update::Outcome { id, result: failure.map_or_else(|| Ok(outcome(lines, refresh)), Err), detail })
+async fn reactions(api: &HttpApi, base: &str, messages: Vec<Uuid>) -> Result<Option<Read>> {
+    let mut detail = None;
+    for message in messages {
+        let reactions: ants_proto::api::MessageReactions =
+            get(api, base, &format!("reactions?message={message}")).await?;
+        detail = Some(Read::Value(HostEvent::Read(ants_tui::reads::Read::Reactions(
+            vec![message],
+            reactions.into_iter().collect(),
+        ))));
+    }
+    Ok(detail)
+}
+
+async fn answer_held(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: Option<&crate::remote::Device>,
+    answer: &ants_tui::held::Answer,
+) -> Result<String, String> {
+    async {
+        let device = device.context("answering a held act needs device credentials")?;
+        crate::remaining::assistant_answer(api, base, human, device, &answer.held, answer.answer).await
+    }
+    .await
+    .map_err(|e: anyhow::Error| format!("{}: {e:#}", answer.describe()))
+}
+
+async fn cancel_subtree(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    prompts: Vec<(UserId, ThreadId)>,
+) -> Result<Vec<(UserId, ThreadId, Result<Option<bool>>)>> {
+    let mut outcomes = Vec::new();
+    for (ant, thread) in prompts {
+        let op = ants_proto::CancelRequest::new(ant.clone(), thread.clone(), human.clone());
+        let result =
+            crate::remote::call(api, request("POST", path(base, "queue"), Some(&op), Some(&op.id.to_string()))?).await;
+        outcomes.push((ant, thread, result.map(|_| Some(true))));
+    }
+    Ok(outcomes)
+}
+
+async fn settings_action(
+    api: &HttpApi,
+    base: &str,
+    device: Option<&crate::remote::Device>,
+    id: Uuid,
+    action: Action,
+) -> Result<ants_tui::watched::ViewEvent> {
+    use ants_tui::settings::{Ask, Event, Sent};
+    use ants_tui::watched::ViewEvent;
+    Ok(match action {
+        Action::Settings(Ask::Set(ant, machine, op)) => {
+            let result = settings_set(api, base, device, &ant, machine, op).await;
+            let sent = result.unwrap_or_else(|e| Sent::Failed(format!("{e:#}")));
+            ViewEvent::Settings(Event::Sent(ant, sent))
+        }
+        Action::Settings(Ask::Read(ant)) => {
+            let result = settings_read(api, base, device, &ant, true).await;
+            ViewEvent::Settings(Event::Read(ant, result.map_err(|e| format!("{e:#}"))))
+        }
+        Action::Credentials(order) => {
+            let event = registration_order(api, base, device, id, &order)
+                .await
+                .unwrap_or_else(|e| ants_tui::credentials::Event::Done(order, Err(format!("{e:#}"))));
+            ViewEvent::Credentials(event)
+        }
+        _ => anyhow::bail!("this is not a settings or credentials action"),
+    })
 }
 
 async fn decide(api: &HttpApi, base: &str, id: Uuid, approval: Uuid, verdict: ants_proto::Verdict) -> Result<()> {
@@ -3068,6 +4231,26 @@ async fn decide(api: &HttpApi, base: &str, id: Uuid, approval: Uuid, verdict: an
     )
     .await?;
     Ok(())
+}
+
+async fn allow_all(api: &HttpApi, base: &str, requests: &[ants_proto::ApprovalRequest]) -> Result<String> {
+    let mut allowed = 0;
+    let mut failed = Vec::new();
+    for request in requests {
+        match decide(api, base, Uuid::now_v7(), request.id, ants_proto::Verdict::AllowOnce).await {
+            Ok(()) => allowed += 1,
+            Err(e) => failed.push(format!("{}: {e:#}", ants_tui::tools::qualified(request))),
+        }
+    }
+    let (ant, kind) = requests.first().map_or(("", ""), |r| (r.ant.as_str(), r.tool.kind.as_str()));
+    let mut text = format!("allowed once {allowed} of {} {kind} requests of {ant}", requests.len());
+    if !failed.is_empty() {
+        let _ = write!(text, "; {} failed: {}", failed.len(), failed.join("; "));
+        if allowed == 0 {
+            anyhow::bail!(text);
+        }
+    }
+    Ok(text)
 }
 
 async fn change_thread(

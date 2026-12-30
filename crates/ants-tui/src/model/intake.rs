@@ -459,6 +459,11 @@ impl Model {
         let held = held::items(&self.data);
         self.data.held.settled(&held);
         if let Update::Resolved(request, state) = update {
+            for page in &mut self.pages {
+                if let Page::Home(home) = page {
+                    home.settled(&request);
+                }
+            }
             if let Some(asking) = self.asking_mut()
                 && !asking.settled(&request, &state)
             {

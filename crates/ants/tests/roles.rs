@@ -75,14 +75,16 @@ fn cli_exposes_user_commands_without_operator_roles() {
 }
 
 #[test]
-fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ants")).arg("chat").output().unwrap();
+fn chat_needs_a_terminal_instead_of_refusing_the_public_command() {
+    let config = std::env::temp_dir().join(format!("ants-no-chat-config-{}", uuid::Uuid::new_v4()));
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).env("ANTS_CONFIG", config).arg("chat").output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8(output.stderr).unwrap().contains("ants-jbg.18"));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("needs a terminal"), "{error}");
 }
 
 #[test]
-fn shipped_commands_are_present_and_chat_names_its_split_task() {
+fn shipped_commands_are_present_and_bare_ants_prints_help_without_a_terminal() {
     let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
     for command in ["assistant", "completions"] {
@@ -92,11 +94,9 @@ fn shipped_commands_are_present_and_chat_names_its_split_task() {
             "{command}: {help}"
         );
     }
-    for args in [vec![], vec!["chat"]] {
-        let result = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8(result.stderr).unwrap().contains("ants-jbg.18"));
-    }
+    let result = Command::new(env!("CARGO_BIN_EXE_ants")).output().unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout).unwrap().contains("Usage:"));
 }
 
 #[test]

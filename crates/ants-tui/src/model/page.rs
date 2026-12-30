@@ -59,6 +59,7 @@ impl Page {
             Self::Ant(page) => page.write(key).map(|action| action.map(To::Do)),
             Self::Channel(page) => page.write(key, data),
             Self::Team(page) => page.write(key, data),
+            Self::Credentials(page) => page.typed(key, data),
             _ => None,
         }
     }
@@ -73,6 +74,7 @@ impl Page {
             }
             Self::Channel(page) => page.paste(line),
             Self::Team(page) => page.paste(line),
+            Self::Credentials(page) => page.paste(line),
             Self::Ant(page) => line.chars().all(|c| page.write(Key::Char(c)).is_some()),
             _ => false,
         }

@@ -19,13 +19,12 @@ report the error, rather than guessing another service or queueing a message.
 The independent binary currently ships `ask`, `reply`, `inbox`, `thread`, `post`, `notes`, `react`, `answer`,
 `questions`, `tools`, `dead`, `queue`, `cancel`, `withdraw`, `channel`, `team`, `task`, `board`, `milestone`,
 `trail`, `remind`, `notify`, `spend`, `digest`, `status`, `watch`, `ant`, `machines`, `renew`, `keys`,
-`attachment` and `colony`. `chat` is tracked in `ants-jbg.18`; remaining commands and public route gaps are
-in `ants-jbg.19`. Operator commands remain in `ants-node` and `ants-server`. Human `ants channel create/set/add/remove/delete`
+`attachment`, `colony`, `assistant` and `chat`. Operator commands remain in `ants-node` and `ants-server`.
+Human `ants channel create/set/add/remove/delete`
 write the public directory; channel notification levels are public. `ants team` public mutations include
 create/set/add/remove/delete, owner and repair. Admin orders are public; `ants ant orders ANT [ORDER]` lists orders or
 reads a known id. `ants ant moves` lists active moves; `ants ant avatar` reads or changes identities. The `task`, `board`,
-`milestone`, `colony`, `assistant` and `trail` remaining grammars are shared with `ants-jbg.18.2`;
-porting the commands remains with `ants-jbg.19`; `ants-jbg.19.2` tracks the continuation after #547.
+`milestone`, `colony`, `assistant` and `trail` share their grammars with `ants chat`.
 `ants board create/set/pause/resume` writes the public directory.
 `ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
 `ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
@@ -174,7 +173,7 @@ ants thread show <thread>                           # read the thread
 ```
 
 Scripts read `--json` rather than the text, which changes: `ants channel show` and `ants notes` take it.
-`enroll` and `assistant` commands are tracked in `ants-jbg.19`.
+`ants assistant` shows or changes a grant and pre-allow rules over HTTP; operator enrollment uses `ants-node enroll`.
 
 Quote `'#channel'` or omit `#` (`ops`): an unquoted `#` starts a shell comment. Mutating channels
 (`ants channel create/set` with `--member <user>`, `ants channel add/remove <channel> <user>...`,
@@ -265,13 +264,14 @@ ants trail resume <run>                          # resume a stopped run
 ants trail tips triage                           # tips ants left on its steps, best first
 ```
 
-Starting a trail run, its `--yes`/`--follow` flags and per-run limit flags are tracked in `ants-jbg.19`.
+Start a saved trail with `ants trail run NAME [--yes] [--follow]` or `ants trail start NAME [--goal GOAL]`;
+per-run limits include `--steps`, `--at-once`, `--turns`, `--wall`, `--explore` and `--autopilot`.
 A run asking a human puts its questions in the run owner's inbox; answer them with `ants answer` only with what the user chose.
 
 Ants answering the steps of a saved trail leave tips for its later runs (`leave_tip`), vote on them (`vote_tip`)
 and search them (`trail_tips`) with MCP tools; each step carries the best few. Retire a tip only when the user asks.
 Ants save trails of their own with the `save_trail` MCP tool and remove only those with `remove_trail`.
-The independent CLI's trail save/remove operations are tracked in `ants-jbg.19`.
+`ants trail save FILE` stores a script and `ants trail rm NAME` removes one.
 
 - Before writing a trail-shaped script, find a saved trail for the task with the `find_trails` MCP tool, ranked by
   how its runs served such tasks; `ants trail list` and `ants trail show NAME` show the same ratings.

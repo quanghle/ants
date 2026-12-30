@@ -1,5 +1,10 @@
 //! The independently installable CLI; its user commands move here one area at a time.
 
+#![cfg_attr(
+    all(any(test, debug_assertions), target_os = "macos"),
+    allow(linker_messages, reason = "a debug binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -187,7 +192,22 @@ async fn run() -> Result<()> {
             remote::run(name, args, cli.server.as_deref(), cli.creds.as_deref(), cli.colony.as_deref()).await
         }
         None => {
-            anyhow::bail!("ants chat: the SSE terminal UI is tracked by ants-jbg.18")
+            use std::io::IsTerminal as _;
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                remote::run(
+                    "chat",
+                    remote::Args::default(),
+                    cli.server.as_deref(),
+                    cli.creds.as_deref(),
+                    cli.colony.as_deref(),
+                )
+                .await
+            } else {
+                use clap::CommandFactory as _;
+                Cli::command().print_help()?;
+                println!();
+                Ok(())
+            }
         }
     }
 }

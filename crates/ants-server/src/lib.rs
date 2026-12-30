@@ -651,6 +651,7 @@ impl Service {
                 | "/v1/colonies/{c}/ants/moves"
                 | "/v1/colonies/{c}/ants/{name}"
                 | "/v1/colonies/{c}/ants/{name}/avatar"
+                | "/v1/colonies/{c}/ants/{name}/settings"
                 | "/v1/colonies/{c}/ants/{name}/memories"
                 | "/v1/colonies/{c}/ants/{name}/orders"
                 | "/v1/colonies/{c}/ants/{name}/queue"

@@ -575,6 +575,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "IdentityPage" => page!(crate::AntIdentity),
         "MachinePage" => add::<super::MachinePage>(components),
         "AntQueue" => add::<super::AntQueue>(components),
+        "AntSharedSettings" => add::<super::AntSharedSettings>(components),
         "RegistrationPage" => page!(super::RegistrationPending),
         "DeviceKeyPage" => page!(super::DeviceEntry),
         "SpendPage" => add_named::<super::SpendPage>(name, components),

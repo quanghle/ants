@@ -633,6 +633,80 @@ pub(crate) async fn assistant(
     device: &Device,
     args: &[String],
 ) -> Result<()> {
+    output(assistant_value(api, base, human, device, args).await?)
+}
+
+pub(crate) async fn assistant_text(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: &Device,
+    args: &[String],
+) -> Result<String> {
+    let value = assistant_value(api, base, human, device, args).await?;
+    let words = words(args);
+    let op = words.first().map_or("show", String::as_str);
+    let target = words.get(1).map_or(human.as_str(), String::as_str);
+    Ok(match op {
+        "show" => {
+            let standing: ants_proto::api::AssistantStanding = serde_json::from_value(value)?;
+            if let Some(reason) = standing.refused {
+                format!("{target} has no verified assistant: {reason}")
+            } else if let Some(assistant) = standing.assistant {
+                let verification = if standing.verified { "verified" } else { "not verified" };
+                format!("{target} has assistant {assistant} ({verification})")
+            } else {
+                format!("{target} has no assistant")
+            }
+        }
+        "allow" => {
+            let record: PreAllow = serde_json::from_value(value)?;
+            if record.rules.is_empty() {
+                format!("{human} has no pre-allow rules")
+            } else {
+                format!(
+                    "decisions of {} for {human} take effect unconfirmed on: {}",
+                    record.assistant,
+                    record.rules.join(", ")
+                )
+            }
+        }
+        "set" | "clear" | "seal" => {
+            let record: AssistantGrant = serde_json::from_value(value)?;
+            match record.assistant {
+                Some(assistant) => format!("{human} has assistant {assistant}"),
+                None => format!("{human} has no assistant"),
+            }
+        }
+        "confirm" if words.len() == 1 => {
+            let held: ants_proto::api::AssistantHeld = serde_json::from_value(value)?;
+            let mut acts = held
+                .orders
+                .into_iter()
+                .map(|order| Act::Order { machine: order.machine, ant: order.ant, id: order.id }.qualified())
+                .collect::<Vec<_>>();
+            acts.extend(held.decisions.into_iter().map(|decision| decision.act.qualified()));
+            if acts.is_empty() {
+                format!("no decision or order of an assistant waits for {human} to confirm it")
+            } else {
+                acts.join(", ")
+            }
+        }
+        "confirm" => {
+            let verb = if flag(args, "--deny") { "denied" } else { "confirmed" };
+            format!("{verb}: {target}")
+        }
+        _ => bail!("unsupported assistant operation {op}"),
+    })
+}
+
+pub(crate) async fn assistant_value(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: &Device,
+    args: &[String],
+) -> Result<serde_json::Value> {
     let words = words(args);
     let op = words.first().map_or("show", String::as_str);
     let root = format!("humans/{}/assistant", id(human.as_str()));
@@ -642,7 +716,7 @@ pub(crate) async fn assistant(
             let standing =
                 call(api, request("GET", path(base, &format!("assistants/{}", id(&target))), None::<()>, None)?)
                     .await?;
-            output(standing)
+            Ok(standing)
         }
         "set" | "clear" => {
             let ant = if op == "set" { Some(words.get(1).context("give an ant")?.parse()?) } else { None };
@@ -655,7 +729,7 @@ pub(crate) async fn assistant(
             );
             grant.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&grant.signed())?);
             let tail = path(base, &root);
-            output(put(api, &tail, &grant, None).await?)
+            put(api, &tail, &grant, None).await
         }
         "allow" => {
             let previous: Option<PreAllow> = previous(api, base, &format!("{root}/pre-allow")).await?;
@@ -677,9 +751,11 @@ pub(crate) async fn assistant(
                 }
             }
             if words.len() == 1 && !flag(args, "--clear") {
-                return output(previous.unwrap_or_else(|| {
-                    PreAllow::new(human.clone(), assistant, rules, chrono::Utc::now(), device.jwt.clone())
-                }));
+                return Ok(serde_json::to_value(
+                    previous.filter(|record| record.assistant == assistant).unwrap_or_else(|| {
+                        PreAllow::new(human.clone(), assistant, rules, chrono::Utc::now(), device.jwt.clone())
+                    }),
+                )?);
             }
             let mut record = PreAllow::new(
                 human.clone(),
@@ -689,9 +765,9 @@ pub(crate) async fn assistant(
                 device.jwt.clone(),
             );
             record.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&record.signed())?);
-            output(put(api, &path(base, &format!("{root}/pre-allow")), &record, None).await?)
+            put(api, &path(base, &format!("{root}/pre-allow")), &record, None).await
         }
-        "confirm" => return assistant_confirm(api, base, human, device, args).await,
+        "confirm" => assistant_confirm(api, base, human, device, args).await,
         "seal" => {
             let target = words.get(1).context("give seal on or off")?;
             let current: AssistantGrant = previous(api, base, &root).await?.context("no assistant is designated")?;
@@ -714,21 +790,27 @@ pub(crate) async fn assistant(
             )
             .with_sealing(sealing);
             grant.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&grant.signed())?);
-            output(put(api, &path(base, &root), &grant, None).await?)
+            put(api, &path(base, &root), &grant, None).await
         }
         "enable" | "disable" | "key" => bail!("assistant {op} is local/operator-owned; use ants-node"),
         _ => bail!("unsupported assistant operation {op}"),
     }
 }
 
-async fn assistant_confirm(api: &HttpApi, base: &str, human: &UserId, device: &Device, args: &[String]) -> Result<()> {
+async fn assistant_confirm(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: &Device,
+    args: &[String],
+) -> Result<serde_json::Value> {
     let words = words(args);
     let root = format!("humans/{}/assistant", id(human.as_str()));
     let held: ants_proto::api::AssistantHeld = serde_json::from_value(
         call(api, request("GET", path(base, &format!("{root}/held")), None::<()>, None)?).await?,
     )?;
     if words.len() == 1 {
-        return output(held);
+        return Ok(serde_json::to_value(held)?);
     }
     let qualified = words.get(1).context("give an act")?;
     let (assistant, act, until) = held
@@ -752,19 +834,59 @@ async fn assistant_confirm(api: &HttpApi, base: &str, human: &UserId, device: &D
                 })
         })
         .context("act not found or no longer pending")?;
+    assistant_record(
+        api,
+        base,
+        human,
+        device,
+        &assistant,
+        (act, until),
+        if flag(args, "--deny") { ActAnswer::Deny } else { ActAnswer::Confirm },
+    )
+    .await
+}
+
+pub(crate) async fn assistant_answer(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: &Device,
+    held: &ants_tui::held::Item,
+    answer: ActAnswer,
+) -> Result<String> {
+    let assistant = held.assistant();
+    let act = held.act();
+    assistant_record(api, base, human, device, assistant, (act.clone(), held.expires_at()), answer).await?;
+    let verb = match answer {
+        ActAnswer::Confirm => "confirmed",
+        ActAnswer::Deny => "denied",
+    };
+    Ok(format!("{verb}: {assistant}'s {}", act.qualified()))
+}
+
+async fn assistant_record(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    device: &Device,
+    assistant: &UserId,
+    (act, until): (Act, chrono::DateTime<chrono::Utc>),
+    answer: ActAnswer,
+) -> Result<serde_json::Value> {
+    let root = format!("humans/{}/assistant", id(human.as_str()));
     let previous: Option<Confirmations> = previous(api, base, &format!("{root}/confirmations")).await?;
     let acts = Confirmations::answering(
         previous.as_ref().map_or(&[], |v| &v.acts),
-        &assistant,
-        act,
-        if flag(args, "--deny") { ActAnswer::Deny } else { ActAnswer::Confirm },
+        assistant,
+        act.clone(),
+        answer,
         until,
         chrono::Utc::now(),
     );
     let mut record =
         Confirmations::new(human.clone(), acts, issued(previous.as_ref().map(|v| v.issued_at)), device.jwt.clone());
     record.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&record.signed())?);
-    output(put(api, &path(base, &format!("{root}/confirmations")), &record, None).await?)
+    put(api, &path(base, &format!("{root}/confirmations")), &record, None).await
 }
 
 fn issued(before: Option<chrono::DateTime<chrono::Utc>>) -> chrono::DateTime<chrono::Utc> {
