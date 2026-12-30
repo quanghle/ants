@@ -290,6 +290,8 @@ A team, kept in `ants_teams` ([architecture.md](architecture.md)), has a lead, a
 
 ### Worker readiness
 
+`ants colony`, `ants ant show ANT`, and the ant view of `ants chat` name a prompt silent past its report limit: its thread, how long since its last progress (excluding daemon-held time), and `ants cancel ANT THREAD` to stop it. `ants colony --json` and `ants ant show ANT --json` carry it as `silent: {since, thread}` in the colony entry. `ants doctor` warns for open tasks assigned to a live ant whose prompt is silent and that nothing else holds, naming `ants queue ANT`, `ants cancel ANT THREAD` and `ants task assign ID WHO`.
+
 `ants ant show ANT` and the ant details in `ants chat` report the effective and requested harness, model and effort, messages in
 hand, ability to accept work and a next action. A busy worker can still accept work. The text view of `ants colony`
 notes the same report only for an ant needing attention: one not known to accept work, draining for a reload or

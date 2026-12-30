@@ -20,7 +20,7 @@ use crate::ants::avatars::{self, Faces};
 use crate::text::{ago, short, since};
 
 pub(super) use ants_tui::colony::worker;
-pub use ants_tui::colony::{Absent, EMPTY_COLONY, State, held, memory_low, sense_unkept, unserved};
+pub use ants_tui::colony::{Absent, EMPTY_COLONY, State, held, memory_low, sense_unkept, silent, unserved};
 
 /// The ant's escalation chain, leader first, or `-` for none.
 fn chain(entry: &ColonyEntry) -> String {
@@ -294,6 +294,7 @@ pub async fn show(nats: &crate::connection::Nats<'_>, json: bool, team: Option<U
             moved,
             workers(&entries, now),
             held(&entries, now),
+            silent(&entries, now),
             memory_low(&entries, now),
             sense_unkept(&entries),
             drifted(&entries),
@@ -315,6 +316,24 @@ mod tests {
     use super::*;
     use crate::test_support::Server;
     use crate::test_support::colony::entry;
+
+    #[test]
+    fn a_silent_prompt_names_the_thread_and_cancel_command_in_text_and_json() {
+        let now = Utc::now();
+        let thread: ants_proto::ThreadId = "t-quiet".parse().unwrap();
+        let mut quiet = entry("dev-a", 60, 5, now);
+        quiet.silent = Some(ants_proto::SilentPrompt { since: now - chrono::TimeDelta::minutes(12), thread });
+        assert!(held(std::slice::from_ref(&quiet), now).is_empty(), "the inbox is not held");
+        assert_eq!(
+            silent(&[quiet.clone(), entry("dev-b", 60, 5, now)], now),
+            ["dev-a: its prompt on thread t-quiet has shown no progress for 12m. Run `ants cancel dev-a t-quiet` to \
+              stop it."]
+        );
+        let shown = json(&quiet, now, &Faces::stdout(Default::default())).unwrap();
+        let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(shown["silent"]["thread"], "t-quiet");
+        assert_eq!(shown["silent"]["since"], serde_json::json!(quiet.silent.unwrap().since));
+    }
 
     #[test]
     fn an_ant_whose_sense_keeps_none_of_its_data_is_noted_with_why() {

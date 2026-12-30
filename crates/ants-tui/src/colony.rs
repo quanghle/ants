@@ -104,6 +104,16 @@ pub fn held(entries: &[ColonyEntry], now: DateTime<Utc>) -> Vec<String> {
         .collect()
 }
 
+/// The oldest silent prompt of each ant, and how to stop it; an ant's inbox is not held by it.
+pub fn silent(entries: &[ColonyEntry], now: DateTime<Utc>) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry.silent.as_ref().map(|silent| ants_client::readiness::silent_prompt(&entry.ant, silent, now))
+        })
+        .collect()
+}
+
 fn unserved_line(e: &ColonyEntry, now: DateTime<Utc>) -> Option<String> {
     let unserved = e.unserved.as_ref()?;
     if unserved.reload.is_some() {

@@ -1017,10 +1017,11 @@ impl Inbox<'_> {
                     if stall::shows_progress(&update) {
                         self.workload.progressed(thread, envelope.id);
                     }
-                    if stall.saw(&update)
-                        && let Some(report) = reported.take()
-                    {
-                        self.recovered(thread, report, Some("made progress again")).await;
+                    if stall.saw(&update) {
+                        self.workload.set_silent(thread, envelope.id, None);
+                        if let Some(report) = reported.take() {
+                            self.recovered(thread, report, Some("made progress again")).await;
+                        }
                     }
                     streamed.take(update);
                 }
@@ -1042,6 +1043,9 @@ impl Inbox<'_> {
                     let state = cancel.borrow_and_update().clone();
                     stop_deadline = stop_deadline.or(state.stop_deadline);
                     if let Some(by) = &state.first {
+                        if state.cut_by_cancel || matches!(by.why, Why::Steer | Why::Restart) {
+                            self.workload.set_silent(thread, envelope.id, None);
+                        }
                         tracing::info!(%thread, by = %by.by, why = ?by.why, "cancelling the prompt");
                     }
                 }
@@ -1057,8 +1061,12 @@ impl Inbox<'_> {
                     self.workload.held(thread, envelope.id, held.is_held());
                 },
                 stalled = stall.next(), if reached.is_none() && stop_deadline.is_none() => match stalled {
-                    Stalled::Report(after, n) => reported = self.report_stall(incoming, seq, after, n).await,
+                    Stalled::Report(after, n) => {
+                        self.workload.set_silent(thread, envelope.id, Some(wall_time_of(stall.last_progress())));
+                        reported = self.report_stall(incoming, seq, after, n).await;
+                    },
                     Stalled::Cancel(after) => {
+                        self.workload.set_silent(thread, envelope.id, None);
                         stall_cut = self.stop_stalled(thread, after, &cancellable, &mut stop_deadline);
                     }
                 },
@@ -1078,6 +1086,7 @@ impl Inbox<'_> {
         if went_on {
             self.workload.progressed(thread, envelope.id);
         }
+        self.workload.set_silent(thread, envelope.id, None);
         let terminal_report = match reported {
             Some(Reported { id, human: None }) if cancelled_for_stall && !went_on => Some(id),
             Some(report) => {

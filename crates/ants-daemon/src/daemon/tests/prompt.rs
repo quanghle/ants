@@ -481,6 +481,13 @@ async fn a_prompt_past_its_limit_is_cancelled_and_the_human_told() {
     assert_eq!(bus.unacked().await, 0);
 }
 
+/// The silent prompt dev-a's colony entry shows, as its next heartbeat stamps it.
+fn shown_silent(workload: &crate::colony::Workload) -> Option<ants_proto::SilentPrompt> {
+    let mut entry = ants_test_support::colony_entry("dev-a", "m1");
+    workload.stamp(&mut entry);
+    entry.silent
+}
+
 #[tokio::test]
 async fn cancelling_a_reported_stall_updates_the_escalation_at_level_two() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
@@ -511,6 +518,7 @@ async fn cancelling_a_reported_stall_updates_the_escalation_at_level_two() {
             report.text
         );
         assert_eq!(log.locked().cancelled, 0, "reported, not cancelled yet");
+        assert_eq!(shown_silent(&bus.workload).map(|silent| silent.thread), Some(t1.clone()));
         let one = report.escalation.expect("a stall escalation");
         let ants_proto::Hop::Chain { escalation: two, .. } = one.up(std::slice::from_ref(&boss), 2) else {
             panic!("lead can climb to boss");
@@ -522,6 +530,7 @@ async fn cancelling_a_reported_stall_updates_the_escalation_at_level_two() {
 
         let reply = next_envelope(&mut to_dev_b).await;
         assert_eq!(reply.text, "partial\n\n[ants] No progress for 3s; the prompt was cancelled.");
+        assert_eq!(shown_silent(&bus.workload), None, "the cancel clears it");
         assert_eq!(next_reply(&mut to_dev_b).await, (t1.clone(), "after".to_owned()), "the thread goes on");
         let pending = bus.ledger.pending(&t1).await.unwrap().expect("terminal cap");
         assert_eq!((pending.escalation.level, &pending.escalation.leader, pending.to), (2, &boss, vec![boss.clone()]));
@@ -571,11 +580,15 @@ async fn a_prompt_reported_that_goes_on_closes_the_report_and_tells_the_chain() 
             assert!(report.text.contains("The prompt shows no progress for 1s"), "{}", report.text);
             assert!(report.escalation.is_some(), "an escalation");
             assert!(bus.ledger.pending(&t1).await.unwrap().is_some());
+            let silent = shown_silent(&bus.workload).expect("the colony shows the silent prompt");
+            assert_eq!(silent.thread, t1);
+            assert!(silent.since <= chrono::Utc::now() - chrono::TimeDelta::seconds(1), "since its last progress");
             gate.add_permits(1);
             let recovered = next_envelope(&mut to_lead).await;
             assert_eq!(recovered.notice, Some(ants_proto::NoticeKind::Stalled));
             assert!(recovered.text.contains("made progress again"), "{}", recovered.text);
             assert_eq!(recovered.escalation, None, "nothing to decide");
+            assert_eq!(shown_silent(&bus.workload), None, "progress clears it");
         }
         let (thread, reply) = next_reply(&mut to_dev_b).await;
         assert_eq!(thread, t1);
@@ -584,6 +597,45 @@ async fn a_prompt_reported_that_goes_on_closes_the_report_and_tells_the_chain() 
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_running_tool_report_keeps_the_actual_last_progress_in_the_colony() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits.stall_report = Some(Duration::from_secs(10));
+    let (launch, _, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let thread = ThreadId::generate();
+    let mut statuses = bus.client.subscribe(subject::status(&bus.dev, &thread)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    bus.send(&thread, "hold tools 1 hold-again").await;
+
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        gate.add_permits(1);
+        let tool_at = loop {
+            let msg = timeout(WAIT, statuses.next()).await.expect("no tool status").unwrap();
+            let event: StatusEvent = serde_json::from_slice(&msg.payload).unwrap();
+            if matches!(event.update, StatusUpdate::Tool { id, .. } if id == "call-0") {
+                break event.at;
+            }
+        };
+        let report = next_envelope(&mut to_human).await;
+        assert_eq!(report.notice, Some(ants_proto::NoticeKind::Stalled));
+        let silent = shown_silent(&bus.workload).expect("the colony publishes the reported prompt");
+        assert_eq!(silent.thread, thread);
+        assert!(silent.since >= tool_at - chrono::TimeDelta::milliseconds(500), "{silent:?} at {tool_at}");
+        assert!(silent.since <= tool_at + chrono::TimeDelta::milliseconds(500), "{silent:?} at {tool_at}");
+        assert!(report.sent_at - tool_at >= chrono::TimeDelta::seconds(10), "the running tool gets report grace");
+        gate.add_permits(1);
+        let recovered = next_envelope(&mut to_human).await;
+        assert!(recovered.text.contains("made progress again"), "{}", recovered.text);
+        next_reply(&mut to_human).await;
+        assert_eq!(shown_silent(&bus.workload), None);
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
     assert_eq!(bus.unacked().await, 0);
 }
 

@@ -102,6 +102,11 @@ impl Stall {
         self.cancelled
     }
 
+    /// The actual latest progress, shifted past any held interval; not the report time or its running-tool grace.
+    pub(super) fn last_progress(&self) -> Instant {
+        self.last
+    }
+
     /// Exclude only the held interval since the last progress, even across overlapping holds.
     pub(super) fn hold(&mut self, held: bool) {
         if held {
@@ -237,15 +242,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn progress_during_overlapping_holds_restarts_the_count_at_release() {
         let mut stall = stall(10, 30);
+        let admitted = stall.last_progress();
         stall.hold(true);
         tokio::time::sleep(Duration::from_secs(5)).await;
         stall.progressed();
+        let progress = stall.last_progress();
+        assert_eq!(progress - admitted, Duration::from_secs(5));
         tokio::time::sleep(Duration::from_secs(4)).await;
         stall.hold(true);
         stall.hold(false);
         let released = Instant::now();
+        assert_eq!(stall.last_progress(), released, "only the held interval after progress is excluded");
         assert_eq!(stall.next().await, Stalled::Report(Duration::from_secs(10), 1));
         assert_eq!(released.elapsed(), Duration::from_secs(10));
+        assert_eq!(stall.last_progress(), released, "the report itself is not progress");
     }
 
     #[tokio::test(start_paused = true)]
@@ -296,6 +306,9 @@ mod tests {
         let started = Instant::now();
         assert_eq!(stall.next().await, Stalled::Report(Duration::from_mins(10), 1));
         assert_eq!(started.elapsed(), Duration::from_mins(10) + REPORT_SETTLE, "the report waits for the call's limit");
+        assert_eq!(stall.last_progress(), started, "the report grace is not progress");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(stall.last_progress(), started, "a later report time is not progress either");
         assert_eq!(stall.next().await, Stalled::Cancel(Duration::from_mins(20)), "no second report");
         assert_eq!(started.elapsed(), Duration::from_mins(20), "the cut comes on time");
     }

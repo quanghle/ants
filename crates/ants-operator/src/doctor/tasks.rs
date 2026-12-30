@@ -17,8 +17,8 @@ use ants_daemon::tasks::leads::Clocks;
 use ants_daemon::tasks::{Stores, keeper};
 use ants_proto::{
     Assignee, AttemptEnd, BOARDS_BUCKET, Board, ChannelId, ColonyEntry, ColonySettings, FORGE_STATE_BUCKET, Requester,
-    TASK_QUEUE_BUCKET, TASKS_BUCKET, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState,
-    TeamDirectory, TrailRule, UserId, subject,
+    TASK_QUEUE_BUCKET, TASKS_BUCKET, Task, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest,
+    TaskState, TeamDirectory, TrailRule, UserId, subject,
 };
 use chrono::{DateTime, Utc};
 
@@ -389,21 +389,64 @@ pub(super) struct Look<'a> {
     pub channels: Option<&'a [ChannelId]>,
 }
 
-/// Whether no daemon serves `ant`: none is live, one cannot read its inbox, or one drains it past its reload's deadline
-/// or as removed from its config.
-fn unserved_by_any_daemon(ant: &UserId, colony: &[ColonyEntry], now: DateTime<Utc>) -> bool {
+/// The open tasks whose assignees no daemon serves or whose live dispatching ant has a silent prompt.
+fn assignee_findings(check: &str, tasks: &[&Task], colony: &[ColonyEntry], now: DateTime<Utc>) -> Vec<Check> {
     use ants_client::readiness::{Drain, Hold};
-    matches!(
-        ants_client::readiness::hold_of(ant, colony, now),
-        Some(Hold::Offline { .. } | Hold::Unserved { drain: None | Some(Drain::ReloadOverdue | Drain::Removal), .. })
-    )
+    let mut assignees: BTreeMap<&UserId, Vec<&str>> = BTreeMap::new();
+    for task in tasks {
+        if let Some(Assignee::Ant { ant }) = &task.assignee {
+            assignees.entry(ant).or_default().push(task.id.as_str());
+        }
+    }
+    let (mut unserved, mut silent) = (Vec::new(), Vec::new());
+    for (ant, ids) in assignees {
+        match ants_client::readiness::hold_of(ant, colony, now) {
+            Some(
+                Hold::Offline { .. } | Hold::Unserved { drain: None | Some(Drain::ReloadOverdue | Drain::Removal), .. },
+            ) => {
+                unserved.push(Check::warn(
+                    check,
+                    format!("{} assigned to {ant}, which no daemon serves, waiting", counted(&ids, "open task")),
+                    vec![format!("serve {ant}, or `ants task assign ID WHO` to another")],
+                ));
+            }
+            Some(Hold::Silent { .. }) => {
+                let quiet = colony
+                    .iter()
+                    .filter(|e| e.ant == *ant && ants_daemon::colony::is_live(e, now))
+                    .max_by_key(|e| e.heartbeat_at)
+                    .filter(|e| e.dispatches())
+                    .and_then(|e| e.silent.as_ref());
+                if let Some(quiet) = quiet {
+                    let silence = crate::text::short(crate::text::since(quiet.since, now));
+                    silent.push(Check::warn(
+                        check,
+                        format!(
+                            "{} assigned to {ant}, whose prompt on thread {} has shown no progress for {silence}",
+                            counted(&ids, "open task"),
+                            quiet.thread
+                        ),
+                        vec![format!(
+                            "`ants queue {ant}` shows the prompt, `ants cancel {ant} {}` cancels it, or `ants task assign ID WHO` \
+                             to another",
+                            quiet.thread
+                        )],
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    unserved.extend(silent);
+    unserved
 }
 
 /// What is wrong with the boards of `look` at `now`, a check per board and finding: a team with no lead, nor any team
 /// above it, whose tasks get no clocks, stalls, digest or owner's notices; a channel named that does not exist, when
 /// the channels were read, so the threads of its tasks start as their ants' own; open tasks assigned to an ant no
-/// daemon serves, when the colony was read; stalled tasks; and tasks past their clock in `clocks` not stalled yet,
-/// which no lead's daemon stalls. Else one check counting the boards and their open tasks.
+/// daemon serves or whose live dispatching ant has a silent prompt, when the colony was read; stalled tasks; and tasks
+/// past their clock in `clocks` not stalled yet, which no lead's daemon stalls. Else one check counting the boards and
+/// their open tasks.
 pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> Vec<Check> {
     let mut checks = Vec::new();
     let mut open = 0;
@@ -443,21 +486,7 @@ pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> 
             ));
         }
         if let Some(colony) = look.colony {
-            let mut unserved: BTreeMap<&UserId, Vec<&str>> = BTreeMap::new();
-            for task in &tasks {
-                if let Some(Assignee::Ant { ant }) = &task.assignee
-                    && unserved_by_any_daemon(ant, colony, now)
-                {
-                    unserved.entry(ant).or_default().push(task.id.as_str());
-                }
-            }
-            for (ant, ids) in unserved {
-                checks.push(Check::warn(
-                    &check,
-                    format!("{} assigned to {ant}, which no daemon serves, waiting", counted(&ids, "open task")),
-                    vec![format!("serve {ant}, or `ants task assign ID WHO` to another")],
-                ));
-            }
+            checks.extend(assignee_findings(&check, &tasks, colony, now));
         }
         let stalled: Vec<&str> =
             tasks.iter().filter(|t| t.state == TaskState::Stalled).map(|t| t.id.as_str()).collect();

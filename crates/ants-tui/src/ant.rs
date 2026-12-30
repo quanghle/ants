@@ -516,7 +516,12 @@ fn status(
     let mut lines = Vec::new();
     let moved = data.looks.identity(ant).and_then(|i| i.moved.as_ref());
     let holds = if moved.is_none() && super::nav::awaiting(data, ant, now) {
-        vec![super::nav::AWAITING.to_owned()]
+        let mut holds = vec![super::nav::AWAITING.to_owned()];
+        if let Some(silent) = entry.and_then(|e| e.silent.as_ref()) {
+            let line = ants_client::readiness::silent_prompt(ant, silent, now);
+            holds.push(line.strip_prefix(&format!("{ant}: ")).unwrap_or(&line).to_owned());
+        }
+        holds
     } else {
         crate::ant::holds(ant, entry, moved, now)
     };
@@ -619,11 +624,16 @@ pub fn holds(
     }
     let entries = std::slice::from_ref(e);
     let prefix = format!("{ant}: ");
-    [crate::colony::held(entries, now), crate::colony::memory_low(entries, now), crate::colony::sense_unkept(entries)]
-        .concat()
-        .into_iter()
-        .map(|line| line.strip_prefix(&prefix).map_or_else(|| line.clone(), str::to_owned))
-        .collect()
+    [
+        crate::colony::held(entries, now),
+        crate::colony::silent(entries, now),
+        crate::colony::memory_low(entries, now),
+        crate::colony::sense_unkept(entries),
+    ]
+    .concat()
+    .into_iter()
+    .map(|line| line.strip_prefix(&prefix).map_or_else(|| line.clone(), str::to_owned))
+    .collect()
 }
 
 pub fn moved_line(ant: &UserId, mark: &ants_proto::MovedMark, now: DateTime<Utc>) -> String {
@@ -737,6 +747,21 @@ mod tests {
         assert_eq!(m.focus, crate::model::Focus::View);
         m.key(Key::Esc, at(3));
         assert_eq!(m.focus, crate::model::Focus::Nav, "then Esc goes back");
+    }
+
+    #[test]
+    fn a_silent_prompt_shows_its_thread_and_cancel_command_in_the_ant_view() {
+        let mut m = model();
+        let mut dev = entry("dev-a", 3600, 2, at(2));
+        dev.silent = Some(ants_proto::SilentPrompt {
+            since: at(2) - chrono::TimeDelta::minutes(12),
+            thread: "t-quiet".parse().unwrap(),
+        });
+        m.data.live.colony(vec![dev], at(2));
+        m.select(nav::Item::Ant(user("dev-a")));
+        let shown = screen(&m, 160, 36, at(3));
+        assert!(shown.contains("its prompt on thread t-quiet has shown no progress for 12m"), "{shown}");
+        assert!(shown.contains("ants cancel dev-a t-quiet"), "{shown}");
     }
 
     #[test]

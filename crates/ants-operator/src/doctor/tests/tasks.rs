@@ -146,10 +146,83 @@ fn a_team_without_a_lead_a_missing_channel_unserved_assignees_stalled_and_overdu
     assert!(ot[0].detail.starts_with("team orphans has no lead"), "{}", ot[0]);
     assert_eq!(ot[0].fix, ["ants team set orphans --lead ANT"]);
 
+    // A live assignee with a silent prompt is named with its thread and how long.
+    let mut quiet = entry("dev-b", 60, 5, now());
+    let thread: ants_proto::ThreadId = "t-quiet".parse().unwrap();
+    quiet.silent = Some(ants_proto::SilentPrompt { since: now() - TimeDelta::minutes(14), thread });
+    let both = [colony[0].clone(), quiet.clone()];
+    let checks = findings(&Look { colony: Some(&both), ..look }, &Clocks::default(), now());
+    let sq = named(&checks, "board sq");
+    assert_eq!(
+        sq[1].detail,
+        "1 open task (sq-b) assigned to dev-b, whose prompt on thread t-quiet has shown no progress for 14m"
+    );
+    assert_eq!(
+        sq[1].fix,
+        [
+            "`ants queue dev-b` shows the prompt, `ants cancel dev-b t-quiet` cancels it, or `ants task assign ID WHO` to \
+          another"
+        ]
+    );
+    let mut stale = quiet.clone();
+    stale.heartbeat_at = now() - TimeDelta::minutes(1);
+    let mut healthy = entry("dev-b", 60, 5, now());
+    healthy.silent = None;
+    let mut offline = healthy.clone();
+    offline.signed_out = Some(ants_proto::SignInNeeded { since: now(), sign_in: None });
+    offline.silent = quiet.silent.clone();
+    let mut dispatch_off = healthy.clone();
+    dispatch_off.dispatch = Some(false);
+    dispatch_off.silent = quiet.silent;
+    for e in [stale, healthy, offline, dispatch_off] {
+        let both = [colony[0].clone(), e];
+        let checks = findings(&Look { colony: Some(&both), ..look }, &Clocks::default(), now());
+        assert!(!checks.iter().any(|c| c.detail.contains("no progress")), "{checks:?}");
+    }
+
     // Without the colony read, no ant is said unserved; without the channels read, no channel missing.
     let look = Look { colony: None, channels: None, ..look };
     let checks = findings(&look, &Clocks::default(), now());
     assert!(!checks.iter().any(|c| c.detail.contains("no daemon serves") || c.detail.contains("#gone")), "{checks:?}");
+}
+
+#[test]
+fn silent_assignee_warnings_group_open_tasks_and_use_the_latest_live_entry() {
+    let directory = directory();
+    let boards = [board("sq", "squid")];
+    let tasks = [
+        task("sq-a", "dev-a", TaskState::Open),
+        task("sq-b", "dev-a", TaskState::Open),
+        task("sq-c", "dev-a", TaskState::Done),
+        task("sq-d", "dev-b", TaskState::Open),
+    ];
+    let mut silent = entry("dev-a", 60, 5, now());
+    silent.silent =
+        Some(ants_proto::SilentPrompt { since: now() - TimeDelta::minutes(12), thread: "t-quiet".parse().unwrap() });
+    let mut stale = silent.clone();
+    stale.heartbeat_at = now() - TimeDelta::minutes(2);
+    let mut healthy = entry("dev-a", 60, 5, now());
+    healthy.heartbeat_at += TimeDelta::seconds(1);
+    let colony = [entry("dev-b", 60, 5, now()), stale, silent.clone()];
+    let look = Look {
+        boards: &boards,
+        tasks: &tasks,
+        directory: &directory,
+        entries: &[],
+        colony: Some(&colony),
+        channels: None,
+    };
+    let checks = findings(&look, &Clocks::default(), now());
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, Status::Warn);
+    assert!(checks[0].detail.contains("2 open tasks (sq-a, sq-b) assigned to dev-a"), "{}", checks[0]);
+    assert!(checks[0].detail.contains("thread t-quiet has shown no progress for 12m"), "{}", checks[0]);
+    assert!(checks[0].fix[0].contains("ants cancel dev-a t-quiet"), "{}", checks[0]);
+
+    let colony = [entry("dev-b", 60, 5, now()), silent, healthy];
+    let checks = findings(&Look { colony: Some(&colony), ..look }, &Clocks::default(), now());
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, Status::Ok, "{}", checks[0]);
 }
 
 #[tokio::test]

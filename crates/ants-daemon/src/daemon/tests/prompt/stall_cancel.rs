@@ -62,6 +62,7 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
         );
         let quiet = cancel_after + Duration::from_secs(1);
         assert!(timeout(quiet, to_human.next()).await.is_err(), "a prompt waiting for a slot cannot stall");
+        assert_eq!(super::shown_silent(&bus.workload), None, "queued prompts are not marked silent");
         assert_eq!(log.locked().prompted, 1);
 
         let released = tokio::time::Instant::now();
@@ -71,6 +72,7 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
         assert_eq!(report.thread_id, thread);
         assert_eq!(report.notice, Some(ants_proto::NoticeKind::Stalled));
         assert!(report.text.contains("no progress for 1s"), "{}", report.text);
+        assert_eq!(super::shown_silent(&bus.workload).map(|silent| silent.thread), Some(thread.clone()));
         assert!(released.elapsed() >= report_after, "silence before admission counted toward the report");
         assert_eq!(log.locked().prompted, 2);
         let mut admitted = false;
@@ -87,11 +89,47 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
         let reply = next_envelope(&mut to_human).await;
         assert_eq!(reply.thread_id, thread);
         assert_eq!(reply.text, "[ants] No progress for 2s; the prompt was cancelled.");
+        assert_eq!(super::shown_silent(&bus.workload), None, "the stall cancel clears it");
         assert_eq!(ends_on(&bus, &thread, 1).await[0].1.how, PromptEnd::Capped);
         stop.add_permits(1);
     };
     timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
     assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn explicit_cancellation_and_normal_completion_clear_a_reported_silence() {
+    for explicit in [true, false] {
+        let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+        bus.limits.stall_report = Some(Duration::from_secs(1));
+        let (launch, log, gate) = fake::launch();
+        let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+        let thread = ThreadId::generate();
+        let stop = Arc::new(Semaphore::new(0));
+        let check = async {
+            bus.send(&thread, "hold forever").await;
+            let report = next_envelope(&mut to_human).await;
+            assert_eq!(report.thread_id, thread);
+            assert_eq!(report.notice, Some(ants_proto::NoticeKind::Stalled));
+            assert_eq!(super::shown_silent(&bus.workload).map(|silent| silent.thread), Some(thread.clone()));
+            if explicit {
+                assert!(cancel(&bus, &thread).await);
+                let reply = next_envelope(&mut to_human).await;
+                assert!(reply.text.contains("cancelled by human"), "{}", reply.text);
+            } else {
+                gate.add_permits(1);
+                let reply = next_envelope(&mut to_human).await;
+                assert!(reply.text.contains("made progress again") || reply.text.contains("ended"), "{}", reply.text);
+                let (_, text) = next_reply(&mut to_human).await;
+                assert!(text.ends_with("hold forever"), "{text}");
+            }
+            assert_eq!(super::shown_silent(&bus.workload), None);
+            stop.add_permits(1);
+        };
+        timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
+        assert_eq!(bus.unacked().await, 0);
+        assert_eq!(log.locked().prompted, 1, "neither completion retries the prompt");
+    }
 }
 
 #[tokio::test]

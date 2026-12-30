@@ -99,6 +99,16 @@ impl<'a> Readiness<'a> {
 /// told.
 pub const NOT_ACCEPTING_GRACE: TimeDelta = TimeDelta::minutes(10);
 
+/// The operator note for a prompt that passed its stall report limit, including how to stop it.
+pub fn silent_prompt(ant: &UserId, silent: &ants_proto::SilentPrompt, now: DateTime<Utc>) -> String {
+    format!(
+        "{ant}: its prompt on thread {} has shown no progress for {}. Run `ants cancel {ant} {}` to stop it.",
+        silent.thread,
+        crate::text::short(crate::text::since(silent.since, now)),
+        silent.thread
+    )
+}
+
 /// What holds an ant from the tasks due to it, as its newest live colony entry shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {

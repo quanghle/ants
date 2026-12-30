@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ants_proto::{
     Activity, ColonyEntry, DailySpendCap, HarnessAgent, HarnessFailing, HarnessLimit, MemoryLow, Paused,
-    ServingFallback, SignInNeeded, ThreadId, Uuid, WakeQueue, WakeQueueTurn,
+    ServingFallback, SignInNeeded, SilentPrompt, ThreadId, Uuid, WakeQueue, WakeQueueTurn,
 };
 use chrono::{DateTime, Days, Utc};
 use tokio::sync::Notify;
@@ -38,6 +38,15 @@ struct Running {
     progress_at: Option<DateTime<Utc>>,
     held_since: Option<DateTime<Utc>>,
     capacity: Option<ants_proto::WakeCapacityHold>,
+    silent: Option<DateTime<Utc>>,
+}
+
+fn oldest_silent(running: &BTreeMap<(ThreadId, Uuid), Running>) -> Option<SilentPrompt> {
+    running
+        .iter()
+        .filter_map(|((thread, message), turn)| turn.silent.map(|since| (since, thread, message)))
+        .min_by(|(a, at, am), (b, bt, bm)| a.cmp(b).then_with(|| at.cmp(bt)).then_with(|| am.cmp(bm)))
+        .map(|(since, thread, _)| SilentPrompt { since, thread: thread.clone() })
 }
 
 /// The fields of a [`ColonyEntry`] a [`Workload`] holds as they are shown, each named as in the entry.
@@ -169,9 +178,10 @@ impl Workload {
     fn start(&self, thread: Option<ThreadId>, message: Option<Uuid>, wake: Option<String>) -> Working<'_> {
         let key = thread.zip(message);
         if let Some(key) = &key {
-            self.running
-                .locked()
-                .insert(key.clone(), Running { wake, progress_at: None, held_since: None, capacity: None });
+            self.running.locked().insert(
+                key.clone(),
+                Running { wake, progress_at: None, held_since: None, capacity: None, silent: None },
+            );
         }
         if self.handling.fetch_add(1, Ordering::Relaxed) == 0 {
             self.changed.notify_one();
@@ -209,22 +219,49 @@ impl Workload {
 
     /// The harness made progress: a tool call's start or change, text, a thought or a plan.
     pub(crate) fn progressed(&self, thread: &ThreadId, message: Uuid) {
-        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message)) {
+        let mut running = self.running.locked();
+        let old = oldest_silent(&running);
+        if let Some(turn) = running.get_mut(&(thread.clone(), message)) {
             turn.progress_at = Some(Utc::now());
             turn.capacity = None;
+            turn.silent = None;
+        }
+        if old != oldest_silent(&running) {
+            self.changed.notify_one();
+        }
+    }
+
+    /// The prompt on `thread` passed its stall report; `None` clears only this message, never another on the thread.
+    pub(crate) fn set_silent(&self, thread: &ThreadId, message: Uuid, since: Option<DateTime<Utc>>) {
+        let mut running = self.running.locked();
+        let old = oldest_silent(&running);
+        if let Some(turn) = running.get_mut(&(thread.clone(), message)) {
+            turn.silent = since;
+        }
+        if old != oldest_silent(&running) {
+            self.changed.notify_one();
         }
     }
 
     /// Exclude only the time the daemon holds the prompt, including overlapping holds.
     pub(crate) fn held(&self, thread: &ThreadId, message: Uuid, held: bool) {
-        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message)) {
+        let mut running = self.running.locked();
+        let old = oldest_silent(&running);
+        if let Some(turn) = running.get_mut(&(thread.clone(), message)) {
             if held {
                 turn.held_since.get_or_insert_with(Utc::now);
-            } else if let Some(since) = turn.held_since.take()
-                && let Some(progress) = turn.progress_at.as_mut()
-            {
-                *progress += Utc::now() - since.max(*progress);
+            } else if let Some(since) = turn.held_since.take() {
+                let now = Utc::now();
+                if let Some(progress) = turn.progress_at.as_mut() {
+                    *progress += now - since.max(*progress);
+                }
+                if let Some(silent) = turn.silent.as_mut() {
+                    *silent += now - since.max(*silent);
+                }
             }
+        }
+        if old != oldest_silent(&running) {
+            self.changed.notify_one();
         }
     }
 
@@ -381,6 +418,7 @@ impl Workload {
         let capacity = shown.wake_capacity;
         let stall = shown.wake_stall;
         shown.stamp(entry);
+        entry.silent = oldest_silent(&self.running.locked());
         self.stamp_queue(entry, capacity, stall);
     }
 
@@ -414,6 +452,7 @@ impl Workload {
         let capacity = shown.wake_capacity;
         let stall = shown.wake_stall;
         shown.stamp(&mut stamped);
+        stamped.silent = oldest_silent(&self.running.locked());
         self.stamp_queue(&mut stamped, capacity, stall);
         entry.activity == self.activity() && stamped == *entry
     }
@@ -434,7 +473,12 @@ impl Drop for Working<'_> {
     fn drop(&mut self) {
         let workload = self.workload;
         if let Some(key) = &self.key {
-            workload.running.locked().remove(key);
+            let mut running = workload.running.locked();
+            let old = oldest_silent(&running);
+            running.remove(key);
+            if old != oldest_silent(&running) {
+                workload.changed.notify_one();
+            }
         }
         *workload.worked.locked() = Some(Utc::now());
         if workload.handling.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -523,6 +567,81 @@ mod tests {
         assert_eq!(workload.running.locked().get(&(thread.clone(), envelope.id)).unwrap().progress_at, latest);
         drop(working);
         assert_eq!(workload.prompt_place(&thread, envelope.id), None);
+    }
+
+    #[test]
+    fn silent_prompts_publish_the_oldest_by_message_clear_on_progress_and_notify_the_next_heartbeat() {
+        let workload = Workload::default();
+        let mut stamped = entry("dev-a", &[]);
+        let (one, two): (ThreadId, ThreadId) = ("a".parse().unwrap(), "b".parse().unwrap());
+        let envelope = |thread: &ThreadId| {
+            ants_proto::Envelope::on_thread(
+                thread.clone(),
+                ants_test_support::human(),
+                ants_test_support::user("dev-a"),
+                "go",
+            )
+        };
+        let (first, second, third) = (envelope(&one), envelope(&two), envelope(&one));
+        let (first_work, second_work, third_work) =
+            (workload.working_on(&first), workload.working_on(&second), workload.working_on(&third));
+        assert!(futures::FutureExt::now_or_never(workload.changed.notified()).is_some(), "starting work wakes");
+        let (older, newer) = (Utc::now() - chrono::TimeDelta::minutes(10), Utc::now());
+        workload.set_silent(&two, second.id, Some(newer));
+        assert!(futures::FutureExt::now_or_never(workload.changed.notified()).is_some());
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.silent, Some(SilentPrompt { since: newer, thread: two.clone() }));
+        workload.set_silent(&one, first.id, Some(older));
+        workload.set_silent(&one, third.id, Some(older));
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.silent, Some(SilentPrompt { since: older, thread: one.clone() }));
+        assert!(futures::FutureExt::now_or_never(workload.changed.notified()).is_some(), "a new oldest wakes");
+        workload.set_silent(&one, first.id, None);
+        assert!(workload.shown_by(&stamped), "a second message on the same thread remains silent");
+        workload.progressed(&one, third.id);
+        assert!(!workload.shown_by(&stamped), "the next oldest is due");
+        assert!(futures::FutureExt::now_or_never(workload.changed.notified()).is_some());
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.silent, Some(SilentPrompt { since: newer, thread: two }));
+        workload.set_silent(&one, third.id, None);
+        assert!(workload.shown_by(&stamped), "clearing an old message cannot clear another's silence");
+        drop(second_work);
+        assert!(!workload.shown_by(&stamped), "dropping a silent prompt clears it");
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.silent, None);
+        drop((first_work, third_work));
+    }
+
+    #[test]
+    fn held_time_moves_a_silent_prompt_without_losing_its_heartbeat_order() {
+        let workload = Workload::default();
+        let mut stamped = entry("dev-a", &[]);
+        let (one, two): (ThreadId, ThreadId) = ("a".parse().unwrap(), "b".parse().unwrap());
+        let envelope = |thread: &ThreadId| {
+            ants_proto::Envelope::on_thread(
+                thread.clone(),
+                ants_test_support::human(),
+                ants_test_support::user("dev-a"),
+                "go",
+            )
+        };
+        let (first, second) = (envelope(&one), envelope(&two));
+        let (_first, _second) = (workload.working_on(&first), workload.working_on(&second));
+        let old = Utc::now() - chrono::TimeDelta::hours(1);
+        workload.set_silent(&one, first.id, Some(old));
+        workload.set_silent(&two, second.id, Some(old + chrono::TimeDelta::minutes(5)));
+        workload.held(&one, first.id, true);
+        workload.held(&one, first.id, true);
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.silent.as_ref().unwrap().thread, one);
+        workload.held(&one, first.id, false);
+        workload.stamp(&mut stamped);
+        assert!(stamped.silent.as_ref().unwrap().since >= old);
+        assert_eq!(stamped.silent.as_ref().unwrap().thread, one);
+        let newer = old + chrono::TimeDelta::minutes(10);
+        workload.set_silent(&one, first.id, Some(newer));
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.silent, Some(SilentPrompt { since: old + chrono::TimeDelta::minutes(5), thread: two }));
     }
 
     #[test]
