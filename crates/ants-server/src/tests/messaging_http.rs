@@ -2844,6 +2844,175 @@ async fn messaging_search_drops_forged_inbox_and_channel_payloads_before_listing
 }
 
 #[tokio::test]
+async fn messaging_search_validates_delivered_variants_before_paging_and_listing_threads() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let alice: UserId = "alice".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let thread = ThreadId::generate();
+    let standalone = ThreadId::generate();
+    let valid = publish_search_variants(&js, &alice, &bob, &ant, &thread, &standalone).await;
+
+    for path in [
+        "/messages/search?grep=hybrid&limit=1",
+        "/messages/search?type=post&grep=hybrid&limit=1",
+        "/messages/search?type=note&grep=hybrid&limit=1",
+        "/threads?grep=hybrid",
+    ] {
+        let (status, _, value) = call(&f, "GET", &f.path(path), &jwt, &human, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        assert_eq!(value["items"], serde_json::json!([]), "{path}: {value}");
+        assert!(value.get("next_cursor").is_none(), "{path}: {value}");
+    }
+
+    let (status, _, value) = call(&f, "GET", &f.path("/threads"), &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["items"][0]["thread_id"], thread.to_string());
+    assert_eq!(value["items"][0]["messages"], valid.len());
+
+    for (kind, indices) in [
+        ("message", vec![0]),
+        ("escalation", vec![1]),
+        ("mention", vec![2]),
+        ("post", vec![3]),
+        ("note", vec![4]),
+        ("approval", vec![5]),
+        ("decision", vec![6, 7]),
+        ("dead", vec![8]),
+    ] {
+        let (status, _, value) =
+            call(&f, "GET", &f.path(&format!("/messages/search?type={kind}")), &jwt, &human, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {value}");
+        assert_eq!(
+            value["items"].as_array().unwrap().iter().map(|item| item["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
+            indices.into_iter().map(|index| valid[index].0).collect::<Vec<_>>(),
+            "{kind}: {value}"
+        );
+    }
+    assert_search_pages(&f, &human, &jwt, &valid).await;
+}
+
+async fn publish_search_variants(
+    js: &async_nats::jetstream::Context,
+    alice: &UserId,
+    bob: &UserId,
+    ant: &UserId,
+    thread: &ThreadId,
+    standalone: &ThreadId,
+) -> Vec<(u64, Value)> {
+    let channel = "ops".parse().unwrap();
+    let message = Envelope::on_thread(thread.clone(), alice.clone(), bob.clone(), "valid message");
+    let escalation =
+        Envelope::on_thread(thread.clone(), ant.clone(), alice.clone(), "valid escalation").with_escalation(Some(
+            ants_proto::Escalation::new(ant.clone(), thread.clone(), ants_proto::EscalationReason::Asked),
+        ));
+    let post = ChannelPost::on_thread(channel, thread.clone(), alice.clone(), "valid post");
+    let mention = post.mention_notice(alice);
+    let note = ants_proto::NotesPost::new(thread.clone(), alice.clone(), "valid note");
+    let approval = ants_proto::ApprovalRequest::new(
+        ant.clone(),
+        thread.clone(),
+        ants_proto::ToolCall { kind: "execute".into(), title: "valid approval".into(), ..Default::default() },
+        vec![ants_proto::Verdict::AllowOnce],
+        Duration::from_secs(60),
+    );
+    let decision = approval.decide(ants_proto::Verdict::AllowOnce);
+    let inbox_decision = Envelope::decision(thread.clone(), alice.clone(), decision.clone());
+    let dead = ants_proto::DeadLetter::of_envelope(
+        ant.clone(),
+        LogSeq::of_stream(1),
+        1,
+        "failed",
+        Envelope::on_thread(thread.clone(), alice.clone(), ant.clone(), "valid dead"),
+    );
+    let mut valid = Vec::new();
+    for (subject, mut body) in [
+        (message.subject(), serde_json::to_value(&message).unwrap()),
+        (escalation.subject(), serde_json::to_value(&escalation).unwrap()),
+        (mention.subject(), serde_json::to_value(&mention).unwrap()),
+        (post.subject(), serde_json::to_value(&post).unwrap()),
+        (note.subject(), serde_json::to_value(&note).unwrap()),
+        (approval.subject(), serde_json::to_value(&approval).unwrap()),
+        (decision.subject(), serde_json::to_value(&decision).unwrap()),
+        (inbox_decision.subject(), serde_json::to_value(&inbox_decision).unwrap()),
+        (dead.subject(), serde_json::to_value(&dead).unwrap()),
+    ] {
+        let seq = publish(js, subject, &body).await;
+        body["seq"] = seq.into();
+        valid.push((seq, body));
+        publish_search_hybrid(js, alice, thread, standalone, valid.len()).await;
+    }
+    valid
+}
+
+async fn publish_search_hybrid(
+    js: &async_nats::jetstream::Context,
+    alice: &UserId,
+    thread: &ThreadId,
+    standalone: &ThreadId,
+    index: usize,
+) {
+    let target = if index % 4 < 2 { thread.clone() } else { standalone.clone() };
+    let (subject, serialized, channel) = if index.is_multiple_of(2) {
+        let post = ChannelPost::on_thread("ops".parse().unwrap(), target, alice.clone(), "hybrid channel");
+        (post.subject(), serde_json::to_string(&post).unwrap(), true)
+    } else {
+        let note = ants_proto::NotesPost::new(target, alice.clone(), "hybrid notes");
+        (note.subject(), serde_json::to_string(&note).unwrap(), false)
+    };
+    let duplicated = index.is_multiple_of(3);
+    let prefix = if duplicated { r#"{"to":"bob","to":"bob","# } else { r#"{"to":"bob","# };
+    let raw = format!("{prefix}{}", &serialized[1..]);
+    let delivered = serde_json::from_str::<Value>(&raw).unwrap();
+    assert!(matches!(serde_json::from_value::<api::Message>(delivered).unwrap(), api::Message::Envelope(_)));
+    if duplicated {
+        let raw_message = serde_json::from_str::<api::Message>(&raw).unwrap();
+        assert_eq!(matches!(&raw_message, api::Message::Channel(_)), channel);
+        assert_eq!(matches!(&raw_message, api::Message::Notes(_)), !channel);
+    }
+    publish_raw(js, subject, raw).await;
+}
+
+async fn assert_search_pages(f: &Fixture, human: &KeyPair, jwt: &str, valid: &[(u64, Value)]) {
+    let mut all = Vec::new();
+    let mut cursor = None;
+    for page in (0..valid.len()).step_by(2) {
+        let path = match cursor {
+            Some(cursor) => format!("/messages/search?limit=2&cursor={cursor}"),
+            None => "/messages/search?limit=2".to_owned(),
+        };
+        let (status, _, value) = call(f, "GET", &f.path(&path), jwt, human, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        let items = value["items"].as_array().unwrap();
+        let end = (page + 2).min(valid.len());
+        let expected =
+            valid[valid.len() - end..valid.len() - page].iter().map(|(_, body)| body.clone()).collect::<Vec<_>>();
+        assert_eq!(items, &expected, "{path}: {value}");
+        for item in items {
+            assert!(serde_json::from_value::<api::Message>(item.clone()).is_ok());
+        }
+        all.extend(items.iter().cloned());
+        cursor = value.get("next_cursor").map(|cursor| cursor.as_str().unwrap().to_owned());
+        if end < valid.len() {
+            let decoded: Value = serde_json::from_slice(
+                &data_encoding::BASE64URL_NOPAD.decode(cursor.as_ref().unwrap().as_bytes()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded["seq"], items[0]["seq"]);
+        } else {
+            assert!(cursor.is_none(), "{path}: {value}");
+        }
+    }
+    all.sort_by_key(|item| item["seq"].as_u64().unwrap());
+    assert_eq!(all, valid.iter().map(|(_, body)| body.clone()).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn messaging_search_keeps_historical_bounds_and_thread_cursors_follow_their_place() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let mut f = Fixture::new().await;

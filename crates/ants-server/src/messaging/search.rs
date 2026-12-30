@@ -300,15 +300,16 @@ async fn rows(
     Ok(rows)
 }
 
-fn entries(rows: BTreeMap<u64, Row>, principal: &crate::listener_auth::Principal) -> Vec<(Row, Entry)> {
+fn entries(rows: BTreeMap<u64, Row>, principal: &crate::listener_auth::Principal) -> Vec<(Entry, serde_json::Value)> {
     let mut parser = Parser::default();
     rows.into_iter()
         .filter_map(|(seq, row)| {
             if !can_read(principal, &row.subject) {
                 return None;
             }
+            let (_, value) = super::stored_message(&row.payload, &row.subject)?;
             let entry = parser.entry(seq, row.at, &row.subject, &row.payload)?;
-            (!entry.forged).then_some((row, entry))
+            (!entry.forged).then_some((entry, value))
         })
         .collect()
 }
@@ -317,11 +318,10 @@ pub(super) async fn messages(r: &MessagingRequest<'_>) -> ApiResult<Response<Bod
     let search = Search::new(r.path)?;
     let rows = rows(r.js, search.filters(), search.since, search.until).await?;
     let mut found = Vec::new();
-    for (row, entry) in entries(rows, r.principal) {
+    for (entry, mut value) in entries(rows, r.principal) {
         if search.cursor.as_ref().is_some_and(|cursor| entry.seq >= cursor.seq) || !search.keeps(&entry) {
             continue;
         }
-        let mut value = serde_json::from_slice::<serde_json::Value>(&row.payload).map_err(unavailable)?;
         if let Some(object) = value.as_object_mut() {
             object.insert("seq".to_owned(), entry.seq.into());
         }
@@ -458,13 +458,13 @@ type Threads = BTreeMap<ThreadId, (api::ThreadListItem, bool, Option<String>, u6
 
 async fn collect_threads(
     r: &MessagingRequest<'_>,
-    rows: Vec<(Row, Entry)>,
+    rows: Vec<(Entry, serde_json::Value)>,
     grep: Option<&str>,
     escalated: bool,
     humans: &HashSet<UserId>,
 ) -> ApiResult<Threads> {
     let mut threads = Threads::new();
-    for (row, entry) in rows {
+    for (entry, value) in rows {
         let (item, catch_up, open, last_reopening, last_seq) =
             threads.entry(entry.thread_id.clone()).or_insert_with(|| {
                 (
@@ -496,7 +496,7 @@ async fn collect_threads(
         *catch_up |= entry.summary.is_some();
         if !item.sealed
             && entry.sealed.is_some()
-            && let Ok(envelope) = serde_json::from_slice::<Envelope>(&row.payload)
+            && let Ok(envelope) = serde_json::from_value::<Envelope>(value)
         {
             item.sealed = super::metadata::sealed_parties(r, &envelope).await?.is_some();
         }

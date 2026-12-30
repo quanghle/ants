@@ -192,7 +192,8 @@ subject, or a field decoded by that variant is duplicated, the message is omitte
 SSE, snapshots and replay. The raw body and the JSON value delivered to clients must both decode to a variant that
 belongs on the subject: a duplicated field of another variant cannot change the delivered type, even when the raw body
 decodes as the subject's variant. The same validation applies to channel snapshots and aggregate `GET …/messages`;
-forged records are absent both live and after reconnect.
+forged records are absent both live and after reconnect. `GET …/messages/search` and `GET …/threads` use this validation
+for stored messages too; rejected rows do not appear in search pages, consume their limit or contribute to thread listings.
 An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A
 message write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the
 first successful response for repeated writes with the same key and bytes; a changed body returns
