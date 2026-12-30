@@ -18,7 +18,9 @@
 # Before building, a read-only disk guard refuses to start when the file system of the cargo target dir has less free
 # than ANTS_CHECK_DISK_FLOOR_PERCENT percent (default 15) or ANTS_CHECK_DISK_FLOOR_GB GiB (default 50), whichever asks
 # more, listing with their sizes idle target/ dirs of ~/.ants/agents/*/worktrees/*, this checkout and verified
-# ~/.copilot/session-state/*/files/* checkouts: candidates to delete by hand. It deletes nothing.
+# ~/.copilot/session-state/*/files/* checkouts and $ANTS_HOME/scratch-targets: candidates to delete by hand.
+# External checkouts route Cargo there unless CARGO_TARGET_DIR is set; ANTS_SCRATCH_TARGETS overrides the route and
+# is not swept. Legacy /private/tmp targets are listed read-only when they cannot be relocated. It deletes nothing.
 # `--no-disk-guard` skips it.
 set -euo pipefail
 
@@ -45,13 +47,61 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --footprint) footprint=1; shift ;;
     --no-disk-guard) disk_guard=0; shift ;;
-    -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
     esac
 done
 
 cd "$(dirname "$0")/.."
 
+# The path hash matches the daemon's POSIX cksum, including its path length.
+scratch_hash() {
+    local sum
+    sum=$(printf '%s' "$1" | cksum) || return
+    sum=${sum%% *}
+    printf '%08x' "$sum"
+}
+
+scratch_marker() {
+    local target=$1 path base hash
+    [ -d "$target" ] && [ ! -L "$target" ] && [ -f "$target/.ants-checkout" ] && [ ! -L "$target/.ants-checkout" ] || return 1
+    path=$(head -c 4097 "$target/.ants-checkout") || return 1
+    case "$path" in /*) ;; *) return 1 ;; esac
+    printf '%s\n' "$path" | cmp -s - "$target/.ants-checkout" || return 1
+    base=${path##*/}
+    [ -n "$base" ] || return 1
+    hash=$(scratch_hash "$path") || return 1
+    [ "${target##*/}" = "$base-$hash" ]
+}
+
+route_target() {
+    local checkout parent home canonical_home root target base hash marker
+    checkout=$(pwd -P)
+    home=${ANTS_HOME:-$HOME/.ants}
+    canonical_home=$home
+    if [ -d "$home" ]; then canonical_home=$(cd "$home" && pwd -P); fi
+    parent=${checkout%/*}
+    case "$parent" in "$home"/agents/*/worktrees|"$canonical_home"/agents/*/worktrees) return ;; esac
+    if [ "${CARGO_TARGET_DIR+x}" ]; then return; fi
+    root=${ANTS_SCRATCH_TARGETS:-$home/scratch-targets}
+    [ ! -L "$root" ] || die "scratch target root is a symlink: $root"
+    mkdir -p "$root"
+    base=${checkout##*/}
+    hash=$(scratch_hash "$checkout")
+    target="$root/$base-$hash"
+    [ ! -L "$target" ] || die "scratch target is a symlink: $target"
+    mkdir -p "$target"
+    marker="$target/.ants-checkout"
+    [ ! -L "$marker" ] || die "scratch checkout marker is a symlink: $marker"
+    if [ -e "$marker" ]; then
+        [ "$(cat "$marker")" = "$checkout" ] && scratch_marker "$target" || die "scratch checkout marker disagrees: $marker"
+    else
+        printf '%s\n' "$checkout" > "$marker"
+    fi
+    export CARGO_TARGET_DIR="$target"
+}
+
+route_target
 export CARGO_BUILD_WARNINGS=deny
 # shellcheck source=check-open-files.sh
 . scripts/check-open-files.sh
@@ -59,9 +109,30 @@ raise_check_open_files
 
 # The target/ dirs of the ants' worktrees and of this checkout with nothing written in the last hour, with their sizes.
 idle_targets() {
-    local dir checkout top first tracked recent
+    local dir checkout top first tracked recent root
     for dir in "$HOME"/.ants/agents/*/worktrees/*/target "$PWD/target"; do
         [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        [ -z "$(find "$dir" -mmin -60 -print -quit 2>/dev/null)" ] || continue
+        du -sh "$dir" 2>/dev/null || true
+    done
+    root=${ANTS_HOME:-$HOME/.ants}/scratch-targets
+    [ ! -L "$root" ] && [ -d "$root" ] || root=
+    if [ -n "$root" ]; then
+        for dir in "$root"/*; do
+            scratch_marker "$dir" 2>/dev/null || continue
+            [ -z "$(find "$dir" -mmin -60 -print -quit 2>/dev/null)" ] || continue
+            du -sh "$dir" 2>/dev/null || true
+        done
+    fi
+    root=${ANTS_CHECK_LEGACY_TMP:-/private/tmp}
+    [ ! -L "$root" ] && [ -d "$root" ] || root=
+    for dir in "${root:-/dev/null}"/*/target; do
+        [ -n "$root" ] || break
+        checkout=${dir%/target}
+        [ -d "$checkout" ] && [ ! -L "$checkout" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        [ -f "$dir/CACHEDIR.TAG" ] && [ ! -L "$dir/CACHEDIR.TAG" ] || continue
+        first=$(head -n 1 "$dir/CACHEDIR.TAG" 2>/dev/null) || continue
+        [ "$first" = "Signature: 8a477f597d28d172789f06886806bc55" ] || continue
         [ -z "$(find "$dir" -mmin -60 -print -quit 2>/dev/null)" ] || continue
         du -sh "$dir" 2>/dev/null || true
     done
@@ -168,7 +239,7 @@ else
     run cargo build --release
     why=$(footprint_unmeasurable)
     if [ -z "$why" ]; then
-        run scripts/footprint.sh --ants target/release/ants-node --port 14722 --max-mb 10
+        run scripts/footprint.sh --ants "${CARGO_TARGET_DIR:-target}${CARGO_BUILD_TARGET:+/$CARGO_BUILD_TARGET}/release/ants-node" --port 14722 --max-mb 10
     else
         skip "the footprint check ($why)"
     fi

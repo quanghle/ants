@@ -216,6 +216,16 @@ pub(super) fn delete_build_output_if(
     idle: Duration,
     keep: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<bool> {
+    delete_build_output_preserving(target, idle, None, keep)
+}
+
+/// Like [`delete_build_output_if`], preserving `marker` until all outputs and the Cargo tag are gone.
+pub(super) fn delete_build_output_preserving(
+    target: &Path,
+    idle: Duration,
+    marker: Option<&str>,
+    keep: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
     if !cargo_tag(target) {
         return Ok(false);
     }
@@ -237,21 +247,31 @@ pub(super) fn delete_build_output_if(
         return Ok(false);
     }
     drop(held);
-    for entry in std::fs::read_dir(target)? {
-        let entry = entry?;
-        if entry.file_name() == CARGO_TAG {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        if meta.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
+    remove_build_entries(target, marker, |path| {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+    })?;
     std::fs::remove_file(target.join(CARGO_TAG))?;
+    if let Some(marker) = marker {
+        std::fs::remove_file(target.join(marker))?;
+    }
     std::fs::remove_dir(target)?;
     Ok(true)
+}
+
+pub(super) fn remove_build_entries(
+    target: &Path,
+    marker: Option<&str>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    for entry in std::fs::read_dir(target)? {
+        let entry = entry?;
+        if entry.file_name() == CARGO_TAG || marker.is_some_and(|marker| entry.file_name() == marker) {
+            continue;
+        }
+        remove(&entry.path())?;
+    }
+    Ok(())
 }
 
 fn unread(e: &io::Error, usage: &mut Usage) {

@@ -644,6 +644,24 @@ Before the checks, `scripts/check.sh` refuses to build below `ANTS_CHECK_DISK_FL
 nothing. If `df` fails or reports no usable size, the guard says it is skipped. `scripts/test-check-disk.sh` tests
 these cases without building.
 
+For a checkout outside an ant's worktrees, `scripts/check.sh` routes Cargo to
+`$ANTS_HOME/scratch-targets/<basename>-<short path hash>` (default `~/.ants/scratch-targets`) before the disk guard.
+It makes a `.ants-checkout` marker in that child naming the checkout, so the daemon can reclaim idle outputs without
+deleting source. The route is stable for the checkout and distinct for different paths with the same basename; an ant's
+worktree keeps its own `target/`. An explicit `CARGO_TARGET_DIR` takes precedence and is not relocated.
+`ANTS_SCRATCH_TARGETS` overrides the scratch root for the shell, but its targets are not swept; use the default root
+when automatic cleanup is wanted. The macOS `scripts/ants-build` launcher forwards `ANTS_HOME` and
+`ANTS_SCRATCH_TARGETS` to detached checks. The guard also lists cold scratch targets and legacy `/private/tmp/*/target`
+directories carrying Cargo's tag, read-only when they cannot be relocated; it never deletes them or inspects processes
+or Cargo locks. The sweep only reclaims the default scratch root when its filesystem is below the worktree floor, before
+worktree targets: oldest newest-write first, stopping when the floor recovers; recent writes, held Cargo locks, running
+checkout or target processes, symlinks, invalid markers and unreadable children keep their targets. The scratch root
+itself and checkout source stay; `ants doctor` reports scratch paths reclaimed in the last 7 days. A checkout confirmed
+gone skips only its process check; a replacement file or symlink or another lookup error keeps the target. Interrupted
+deletion keeps the marker until outputs and Cargo's tag are gone; a later sweep can finish when only that marker remains,
+even when the checkout is gone. With `--footprint`,
+the check uses the release binary from the effective Cargo target, including a `CARGO_BUILD_TARGET` triple when set.
+
 The daemon also reclaims idle Cargo outputs in Git checkouts at `~/.copilot/session-state/<session>/files/<checkout>/target`
 when the machine opts in with `[worktree_sweep] copilot_sessions = true` (off by default) and that filesystem is below
 the worktree sweep's floor. It checks for processes of the daemon's user working anywhere in the session and live

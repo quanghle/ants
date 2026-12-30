@@ -75,6 +75,9 @@ pub struct State {
     /// The merged pull requests found by their URL; a merged one never changes.
     #[serde(default)]
     pub merged_prs: BTreeMap<String, MergedPr>,
+    /// Scratch Cargo targets reclaimed by the machine's sweep, with when they were removed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scratch_targets: BTreeMap<PathBuf, DateTime<Utc>>,
 }
 
 impl Default for State {
@@ -89,6 +92,7 @@ impl Default for State {
             worktrees: BTreeMap::new(),
             removed: BTreeMap::new(),
             merged_prs: BTreeMap::new(),
+            scratch_targets: BTreeMap::new(),
         }
     }
 }
@@ -174,6 +178,9 @@ impl State {
     /// How long a [`Removed`] is kept: three times what a session lives.
     pub const REMOVED_KEPT: Duration = Duration::days(90);
 
+    /// How long a reclaimed scratch Cargo target is reported.
+    pub const SCRATCH_TARGETS_KEPT: Duration = Duration::days(7);
+
     /// The file in `home`, read as the state: nothing when it is not there, an error when it cannot be read or is not
     /// of this layout. What a reader that must not guess (a doctor) asks for.
     pub fn read(home: &Path) -> Result<Option<Self>> {
@@ -235,10 +242,12 @@ impl State {
         self.worktrees.get(thread)?.last_active_at
     }
 
-    /// Forget what is no longer needed at `now`: the branches removed longer ago than [`State::REMOVED_KEPT`], and the
-    /// merged pull requests `linked` does not tell of (a URL linked by the task of a worktree on disk).
+    /// Forget what is no longer needed at `now`: branches removed longer ago than [`State::REMOVED_KEPT`], scratch
+    /// targets reclaimed longer ago than [`State::SCRATCH_TARGETS_KEPT`], and merged pull requests `linked` does not
+    /// tell of (a URL linked by the task of a worktree on disk).
     pub fn prune(&mut self, now: DateTime<Utc>, linked: impl Fn(&str) -> bool) {
         self.removed.retain(|_, removed| now - removed.removed_at < Self::REMOVED_KEPT);
+        self.scratch_targets.retain(|_, removed| now - *removed <= Self::SCRATCH_TARGETS_KEPT);
         self.merged_prs.retain(|url, _| linked(url));
     }
 
@@ -549,6 +558,24 @@ mod tests {
         state.prune(at("2026-12-10T00:00:00Z"), |url| url.ends_with('2'));
         assert_eq!(state.removed.keys().collect::<Vec<_>>(), [&new]);
         assert_eq!(state.merged_prs.keys().collect::<Vec<_>>(), ["https://a/pull/2"]);
+    }
+
+    #[test]
+    fn scratch_targets_are_reported_for_seven_days() {
+        let mut state = State::default();
+        let now = at("2026-12-10T00:00:00Z");
+        for (name, age) in [
+            ("old", Duration::days(7) + Duration::seconds(1)),
+            ("boundary", Duration::days(7)),
+            ("new", Duration::days(6)),
+        ] {
+            state.scratch_targets.insert(PathBuf::from(name), now - age);
+        }
+        state.prune(now, |_| true);
+        assert_eq!(state.scratch_targets.len(), 2);
+        assert!(!state.scratch_targets.contains_key(Path::new("old")));
+        assert!(state.scratch_targets.contains_key(Path::new("boundary")));
+        assert!(state.scratch_targets.contains_key(Path::new("new")));
     }
 
     #[test]

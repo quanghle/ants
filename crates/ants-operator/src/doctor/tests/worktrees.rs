@@ -67,6 +67,21 @@ fn an_ant_without_worktrees_has_nothing_to_say() {
     ants_test_support::remove_scratch(&user);
 }
 
+#[test]
+fn reclaimed_scratch_targets_are_reported_once_without_changing_worktree_checks() {
+    let (user, ant, home) = machine("dev-a", &[THREAD]);
+    let target = user.join("scratch/checkout-12345678");
+    let mut written = state(TimeDelta::minutes(5), vec![(THREAD, worktree(Kind::Idle, 3 << 30, None, None))]);
+    written.scratch_targets.insert(target.clone(), Utc::now());
+    save(&home, &written);
+    let found = checks(&ant, &user);
+    let check = named(&found, "worktree scratch targets");
+    assert_eq!(check.status, Status::Ok);
+    assert!(check.detail.contains(target.to_str().unwrap()), "{check}");
+    assert_eq!(named(&found, "ant dev-a worktrees").status, Status::Ok);
+    ants_test_support::remove_scratch(&user);
+}
+
 /// The disk the worktrees on disk take is the cached sizes summed, against the cap the config now says, and a worktree
 /// the sweep did not measure yet is counted as such.
 #[test]

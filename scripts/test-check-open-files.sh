@@ -55,12 +55,14 @@ from pathlib import Path
 
 launcher = runpy.run_path("scripts/ants-build")
 job = launcher["job"]("test", Path("/tmp/job"), "gui/1/test", ["cargo", "test"], "/checkout",
-                     {"PATH": "/tools", "CARGO_TARGET_DIR": "/target", "SECRET": "no"})
+                     {"PATH": "/tools", "CARGO_TARGET_DIR": "/target", "ANTS_HOME": "/ants",
+                      "ANTS_SCRATCH_TARGETS": "/scratch", "SECRET": "no"})
 assert job["SoftResourceLimits"] == {"NumberOfFiles": 10240}
 assert job["KeepAlive"] is False and job["ProcessType"] == "Interactive"
 assert job["WorkingDirectory"] == "/checkout"
 assert job["ProgramArguments"][-2:] == ["cargo", "test"]
-assert job["EnvironmentVariables"] == {"PATH": "/tools", "CARGO_TARGET_DIR": "/target"}
+assert job["EnvironmentVariables"] == {"PATH": "/tools", "CARGO_TARGET_DIR": "/target",
+                                       "ANTS_HOME": "/ants", "ANTS_SCRATCH_TARGETS": "/scratch"}
 assert plistlib.loads(plistlib.dumps(job)) == job
 PY
 

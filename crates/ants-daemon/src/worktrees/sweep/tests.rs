@@ -1123,6 +1123,244 @@ fn targets(report: &Report) -> Vec<String> {
     report.targets.iter().map(|(ant, thread)| format!("{ant}/{thread}")).collect()
 }
 
+fn scratch_target(root: &Path, checkout: &Path) -> PathBuf {
+    std::fs::create_dir_all(checkout).unwrap();
+    let name = format!("{}-{:08x}", checkout.file_name().unwrap().to_str().unwrap(), super::scratch::hash(checkout));
+    let target = root.join(name);
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join(".ants-checkout"), format!("{}\n", checkout.display())).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+    std::fs::write(target.join("output"), "build output").unwrap();
+    target
+}
+
+#[tokio::test]
+async fn scratch_targets_go_before_worktrees_in_newest_write_order_and_stop_at_the_floor() {
+    let Some(fx) = fixture("sweep-scratch-order") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let (old, new, warm, live) = (base.join("old"), base.join("new"), base.join("warm"), base.join("live"));
+    let old = scratch_target(&root, &old);
+    let new = scratch_target(&root, &new);
+    let warm = scratch_target(&root, &warm);
+    let live = scratch_target(&root, &live);
+    cool(&old);
+    cool(&new);
+    cool(&live);
+    let age = std::time::SystemTime::now() - Duration::from_mins(90);
+    std::fs::File::open(&new).unwrap().set_times(std::fs::FileTimes::new().set_modified(age)).unwrap();
+    let free = Arc::new(AtomicUsize::new(50));
+    let disk = free.clone();
+    let first = old.clone();
+    let sweeper = Sweeper::reading_space(move |_| {
+        let at = if first.exists() { disk.load(Ordering::Relaxed) } else { 50 };
+        Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: at as u64 })
+    })
+    .with_scratch(root.clone())
+    .with_processes(move |path, _| Ok((path.file_name().unwrap() == "live").then_some(42)));
+    let rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let worktree = rig.worktree("young", 1).await;
+    weigh(&worktree);
+    cool(&worktree.join("target"));
+    assert!(sweeper.sweep_once().await.scratch_targets.is_empty());
+    free.store(10, Ordering::Relaxed);
+    let report = sweeper.sweep_once().await;
+    assert_eq!(report.scratch_targets, std::slice::from_ref(&old));
+    assert!(!old.exists() && new.exists() && warm.exists() && live.exists() && worktree.join("target").exists());
+    assert!(root.exists());
+    assert_eq!(rig.state().scratch_targets.get(&old), Some(&rig.state().swept_at.unwrap()));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn scratch_targets_protect_live_checkout_processes_locks_links_and_unreadable_or_invalid_children() {
+    let Some(fx) = fixture("sweep-scratch-safety") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let good = scratch_target(&root, &base.join("good"));
+    let live = scratch_target(&root, &base.join("live"));
+    let invalid = scratch_target(&root, &base.join("invalid"));
+    let lock = scratch_target(&root, &base.join("lock"));
+    let untagged = scratch_target(&root, &base.join("untagged"));
+    for target in [&good, &live, &invalid, &lock, &untagged] {
+        cool(target);
+    }
+    std::fs::write(invalid.join(".ants-checkout"), "/wrong\n").unwrap();
+    std::fs::remove_file(untagged.join("CACHEDIR.TAG")).unwrap();
+    let lock_file = std::fs::File::create(lock.join(".cargo-lock")).unwrap();
+    lock_file.lock().unwrap();
+    let file = root.join("file");
+    std::fs::write(&file, "file").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&good, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&good, root.join("symlink")).unwrap();
+    }
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root.clone())
+        .with_processes(move |path, _| if path.file_name().unwrap() == "live" { Ok(Some(42)) } else { Ok(None) });
+    let _rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let report = sweeper.sweep_once().await;
+    assert_eq!(report.scratch_targets, std::slice::from_ref(&good));
+    assert!(live.exists() && invalid.exists() && lock.exists() && untagged.exists() && file.exists() && root.exists());
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(root.join("linked")).unwrap().is_symlink());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn scratch_target_processes_arriving_or_failing_before_deletion_keep_the_target() {
+    let Some(fx) = fixture("sweep-scratch-process") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let target = scratch_target(&root, &base.join("checkout"));
+    cool(&target);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root.clone())
+        .with_processes(move |_, _| if seen.fetch_add(1, Ordering::Relaxed) >= 2 { Ok(Some(42)) } else { Ok(None) });
+    let _rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    assert!(sweeper.sweep_once().await.scratch_targets.is_empty());
+    assert!(target.exists());
+    let failing = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root)
+        .with_processes(|_, _| Err(std::io::Error::other("processes unavailable")));
+    let _rig = Rig::new(&failing, &fx.repo, "dev-b", None, DEFAULT_CAP).await;
+    assert!(failing.sweep_once().await.scratch_targets.is_empty());
+    assert!(target.exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_scratch_target_interrupted_after_removing_the_tag_is_reclaimed_on_the_next_sweep() {
+    let Some(fx) = fixture("sweep-scratch-interrupted") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let target = scratch_target(&root, &base.join("checkout"));
+    let warm = scratch_target(&root, &base.join("warm"));
+    let invalid = scratch_target(&root, &base.join("invalid"));
+    for path in [&target, &warm, &invalid] {
+        std::fs::remove_file(path.join("output")).unwrap();
+        std::fs::remove_file(path.join("CACHEDIR.TAG")).unwrap();
+    }
+    std::fs::write(invalid.join("unknown"), "not a marker-only interruption").unwrap();
+    cool(&target);
+    cool(&invalid);
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root.clone())
+        .with_processes(|_, _| Ok(None));
+    let rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    assert_eq!(sweeper.sweep_once().await.scratch_targets, std::slice::from_ref(&target));
+    assert!(!target.exists() && warm.exists() && invalid.exists());
+    assert!(rig.state().scratch_targets.contains_key(&target));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn gone_scratch_checkouts_are_reclaimed_but_warm_locked_live_and_replaced_paths_stay() {
+    let Some(fx) = fixture("sweep-scratch-gone") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let paths = ["gone", "warm", "locked", "live", "file", "linked", "interrupted", "unreadable"];
+    let targets = paths.map(|name| (name, base.join(name), scratch_target(&root, &base.join(name))));
+    for (_, _, target) in &targets {
+        cool(target);
+    }
+    for (name, checkout, target) in &targets {
+        if *name == "warm" {
+            std::fs::write(target.join("recent"), "a recent write").unwrap();
+        } else if *name == "interrupted" {
+            std::fs::remove_file(target.join("output")).unwrap();
+            std::fs::remove_file(target.join("CACHEDIR.TAG")).unwrap();
+        } else if *name == "unreadable" {
+            std::fs::remove_dir(checkout).unwrap();
+            std::fs::write(checkout, "not a directory").unwrap();
+            continue;
+        }
+        std::fs::remove_dir(checkout).unwrap();
+    }
+    std::fs::write(&targets[4].1, "replaced by a file").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(base.join("missing"), &targets[5].1).unwrap();
+    let locks = std::fs::File::create(targets[2].2.join(".cargo-lock")).unwrap();
+    locks.lock().unwrap();
+    cool(&targets[2].2);
+    cool(&targets[6].2);
+    let live_target = targets[3].2.clone();
+    let checkouts = targets.iter().map(|(_, checkout, _)| checkout.clone()).collect::<HashSet<_>>();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root)
+        .with_processes(move |path, _| {
+            assert!(!checkouts.contains(path), "a gone checkout must not be scanned: {}", path.display());
+            Ok((path == live_target).then_some(42))
+        });
+    let _rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let report = sweeper.sweep_once().await;
+    assert!(report.scratch_targets.contains(&targets[0].2));
+    assert!(report.scratch_targets.contains(&targets[6].2));
+    #[cfg(not(unix))]
+    assert!(report.scratch_targets.contains(&targets[5].2));
+    assert!(!targets[0].2.exists() && !targets[6].2.exists());
+    for index in [1, 2, 3, 4, 7] {
+        assert!(targets[index].2.exists(), "{}", targets[index].0);
+    }
+    #[cfg(unix)]
+    assert!(targets[5].2.exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_gone_scratch_checkout_returning_before_deletion_rechecks_its_process() {
+    let Some(fx) = fixture("sweep-scratch-returning") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let checkout = base.join("checkout");
+    let target = scratch_target(&root, &checkout);
+    cool(&target);
+    std::fs::remove_dir(&checkout).unwrap();
+    let seen = checkout.clone();
+    let at = target.clone();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root)
+        .with_processes(move |path, _| {
+            if path == at {
+                if !seen.exists() {
+                    std::fs::create_dir(&seen).unwrap();
+                }
+                Ok(None)
+            } else if path == seen {
+                Ok(Some(42))
+            } else {
+                panic!("unexpected process scan: {}", path.display());
+            }
+        });
+    let _rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    assert!(sweeper.sweep_once().await.scratch_targets.is_empty());
+    assert!(checkout.is_dir() && target.is_dir());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scratch_checkout_lookup_error_other_than_not_found_keeps_its_target() {
+    let Some(fx) = fixture("sweep-scratch-lookup-error") else { return };
+    let base = fx.repo.parent().unwrap();
+    let root = base.join("scratch");
+    let checkout = base.join("parent/checkout");
+    let target = scratch_target(&root, &checkout);
+    cool(&target);
+    std::fs::remove_dir_all(checkout.parent().unwrap()).unwrap();
+    std::fs::write(checkout.parent().unwrap(), "not a directory").unwrap();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_scratch(root)
+        .with_processes(|_, _| panic!("lookup errors must prevent process checks"));
+    let _rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    assert!(sweeper.sweep_once().await.scratch_targets.is_empty());
+    assert!(target.exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 #[tokio::test]
 async fn copilot_session_targets_go_only_below_the_floor_and_preserve_source_history_and_live_sessions() {
     let Some(fx) = fixture("sweep-session-targets") else { return };

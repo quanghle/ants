@@ -64,6 +64,17 @@ The file system holding the worktrees is kept above a floor, set by the top-leve
 
 While the file system is below its floor, the sweep first deletes build outputs, before any worktree removal: the cargo `target/` directory at the top of the worktrees of threads with no work in flight, no live attempt and no task still the ant's (threads with no task, ended attempts, and worktrees kept for unsaved work, whose source stays), the idlest thread of any ant first, the free space read again after each, until the floor holds. Only a real directory (never a symbolic link, never followed) that carries cargo's `CACHEDIR.TAG`, that the repository ignores and tracks no file in goes, and only when nothing in it was written for `target_idle` (default `1h`): a recent write or a held cargo `.cargo-lock` keeps it, and the thread's idle harness is released and its work held off while the directory is rechecked and deleted. The tag is deleted last, so a later sweep can finish an interrupted deletion. The worktree, its other files, its `.git` file and its branch stay; the thread rebuilds what it needs. Nothing goes for an ant whose task board or queue could not be read, nor for a worktree whose thread is live or awaits an attempt. Each deletion is logged and noted in `<home>/worktrees.json` (`target_reclaimed_at`).
 
+Before worktree targets, the same floor reclaims Cargo outputs routed by `scripts/check.sh` from external checkouts
+to `$ANTS_HOME/scratch-targets` (default `~/.ants/scratch-targets`). A child is `<checkout basename>-<short path hash>`,
+with `.ants-checkout` naming the checkout. The daemon never sweeps an `ANTS_SCRATCH_TARGETS` override or an explicit
+`CARGO_TARGET_DIR`. Only real children with a matching marker and Cargo tag qualify; no symlink is followed and an
+unreadable child is kept. The oldest newest-write goes first; the same `target_idle`, Cargo locks and floor apply.
+On macOS and Linux a process working in the checkout or target keeps it; unavailable process inspection also keeps it.
+If looking up the checkout confirms it is gone, its process check is skipped; a replacement file or symlink, or any
+other lookup error, keeps the target. The checkout and scratch root stay, and removals are recorded in `worktrees.json`
+for `ants doctor` for 7 days. An interrupted deletion keeps the marker until the other entries and Cargo tag are gone;
+the next sweep can remove a marker-only child, including when the checkout is gone.
+
 On macOS and Linux, setting `copilot_sessions = true` in the top-level `[worktree_sweep]` table opts the machine into
 reclaiming Cargo outputs in Git checkouts under
 `~/.copilot/session-state/<session>/files/<checkout>/target`, when the sessions are on a filesystem registered by an ant.
@@ -87,6 +98,8 @@ When an ant's worktrees take more than `worktree_cap`, or the file system is sti
 `ants doctor` reads what the sweep wrote to `<home>/worktrees.json` (no worktree is walked, no git or network used) and lists each home's `worktrees` directory once, so a worktree removed by hand is not reported:
 
 - `ant NAME worktrees` (for each ant with worktrees in its home, the cap being the one the config now says): the disk the worktrees on disk take, as cached, against `worktree_cap`, and when the sweep last ran. It warns, with the path to inspect as the fix, for each worktree kept because removing it would lose work: its thread, its task (`no task` for none), what would be lost (the modified or untracked files, the commits on no remote or merged pull request, a merge or rebase in progress, a check that could not be made), and the disk it takes (`size unavailable` if measurement failed). It warns too when the worktrees that are live or hold unsaved work alone take more than the cap, naming `ants ant set NAME worktree_cap=SIZE`. It passes with the disk use alone when no worktree is kept and the ant is under its cap. An unreadable state file warns and is written again by the next sweep.
+- `worktree scratch targets` reports reclaimed external Cargo target paths once, with when they were removed in the
+  last 7 days, from the sweep's state; it does not inspect or delete them itself.
 - A detached process is reported as live work, not unsaved Git work. An unavailable process listing warns separately and names the checkout and reason; restore process inspection before retrying removal, or on Windows check and remove by hand with `git worktree remove`.
 - `retired ant NAME worktrees` for each home under `homes` (default `~/.ants/agents`) that no `[[ant]]` lives in and whose state file keeps worktrees, as [Retirement](#retirement) leaves them, with the same fields. Retired homes receive no further sweeps: wait for live work to end, check a checkout by hand when process listing was unavailable, and preserve unsaved Git work before manual removal.
 - `worktree disk floor`, once per file system holding the ants' worktrees (named by a worktrees directory on it when there are several): the free space as the disk says now against the floor of the ants' `[worktree_sweep]` (15% by default, or a size when `disk_floor` is set), naming the floor, and warning below it with what the ants' worktrees take on it.

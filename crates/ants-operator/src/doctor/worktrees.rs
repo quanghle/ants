@@ -23,6 +23,22 @@ use crate::text::{short, since};
 pub(super) fn check_worktrees(ants: &[Ant], agents: Option<&Path>, now: DateTime<Utc>) -> Vec<Check> {
     let homes: Vec<Homed> = ants.iter().filter_map(Homed::of).collect();
     let mut checks: Vec<Check> = homes.iter().map(|homed| homed.check(now)).collect();
+    let mut scratch = BTreeMap::new();
+    for homed in &homes {
+        if let Ok(Some(state)) = &homed.state {
+            for (path, at) in &state.scratch_targets {
+                scratch.entry(path.clone()).and_modify(|old: &mut DateTime<Utc>| *old = (*old).max(*at)).or_insert(*at);
+            }
+        }
+    }
+    if !scratch.is_empty() {
+        let paths = scratch
+            .iter()
+            .map(|(path, at)| format!("{} ({} ago)", path.display(), short(since(*at, now))))
+            .collect::<Vec<_>>()
+            .join("; ");
+        checks.push(Check::ok("worktree scratch targets", format!("reclaimed scratch Cargo targets: {paths}")));
+    }
     checks.extend(check_retired(ants, agents));
     checks.extend(check_floors(&homes));
     checks

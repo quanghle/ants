@@ -21,7 +21,9 @@
 //!    recent write is the only sign of a build taken, no process listing counts as one. None of an ant whose board
 //!    could not be read. The source, the `.git` file and the branch stay. The same floor reclaims Cargo targets in
 //!    Copilot review session checkouts when `copilot_sessions` is on and no process of the daemon's user works in the
-//!    session or holds a live PID in its `inuse.*` markers (macOS and Linux).
+//!    session or holds a live PID in its `inuse.*` markers (macOS and Linux). External checkouts routed to the default
+//!    scratch root go before worktree targets: matching markers, no recent writes or held locks, and no checkout or
+//!    target process; a confirmed gone checkout skips only its process scan, and overrides are never swept.
 //! 3. **Remove** eligible worktrees, then delete the branches left without a worktree.
 //! 4. **Cap**: while an ant's worktrees take more than its `worktree_cap`, remove those of young threads with nothing to
 //!    lose, the idlest first.
@@ -32,6 +34,7 @@
 
 mod board;
 mod link;
+mod scratch;
 mod sessions;
 #[cfg(test)]
 mod tests;
@@ -173,6 +176,8 @@ struct Shared {
     processes: Option<ProcessScan>,
     /// The Copilot review sessions whose checkouts may hold cargo outputs, when their home exists.
     sessions: Option<Sessions>,
+    /// The default scratch root; an explicitly overridden shell target root is never swept.
+    scratch: Option<PathBuf>,
 }
 
 type SpaceOf = Arc<dyn Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync>;
@@ -194,6 +199,7 @@ impl Default for Sweeper {
                 using: None,
                 pid: None,
             }),
+            scratch: scratch::root(),
             ..Shared::default()
         }))
     }
@@ -222,6 +228,8 @@ pub struct Report {
     pub targets: Vec<(UserId, ThreadId)>,
     /// The cargo outputs deleted from checkouts in Copilot review sessions.
     pub session_targets: Vec<PathBuf>,
+    /// External Cargo outputs deleted from the default scratch target root.
+    pub scratch_targets: Vec<PathBuf>,
 }
 
 impl Sweeper {
@@ -255,6 +263,22 @@ impl Sweeper {
             space: self.0.space.clone(),
             processes: self.0.processes.clone(),
             sessions: Some(Sessions { root, using: Some(Arc::new(using)), pid: None }),
+            scratch: self.0.scratch.clone(),
+            ..Shared::default()
+        }))
+    }
+
+    #[cfg(test)]
+    fn with_scratch(self, root: PathBuf) -> Self {
+        Self(Arc::new(Shared {
+            space: self.0.space.clone(),
+            processes: self.0.processes.clone(),
+            sessions: self.0.sessions.as_ref().map(|sessions| Sessions {
+                root: sessions.root.clone(),
+                using: sessions.using.clone(),
+                pid: sessions.pid.clone(),
+            }),
+            scratch: Some(root),
             ..Shared::default()
         }))
     }
@@ -270,6 +294,7 @@ impl Sweeper {
             space: self.0.space.clone(),
             processes: self.0.processes.clone(),
             sessions,
+            scratch: self.0.scratch.clone(),
             ..Shared::default()
         }))
     }
@@ -290,10 +315,18 @@ impl Sweeper {
         loop {
             tick.tick().await;
             let report = self.sweep_once().await;
-            if !report.removed.is_empty() || !report.targets.is_empty() || !report.session_targets.is_empty() {
-                let (removed, targets, session_targets) =
-                    (report.removed.len(), report.targets.len(), report.session_targets.len());
-                tracing::info!(removed, targets, session_targets, "swept the worktrees of threads");
+            if !report.removed.is_empty()
+                || !report.targets.is_empty()
+                || !report.session_targets.is_empty()
+                || !report.scratch_targets.is_empty()
+            {
+                let (removed, targets, session_targets, scratch_targets) = (
+                    report.removed.len(),
+                    report.targets.len(),
+                    report.session_targets.len(),
+                    report.scratch_targets.len(),
+                );
+                tracing::info!(removed, targets, session_targets, scratch_targets, "swept the worktrees of threads");
             }
         }
     }
@@ -314,7 +347,13 @@ impl Sweeper {
     pub async fn sweep_once(&self) -> Report {
         let _sweeping = self.0.sweeping.lock().await;
         let ants = self.registered();
-        let mut sweep = Sweep::new(&ants, self.0.space.clone(), self.0.processes.clone(), self.0.sessions.as_ref());
+        let mut sweep = Sweep::new(
+            &ants,
+            self.0.space.clone(),
+            self.0.processes.clone(),
+            self.0.sessions.as_ref(),
+            self.0.scratch.as_deref(),
+        );
         sweep.classify().await;
         sweep.measure().await;
         sweep.reclaim_targets().await;
@@ -323,7 +362,12 @@ impl Sweeper {
         sweep.reclaim_targets().await;
         sweep.enforce_floor().await;
         sweep.persist().await;
-        Report { removed: sweep.removed, targets: sweep.targets, session_targets: sweep.session_targets }
+        Report {
+            removed: sweep.removed,
+            targets: sweep.targets,
+            session_targets: sweep.session_targets,
+            scratch_targets: sweep.scratch_targets,
+        }
     }
 }
 
@@ -372,9 +416,11 @@ struct Sweep<'a> {
     removed: Vec<(UserId, ThreadId)>,
     targets: Vec<(UserId, ThreadId)>,
     session_targets: Vec<PathBuf>,
+    scratch_targets: Vec<PathBuf>,
     space: Option<SpaceOf>,
     processes: Option<ProcessScan>,
     sessions: Option<&'a Sessions>,
+    scratch: Option<&'a Path>,
 }
 
 /// The ants whose worktrees are on one file system, and the settings held there: the strictest of theirs.
@@ -389,11 +435,13 @@ impl<'a> Sweep<'a> {
         space: Option<SpaceOf>,
         processes: Option<ProcessScan>,
         sessions: Option<&'a Sessions>,
+        scratch: Option<&'a Path>,
     ) -> Self {
         Self {
             space,
             processes,
             sessions,
+            scratch,
             ants,
             now: Utc::now(),
             rows: Vec::new(),
@@ -405,6 +453,7 @@ impl<'a> Sweep<'a> {
             removed: Vec::new(),
             targets: Vec::new(),
             session_targets: Vec::new(),
+            scratch_targets: Vec::new(),
         }
     }
 
@@ -721,6 +770,7 @@ impl<'a> Sweep<'a> {
             if !floor.breached(&space) {
                 continue;
             }
+            self.reclaim_scratch_targets(&volume, &read, &mut space).await;
             let mut rows: Vec<usize> = (0..self.rows.len())
                 .filter(|&i| volume.ants.contains(&self.rows[i].ant) && self.target_may_go(i))
                 .collect();
@@ -744,6 +794,94 @@ impl<'a> Sweep<'a> {
             }
             if floor.breached(&space) {
                 self.reclaim_session_targets(&volume, &read, &mut space).await;
+            }
+        }
+    }
+
+    /// Scratch outputs are ahead of worktree outputs, but never a worktree itself; only the default root is swept.
+    async fn reclaim_scratch_targets(
+        &mut self,
+        volume: &Volume,
+        read: &impl Fn() -> std::io::Result<disk::Space>,
+        space: &mut disk::Space,
+    ) {
+        let Some(root) = self.scratch else { return };
+        if !volume.settings.floor().breached(space) {
+            return;
+        }
+        match space_at(self.space.as_ref(), root) {
+            Ok(at) if at.volume == space.volume => {}
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(root = %root.display(), error = %e, "reading the disk of scratch Cargo targets");
+                return;
+            }
+        }
+        let candidates = match tokio::task::spawn_blocking({
+            let root = root.to_owned();
+            move || scratch::targets(&root)
+        })
+        .await
+        {
+            Ok(Ok(candidates)) => candidates,
+            result => {
+                tracing::warn!(root = %root.display(), error = ?result, "listing scratch Cargo targets");
+                return;
+            }
+        };
+        for target in candidates {
+            if !volume.settings.floor().breached(space) {
+                break;
+            }
+            if self.scratch_targets.contains(&target.path) {
+                continue;
+            }
+            let scan = self.processes.clone();
+            let (root, path) = (root.to_owned(), target.path.clone());
+            let checkout = target.checkout.clone();
+            let idle = volume.settings.target_idle;
+            let at = path.clone();
+            let deleted = tokio::task::spawn_blocking(move || {
+                if !scratch::valid(&root, &target)? || disk::cargo_idle(&at, idle)?.is_none() {
+                    return Ok(false);
+                }
+                let working = |at: &Path| match &scan {
+                    Some(scan) => scan(at, &[]),
+                    None => processes::in_worktree(at, &[]),
+                };
+                let checkout_in_use = || -> std::io::Result<bool> {
+                    match scratch::checkout_present(&checkout)? {
+                        Some(scratch::Checkout::Present) => Ok(working(&checkout)?.is_some()),
+                        Some(scratch::Checkout::Gone) => Ok(false),
+                        None => Ok(true),
+                    }
+                };
+                if checkout_in_use()? || working(&at)?.is_some() {
+                    return Ok(false);
+                }
+                scratch::delete(&at, idle, || {
+                    Ok(!scratch::valid(&root, &target)? || checkout_in_use()? || working(&at)?.is_some())
+                })
+            })
+            .await;
+            match deleted {
+                Ok(Ok(true)) => {
+                    tracing::info!(target = %path.display(), "deleted a scratch Cargo target for room");
+                    self.scratch_targets.push(path);
+                }
+                Ok(Ok(false)) => continue,
+                result => {
+                    tracing::warn!(target = %path.display(), error = ?result, "deleting a scratch Cargo target");
+                    continue;
+                }
+            }
+            match read() {
+                Ok(again) => *space = again,
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the free space of the worktrees' disk again");
+                    break;
+                }
             }
         }
     }
@@ -952,17 +1090,27 @@ impl<'a> Sweep<'a> {
             let rows: Vec<&Row> = self.rows.iter().filter(|row| row.ant == index && !row.gone).collect();
             let on_disk: HashSet<ThreadId> = ant.worktrees.threads().into_iter().collect();
             let state = ant.worktrees.state();
-            if rows.is_empty() && on_disk.is_empty() && state.snapshot().worktrees.is_empty() {
+            let snapshot = state.snapshot();
+            if rows.is_empty()
+                && on_disk.is_empty()
+                && snapshot.worktrees.is_empty()
+                && snapshot.scratch_targets.is_empty()
+                && self.scratch_targets.is_empty()
+            {
                 continue;
             }
             let total = self.total(index);
             let (now, linked, floor) = (self.now, &self.linked[index], &self.floors[index]);
+            let scratch = &self.scratch_targets;
             state.change(|file| {
                 file.swept_at = Some(now);
                 file.cap_bytes = ant.cap;
                 file.total_bytes = total;
                 file.over_cap = total > ant.cap;
                 file.disk_floor = floor.clone();
+                for path in scratch {
+                    file.scratch_targets.insert(path.clone(), now);
+                }
                 for row in &rows {
                     let entry: &mut Worktree = file.worktrees.entry(row.thread.clone()).or_default();
                     entry.branch = Some(ants_proto::worker_branch(&ant.ant, &row.thread));
