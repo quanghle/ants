@@ -91,6 +91,12 @@ GitHub Actions still runs the macOS and Windows test checks, Linux release build
 scan, releases, and manual scaled stress tests.
 
 - **Dependencies:** `.cargo/config.toml` enforces a 24-hour minimum publish age; `deny.toml` governs allowed permissive licenses and advisories.
+  `cargo test -p ants --test dependencies` checks dependency boundaries offline with Cargo's host target. Anthub CI,
+  GitHub CI and `scripts/check.sh` also fetch all targets and run the guards over the full graph
+  (`ANTS_DEPENDENCY_GUARD_ALL_TARGETS=1`), including target-specific edges. `scripts/test-dependency-guard.sh` verifies
+  the guards against a fresh host-only Cargo cache and separate target directory on macOS and Linux; it downloads host
+  crates once, checks that `android_system_properties` is absent, then runs
+  `cargo test -p ants --test dependencies --offline`.
 - **Wire changes:** `crates/ants-proto/tests/wire_snapshots.rs` pins wire JSON formats with [insta](https://insta.rs) snapshots, a changed snapshot being a wire change reviewed per [docs/hooks.md](hooks.md#versioning).
 - **Work & spec tracking:** work is tracked on the boards of ants (`ants task`, [docs/cli.md](cli.md)); requirements live in [docs/spec](spec), not on the boards.
 - **Security:** report vulnerabilities privately per [SECURITY.md](../SECURITY.md).

@@ -70,6 +70,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Dependency guards with only host-target crates cached
+        run: scripts/test-dependency-guard.sh
+
       # Tests that need nats-server skip without it, except under ANTS_REQUIRE_TOOLS=1 (set for `cargo test`
       # below), where they fail: a broken install must not pass as skipped tests. The release bundled with ants
       # (crates/ants/nats-server.sha256).
@@ -100,9 +103,12 @@ jobs:
       - run: cargo doc -p ants-server --features host --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
+      # The guards also resolve every target, including edges absent from the host-only cache above.
+      - run: cargo fetch --locked
       - run: cargo test
         env:
           ANTS_REQUIRE_TOOLS: "1"
+          ANTS_DEPENDENCY_GUARD_ALL_TARGETS: "1"
       - run: 'cargo test -p ants-server -p ants-operator --features ants-server/host -- host:: cli::tests::'
         env:
           ANTS_REQUIRE_TOOLS: "1"

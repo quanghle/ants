@@ -78,7 +78,10 @@ Read at main 53df6994f (v0.17.0). Research spikes by rauru-wire, rauru-daemon, r
   (`crates/ants-client/src/lib.rs`) is the precedent. A second guard keeps sqlx and the API server out of `ants-node`;
   neither it nor `ants-operator` may own SQLite directly. The worker's local `ants-sense` database is the only
   existing SQLite dependency; the hosted signer's database belongs to `ants-server`. A third guard covers
-  [`ants-tui`](#the-chat-crate-and-its-hosts).
+  [`ants-tui`](#the-chat-crate-and-its-hosts). The guards in `crates/ants/tests/dependencies.rs` share offline Cargo
+  metadata filtered to Cargo's host target, so a cache containing only that target's crates suffices. The merge gate
+  and `scripts/check.sh` also resolve all targets so target-specific edges remain guarded. They still follow normal
+  edges and the explicit dev edges needed by the chat and real-service fixture guards.
 - The CLI sends raw trail scripts to `ants-server` for checking before saving; Monty stays in the service, not in the
   CLI. The service also resends an exact signed active move order for its original admin and signing key; clients do not
   reconstruct an order to retry a missing machine.

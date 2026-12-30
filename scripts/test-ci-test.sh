@@ -33,7 +33,8 @@ cat >"$work/bin/cargo" <<'EOF'
 #!/bin/sh
 set -eu
 [ "$CARGO_PROFILE_TEST_DEBUG" = 0 ] && [ "$CARGO_PROFILE_DEV_DEBUG" = 0 ] &&
-    [ "$CARGO_INCREMENTAL" = 0 ] && [ "$ANTS_E2E_SERVICE_HOST" = 1 ] && [ "$ANTS_E2E_SERVICE_BINARY" = 1 ] ||
+    [ "$CARGO_INCREMENTAL" = 0 ] && [ "$ANTS_E2E_SERVICE_HOST" = 1 ] && [ "$ANTS_E2E_SERVICE_BINARY" = 1 ] &&
+    [ "$ANTS_DEPENDENCY_GUARD_ALL_TARGETS" = 1 ] ||
     { echo "missing shard Cargo profile or service fixture settings" >&2; exit 1; }
 printf '%s\n' "$*" >>"$work/cargo"
 sample() {
@@ -61,6 +62,11 @@ sample() {
     printf '100 small_crate\n' >"$work/process"
 }
 case " $* " in
+    " fetch --locked ")
+        [ "${FAIL_FETCH:-0}" != 1 ] || exit 24
+        [ "${CARGO_BUILD_JOBS:-unset}" = "$ANTS_TEST_FETCH_JOBS" ] ||
+            { echo "fetch changed inherited Cargo jobs" >&2; exit 1; }
+        exit 0 ;;
     *" --bin ants-node "*)
         [ "${FAIL_WARMUP:-0}" != 1 ] || exit 23
         [ "${ANTS_TEST_MEMORY:-0}" = 0 ] || sample warmup 100 11 41 20 2 4 ;;
@@ -105,7 +111,9 @@ cat >"$work/bin/suite" <<'EOF'
 set -eu
 case "$1" in
     --list) printf 'suite::a: test\nsuite::b: test\nsuite::c: test\n' ;;
-    --exact) shift; printf '%s\n' "$@" >>"$work/tests" ;;
+    --exact)
+        [ "$ANTS_DEPENDENCY_GUARD_ALL_TARGETS" = 1 ] || { echo "missing full-target dependency guards" >&2; exit 1; }
+        shift; printf '%s\n' "$@" >>"$work/tests" ;;
     *) echo "unexpected suite invocation: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -120,29 +128,32 @@ esac
 EOF
 chmod +x "$work/repo/scripts/"* "$work/bin/"*
 export work PATH="$work/bin:$PATH" ANTS_CI_CGROUP_ROOT="$work/missing"
+export ANTS_TEST_FETCH_JOBS="${CARGO_BUILD_JOBS:-unset}"
 
 for shard in 1/4 2/4 3/4 4/4; do
     : >"$work/cargo"
     : >"$work/jobs"
     (cd "$work/repo" && ANTHUB_SHARD=$shard scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
         fail "$shard exited nonzero"
+    [ "$(sed -n '1p' "$work/cargo")" = "fetch --locked" ] ||
+        fail "$shard did not fetch all targets before building"
     grep -q "^test --locked --no-run --workspace --bin ants-node --test api --test host_cli --features ants-server/host$" "$work/cargo" ||
         fail "$shard did not warm the daemon, protocol and service dependencies with the host feature"
     grep -q "^test --locked --no-run --message-format=json-render-diagnostics --features ants-server/host$" "$work/cargo" ||
         fail "$shard did not build the whole workspace once with the host feature"
-    [ "$(sed -n '1p' "$work/cargo")" = "test --locked --no-run --workspace --bin ants-node --test api --test host_cli --features ants-server/host" ] ||
+    [ "$(sed -n '2p' "$work/cargo")" = "test --locked --no-run --workspace --bin ants-node --test api --test host_cli --features ants-server/host" ] ||
         fail "$shard did not warm the shared build before the workspace build"
-    [ "$(sed -n '2p' "$work/cargo")" = "test --locked --no-run --message-format=json-render-diagnostics --features ants-server/host" ] ||
+    [ "$(sed -n '3p' "$work/cargo")" = "test --locked --no-run --message-format=json-render-diagnostics --features ants-server/host" ] ||
         fail "$shard did not build the workspace after warming it"
     [ "$(sed -n '1,2p' "$work/jobs")" = "$(printf '3\n1')" ] ||
         fail "$shard did not use 3 jobs for the warmup and 1 for the workspace build"
     if [ "$shard" = 1/4 ]; then
         grep -q "^test --locked --doc --workspace --features ants-server/host$" "$work/cargo" ||
             fail "$shard did not run workspace doc tests with the host feature"
-        [ "$(wc -l <"$work/cargo")" -eq 3 ] || fail "$shard built or tested again"
+        [ "$(wc -l <"$work/cargo")" -eq 4 ] || fail "$shard built or tested again"
         [ "$(sed -n '3p' "$work/jobs")" = 1 ] || fail "$shard did not serialize the doc build"
     else
-        [ "$(wc -l <"$work/cargo")" -eq 2 ] || fail "$shard built or tested again"
+        [ "$(wc -l <"$work/cargo")" -eq 3 ] || fail "$shard built or tested again"
     fi
     grep -q "Linux test check $shard: build warmup (3 jobs) started" "$work/out" ||
         fail "$shard did not report the warmup"
@@ -162,7 +173,7 @@ done
 
 for shard in 1/3 2/3 3/3; do
     (cd "$work/repo" && CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
-        ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1 \
+        ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1 ANTS_DEPENDENCY_GUARD_ALL_TARGETS=1 \
         scripts/test-shard.sh --plan "$shard" -- --features ants-server/host >"$work/plan-${shard%/*}") ||
         fail "$shard did not plan"
 done
@@ -204,12 +215,22 @@ printf 'inactive_anon 99\nanon invalid\n' >"$work/cgroup/runner/job/memory.stat"
 grep -q 'memory.stat.anon=unavailable' "$work/log" || fail "missing anonymous memory was not reported"
 
 : >"$work/cargo"
+if (cd "$work/repo" && ANTHUB_SHARD=2/3 FAIL_FETCH=1 scripts/ci-test.sh >"$work/out" 2>"$work/log"); then
+    fail "a failed fetch was reported as successful"
+else
+    [ "$?" -eq 24 ] || fail "a failed fetch did not preserve its status"
+fi
+[ "$(wc -l <"$work/cargo")" -eq 1 ] || fail "the warmup ran after a failed fetch"
+if grep -q 'build warmup (3 jobs) started' "$work/out"; then fail "a failed fetch started the warmup"; fi
+
+: >"$work/cargo"
 if (cd "$work/repo" && ANTHUB_SHARD=2/3 FAIL_WARMUP=1 scripts/ci-test.sh >"$work/out" 2>"$work/log"); then
     fail "a failed warmup was reported as successful"
 else
     [ "$?" -eq 23 ] || fail "a failed warmup did not preserve its status"
 fi
-[ "$(wc -l <"$work/cargo")" -eq 1 ] || fail "the workspace ran after a failed warmup"
+[ "$(wc -l <"$work/cargo")" -eq 2 ] || fail "the workspace ran after a failed warmup"
+[ "$(sed -n '1p' "$work/cargo")" = "fetch --locked" ] || fail "all targets were not fetched before the warmup"
 if grep -q 'workspace build (1 job) started' "$work/out"; then fail "a failed warmup started the workspace build"; fi
 
 for shard in 1/3 2/3 3/3 1/4 2/4 3/4 4/4 1/1; do
@@ -249,7 +270,7 @@ done
 
 for shard in 1/3 2/3 3/3 1/4 2/4 3/4 4/4 1/2 2/2 1/1; do
     (cd "$work/repo" && ANTS_TEST_E2E=1 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        CARGO_INCREMENTAL=0 ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1 \
+        CARGO_INCREMENTAL=0 ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1 ANTS_DEPENDENCY_GUARD_ALL_TARGETS=1 \
         scripts/test-shard.sh --plan "$shard" >"$work/plan" 2>"$work/log") ||
         fail "$shard e2e plan exited nonzero"
     if [ "$shard" = 1/3 ]; then
@@ -274,5 +295,46 @@ for shard in 1/3 2/3 3/3 1/4 2/4 3/4 4/4 1/2 2/2 1/1; do
         grep -qx '2 ants-node:test:e2e::a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart' "$work/plan" || fail "the shared milestone did not retain its two-shard hash"
     fi
 done
+
+mkdir -p "$work/guard-bin" "$work/guard-repo/scripts"
+cp "$scripts/test-dependency-guard.sh" "$work/guard-repo/scripts/"
+cat >"$work/guard-bin/cargo" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+    -vV) printf 'host: fixture-host\n' ;;
+    fetch)
+        [ "$2" = --locked ] && [ "$3" = --target ] && [ "$4" = fixture-host ]
+        [ "${CARGO_HOME%/cargo}" = "${CARGO_TARGET_DIR%/target}" ]
+        mkdir -p "$CARGO_HOME/registry/src/index"
+        printf '%s\n' "$CARGO_TARGET_DIR" >"$GUARD_TARGET"
+        if [ "${ANTS_TEST_GUARD_ANDROID:-0}" = 1 ]; then
+            mkdir -p "$CARGO_HOME/registry/src/index/android_system_properties-0.1.7"
+        fi
+        printf 'fetch\n' >>"$GUARD_EVENTS" ;;
+    test)
+        [ "$*" = "test --locked --offline -p ants --test dependencies" ]
+        [ "${ANTS_DEPENDENCY_GUARD_ALL_TARGETS+x}" != x ]
+        printf 'test\n' >>"$GUARD_EVENTS" ;;
+    *) echo "unexpected cargo invocation: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$work/guard-bin/cargo"
+: >"$work/guard-events"
+(cd "$work/guard-repo" && PATH="$work/guard-bin:$PATH" ANTS_DEPENDENCY_GUARD_ALL_TARGETS=1 \
+    GUARD_EVENTS="$work/guard-events" GUARD_TARGET="$work/guard-target" \
+    scripts/test-dependency-guard.sh >"$work/out" 2>"$work/log") || fail "host-only guard failed"
+[ "$(cat "$work/guard-events")" = "$(printf 'fetch\ntest')" ] || fail "host-only guard did not fetch before testing offline"
+target=$(cat "$work/guard-target")
+[ ! -e "$target" ] || fail "host-only guard left its separate build target behind"
+: >"$work/guard-events"
+if (cd "$work/guard-repo" && PATH="$work/guard-bin:$PATH" ANTS_TEST_GUARD_ANDROID=1 \
+    GUARD_EVENTS="$work/guard-events" GUARD_TARGET="$work/guard-target" \
+    scripts/test-dependency-guard.sh >"$work/out" 2>"$work/log"); then
+    fail "host-only guard accepted a cached Android package"
+fi
+grep -q 'host-only cargo fetch downloaded android_system_properties' "$work/log" ||
+    fail "host-only guard did not report the Android package"
+[ "$(cat "$work/guard-events")" = fetch ] || fail "host-only guard tested with an Android package cached"
 
 echo "test-ci-test: ok"

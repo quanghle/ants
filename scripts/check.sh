@@ -151,12 +151,14 @@ run cargo fmt --all --check
 # shellcheck source=check-slot.sh
 . scripts/check-slot.sh
 slot_acquire "$PWD: scripts/check.sh${args:+ $args}"
+# The dependency guards must see edges for targets other than the machine's host.
+run cargo fetch --locked
 run cargo clippy --all-targets
 run cargo clippy --all-targets -p ants-server --features host
 run cargo check -p ants-client --target wasm32-unknown-unknown
 run env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 run env RUSTDOCFLAGS="-D warnings" cargo doc -p ants-server --features host --no-deps --document-private-items
-run env ANTS_REQUIRE_TOOLS=$require_tools cargo test
+run env ANTS_REQUIRE_TOOLS=$require_tools ANTS_DEPENDENCY_GUARD_ALL_TARGETS=1 cargo test
 # The host services (`ants host`) are built only with the `host` feature: their tests run apart.
 run env ANTS_REQUIRE_TOOLS=$require_tools cargo test -p ants-server -p ants-operator --features ants-server/host -- host:: cli::tests::
 

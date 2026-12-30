@@ -15,6 +15,9 @@ export PATH="$PWD/target/ci-bin:$PATH"
 export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_WARNINGS=deny
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
 export ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1
+# The dependency guards must see edges for targets other than the Linux runner's host.
+export ANTS_DEPENDENCY_GUARD_ALL_TARGETS=1
+cargo fetch --locked
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1}: build warmup (3 jobs) started at %Y-%m-%dT%H:%M:%SZ"
 CARGO_BUILD_JOBS=3 memory_build warmup cargo test --locked --no-run --workspace --bin ants-node \
     --test api --test host_cli --features ants-server/host
