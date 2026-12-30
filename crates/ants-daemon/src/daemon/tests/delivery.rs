@@ -441,6 +441,411 @@ async fn a_scheduled_goal_s_first_own_wake_narrows_its_thread_and_keeps_its_webh
     let _ = driving.await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn another_conductor_s_navigator_keeps_its_final_text_and_sends_only_explicit_messages() {
+    use ants_proto::{NavigationKind, NavigatorWake, NoReplyWhy, RunId, TimelineEntry};
+
+    use crate::provider::origins::OriginStore;
+
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    let conductor = "dev-b".parse::<UserId>().unwrap();
+    let [mut to_conductor] = inboxes(&bus, std::slice::from_ref(&conductor).try_into().unwrap()).await;
+    let home = bus._server.dir().join("navigator-final");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let trails = bus.conduct_with(outbox.clone()).await;
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    let mcp =
+        Mcp::start(bus.dev.clone(), &home, outbox, bus.colony.clone(), notes, bus.humans.clone(), None).await.unwrap();
+    mcp.with_trails(trails);
+    let origins = OriginStore::memory();
+    mcp.with_origins(origins.clone());
+    bus.mcp = Some(mcp);
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let wake = |thread: &ThreadId, text: &str| {
+        let wake = Envelope::on_thread(thread.clone(), conductor.clone(), bus.dev.clone(), text)
+            .with_owner(Some(ants_test_support::human()))
+            .with_allow(Some(WEBHOOK_ALLOW.map(str::to_owned).to_vec()));
+        Envelope {
+            navigates: Some(Box::new(NavigatorWake {
+                run: RunId::generate(),
+                kind: NavigationKind::Start,
+                place: None,
+                since: chrono::Utc::now(),
+            })),
+            ..wake
+        }
+    };
+    let first = wake(&thread, "hold: navigate");
+    bus::publish_json(&bus.js, first.subject(), &first, None).await.unwrap();
+    let second = wake(&thread, "hold: again without navigate");
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the navigator's first prompt", || log.locked().prompted == 1).await;
+        let mcp = bus.mcp.as_ref().unwrap();
+        assert_eq!(
+            origins.get(&thread).await.unwrap().unwrap().origin.by,
+            ants_proto::provider::Starter::Webhook { user: conductor.clone() }
+        );
+        assert_eq!(bus.ledger.narrowed(&thread, None).await.unwrap(), first.allow);
+        assert!(log.locked().prompts[0].contains("Only navigate answers it; final text stays on this thread"));
+        let nav = call_tool(mcp, &thread, "navigate", serde_json::json!({"action": "finish", "reason": "done"})).await;
+        assert_ne!(nav.is_error, Some(true), "{nav:?}");
+        let notice = next_envelope(&mut to_conductor).await;
+        assert_eq!(
+            (notice.notice, notice.navigate.as_ref().unwrap().run.clone()),
+            (Some(NoticeKind::Navigate), first.navigates.as_ref().unwrap().run.clone())
+        );
+        assert_eq!(notice.allow, None, "only the final reply is suppressed; navigate is an ordinary notice");
+        let sent =
+            call_tool(mcp, &thread, "send_message", serde_json::json!({"to": "dev-b", "text": "explicit"})).await;
+        assert_ne!(sent.is_error, Some(true), "{sent:?}");
+        let explicit = next_envelope(&mut to_conductor).await;
+        assert_eq!((&explicit.text, &explicit.allow), (&"explicit".to_owned(), &first.allow));
+        let asking =
+            call_tool(mcp, &thread, "ask_ant", serde_json::json!({"to": "dev-b", "text": "question", "timeout": "5s"}));
+        let answering = async {
+            let question = next_envelope(&mut to_conductor).await;
+            assert_eq!((&question.text, &question.allow), (&"question".to_owned(), &first.allow));
+            let answer = question.reply(conductor.clone(), "explicit answer", Role::Ant).unwrap();
+            bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        };
+        let (asked, ()) = tokio::join!(asking, answering);
+        assert_ne!(asked.is_error, Some(true), "{asked:?}");
+        gate.add_permits(1);
+        assert!(timeout(QUIET, to_conductor.next()).await.is_err(), "the navigator sends no final reply");
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, first.id);
+        assert!(
+            matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Navigation, ref text, .. } if text.contains("hold: navigate")),
+            "{entry:?}"
+        );
+        assert!(timeout(QUIET, to_human.next()).await.is_err(), "the owner gets no final reply either");
+
+        let seq = bus::publish_json(&bus.js, second.subject(), &second, None).await.unwrap();
+        until("the navigator's next prompt", || log.locked().prompted == 2).await;
+        gate.add_permits(1);
+        bus.until_acked(seq).await;
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, second.id);
+        assert!(
+            matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Navigation, ref text, .. } if text.contains("hold: again without navigate")),
+            "{entry:?}"
+        );
+        assert!(timeout(QUIET, to_conductor.next()).await.is_err(), "no navigate and no final reply");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[cfg(unix)]
+async fn untrusted_navigator_task(bus: &Bus, keeping: &crate::tasks::keeper::Keeping) -> ants_proto::TaskId {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::{applied, create};
+
+    let assigned = create(&Requester::Webhook("ci".parse().unwrap()), "Triage the issue", |_| {});
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let lead = Requester::Ant(bus.dev.clone());
+    let accept = TaskRequest::new(&lead, TaskOp::Change { task: task.clone(), change: TaskChange::Accepted });
+    applied(keeping.ask(&accept).await.unwrap());
+    let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: bus.dev.clone() }) };
+    let assign = TaskRequest::new(&lead, TaskOp::Change { task: task.clone(), change: assign });
+    applied(keeping.ask(&assign).await.unwrap());
+    task
+}
+
+#[cfg(unix)]
+fn conductor_attempt(bus: &Bus, thread: &ThreadId) -> ants_proto::TaskChange {
+    ants_proto::TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+        focus_seq: None,
+    }
+}
+
+#[cfg(unix)]
+async fn conductor_navigator_run(
+    bus: &mut Bus,
+    outbox: &crate::mcp::Outbox,
+    navigator: &UserId,
+    thread: &ThreadId,
+) -> (crate::trail::Trails, ants_proto::RunId) {
+    bus.put_colony(navigator, &[]).await;
+    bus.js.create_stream(crate::hub::colony_settings_config()).await.unwrap();
+    let kv = crate::colony::settings::open(&bus.js, None).await.unwrap();
+    let named = navigator.clone();
+    crate::colony::settings::modify(&kv, &ants_test_support::human(), |settings| {
+        settings.navigator = Some(named.clone());
+    })
+    .await
+    .unwrap();
+    let trails = bus.conduct_with(outbox.clone()).await;
+    let run = trails
+        .start(crate::trail::StartRun {
+            trail: ants_proto::TrailSource::Goal("Find a saved trail".to_owned()),
+            args: serde_json::Value::Null,
+            owner: Some(ants_test_support::human()),
+            origin: ants_proto::provider::Origin {
+                by: ants_proto::provider::Starter::Webhook { user: ants_test_support::human() },
+                channel: None,
+            },
+            untrusted_task: true,
+            thread: thread.clone(),
+            limits: ants_proto::TrailLimits::default(),
+            spends_from: None,
+            work_branch: None,
+        })
+        .await
+        .unwrap();
+    (trails, run)
+}
+
+#[cfg(unix)]
+async fn conductor_navigation(bus: &Bus, navigator: &UserId, thread: &ThreadId, run: &ants_proto::RunId) {
+    use ants_proto::{Navigate, NavigateAction};
+
+    let notice = Envelope::on_thread(thread.clone(), navigator.clone(), bus.dev.clone(), "navigate")
+        .with_owner(Some(ants_test_support::human()))
+        .as_notice(NoticeKind::Navigate);
+    let navigate = Navigate {
+        run: run.clone(),
+        since: bus.trails.as_ref().unwrap().run(run).await.unwrap().unwrap().navigation.unwrap().since,
+        action: NavigateAction::Finish,
+        trail: None,
+        at: None,
+        state: None,
+        outcome: None,
+        reason: "done".to_owned(),
+    };
+    let notice = Envelope { navigate: Some(Box::new(navigate)), ..notice };
+    let seq = bus::publish_json(&bus.js, notice.subject(), &notice, None).await.unwrap();
+    bus.until_acked(seq).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_navigator_notice_does_not_narrow_an_untrusted_task_s_conductor_thread() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::provider::origins::OriginStore;
+    use crate::tasks::keeper::tests::{applied, human, with_board};
+
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
+    let test_keeping = keeping.clone();
+    let test_stores = stores.clone();
+    let task = untrusted_navigator_task(&bus, &keeping).await;
+    let thread = ThreadId::generate();
+    let start = conductor_attempt(&bus, &thread);
+    let request =
+        TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change: start });
+    applied(keeping.ask(&request).await.unwrap());
+    let navigator = "dev-b".parse::<UserId>().unwrap();
+    let home = bus._server.dir().join("conductor-origin");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let (trails, run) = conductor_navigator_run(&mut bus, &outbox, &navigator, &thread).await;
+    let link = |fence| TaskRequest {
+        fence: Some(fence),
+        thread_id: Some(thread.clone()),
+        ..TaskRequest::new(
+            &Requester::Ant(bus.dev.clone()),
+            TaskOp::Change { task: task.clone(), change: TaskChange::AttemptTrailRun { run: run.clone() } },
+        )
+    };
+    let fence = stores.task(&task).await.unwrap().unwrap().task.live_attempt().unwrap().fence;
+    applied(keeping.ask(&link(fence)).await.unwrap());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    let mcp =
+        Mcp::start(bus.dev.clone(), &home, outbox, bus.colony.clone(), notes, bus.humans.clone(), None).await.unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(stores, keeping));
+    mcp.with_trails(trails);
+    let origins = OriginStore::memory();
+    mcp.with_origins(origins.clone());
+    bus.mcp = Some(mcp);
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(gated_fake(launch), SessionStore::memory(), 2, IDLE);
+    let (_, first_seq) = bus.send(&thread, "hold: conductor").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the conductor's prompt", || log.locked().prompted == 1).await;
+        let mcp = bus.mcp.as_ref().unwrap();
+        let trusted = ants_proto::provider::Starter::Human { user: ants_test_support::human() };
+        assert_eq!(origins.get(&thread).await.unwrap().unwrap().origin.by, trusted);
+        gate.add_permits(1);
+        let reply = next_envelope(&mut to_human).await;
+        assert_eq!(reply.allow, None);
+        bus.until_acked(first_seq).await;
+        assert_eq!(gate.available_permits(), 0, "{:?}", log.locked().prompts);
+        conductor_navigation(&bus, &navigator, &thread, &run).await;
+        assert_eq!(origins.get(&thread).await.unwrap().unwrap().origin.by, trusted);
+        assert_eq!(bus.ledger.narrowed(&thread, None).await.unwrap(), None);
+        until("the run's end to finish on the conductor", || {
+            log.locked().answered.len() == 2 && mcp.task_attempt(&thread).is_none()
+        })
+        .await;
+        assert!(log.locked().prompts[1].contains("ended done"), "{:?}", log.locked().prompts);
+        bus.send(&thread, "hold: conductor for declarations").await;
+        until("the conductor's declarations prompt", || log.locked().prompted == 3).await;
+        assert!(log.locked().prompts[2].lines().any(|line| line.starts_with("hold")), "{:?}", log.locked().prompts);
+        let wait = call_tool(mcp, &thread, "task_wait", serde_json::json!({"kind": "time", "deadline": "1h"})).await;
+        assert_ne!(wait.is_error, Some(true), "{wait:?}");
+        gate.add_permits(1);
+        let reply = conductor_reply(&mut to_human, "hold: conductor for declarations").await;
+        assert_eq!(reply.allow, None);
+        bus.send(&thread, "hold: conductor for release").await;
+        until("the conductor's release prompt", || log.locked().prompted == 4).await;
+        let release = call_tool(mcp, &thread, "task_release", serde_json::json!({"reason": "not mine"})).await;
+        assert_ne!(release.is_error, Some(true), "{release:?}; prompts={:?}", log.locked().prompts);
+        gate.add_permits(1);
+        let reply = conductor_reply(&mut to_human, "hold: conductor for release").await;
+        assert_eq!(reply.allow, None);
+
+        let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: bus.dev.clone() }) };
+        let request = TaskRequest::new(&human(), TaskOp::Change { task: task.clone(), change: assign });
+        applied(test_keeping.ask(&request).await.unwrap());
+        let start = conductor_attempt(&bus, &thread);
+        let request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change: start });
+        applied(test_keeping.ask(&request).await.unwrap());
+        let fence = test_stores.task(&task).await.unwrap().unwrap().task.live_attempt().unwrap().fence;
+        applied(test_keeping.ask(&link(fence)).await.unwrap());
+        bus.send(&thread, "hold: conductor again").await;
+        until("the conductor's next prompt", || log.locked().prompted == 5).await;
+        let done = call_tool(mcp, &thread, "task_done", serde_json::json!({"reason": "triaged"})).await;
+        assert_ne!(done.is_error, Some(true), "{done:?}");
+        gate.add_permits(1);
+        let reply = conductor_reply(&mut to_human, "hold: conductor again").await;
+        assert_eq!(reply.allow, None);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[cfg(unix)]
+async fn conductor_reply(to_human: &mut async_nats::Subscriber, prompt: &str) -> Envelope {
+    loop {
+        let reply = next_envelope(to_human).await;
+        assert_eq!(reply.allow, None);
+        if reply.text.contains(prompt) {
+            return reply;
+        }
+    }
+}
+
+#[tokio::test]
+async fn steered_and_withdrawn_navigator_wakes_do_not_tell_the_conductor() {
+    use ants_proto::{NavigationKind, NavigatorWake, NoReplyWhy, RunId, TimelineEntry};
+
+    for withdrawn in [false, true] {
+        let Some((bus, mut to_human)) = Bus::start().await else { return };
+        let (launch, log, gate) = fake::launch();
+        log.locked().knobs.steers = true;
+        let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+        let lead = "lead".parse::<UserId>().unwrap();
+        let mut replies = bus.client.subscribe(subject::inbox(&lead, &bus.dev)).await.unwrap();
+        bus.client.flush().await.unwrap();
+        let thread = ThreadId::generate();
+        let rules = Some(WEBHOOK_ALLOW.map(str::to_owned).to_vec());
+        let wake = Envelope::on_thread(thread.clone(), lead.clone(), bus.dev.clone(), "hold: navigate")
+            .with_owner(Some(ants_test_support::human()))
+            .with_allow(rules.clone());
+        let wake = Envelope {
+            navigates: Some(Box::new(NavigatorWake {
+                run: RunId::generate(),
+                kind: NavigationKind::Start,
+                place: None,
+                since: chrono::Utc::now(),
+            })),
+            ..wake
+        };
+        if withdrawn {
+            crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &wake.id, &ants_test_support::human(), None)
+                .await
+                .unwrap();
+        }
+        let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        let ctrl_c = Arc::new(Semaphore::new(0));
+        let check = async {
+            if !withdrawn {
+                until("the navigator's prompt", || log.locked().prompted == 1).await;
+                bus.send(&thread, "steer it").await;
+                until("the human's steer", || log.locked().steered.len() == 1).await;
+                gate.add_permits(1);
+                let (message, entry) = no_reply_on(&bus, &thread).await;
+                assert_eq!(message, wake.id);
+                assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Steered, .. }), "{entry:?}");
+            } else {
+                let notice = next_envelope(&mut to_human).await;
+                assert_eq!(notice.to, ants_test_support::human());
+                assert_eq!(notice.in_reply_to, Some(wake.id));
+                assert_eq!(notice.allow, rules, "the human's explicit notice retains its rules");
+                assert_eq!(notice.notice, Some(ants_proto::NoticeKind::Withdrawn));
+            }
+            bus.until_acked(seq).await;
+            assert!(timeout(QUIET, replies.next()).await.is_err(), "the conductor gets no notice");
+            ctrl_c.add_permits(1);
+        };
+        tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    }
+}
+
+#[tokio::test]
+async fn a_second_navigator_wake_during_its_turn_leaves_the_conductor_trusted() {
+    use ants_proto::{NavigationKind, NavigatorWake, NoReplyWhy, RunId, TimelineEntry};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let lead = "lead".parse::<UserId>().unwrap();
+    let mut to_lead = bus.client.subscribe(subject::inbox(&lead, &bus.dev)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let thread = ThreadId::generate();
+    let run = RunId::generate();
+    let wake = |text: &str, kind| {
+        let wake = Envelope::on_thread(thread.clone(), lead.clone(), bus.dev.clone(), text)
+            .with_owner(Some(ants_test_support::human()))
+            .with_allow(Some(WEBHOOK_ALLOW.map(str::to_owned).to_vec()));
+        let navigates = NavigatorWake { run: run.clone(), kind, place: None, since: chrono::Utc::now() };
+        Envelope { navigates: Some(Box::new(navigates)), ..wake }
+    };
+    let first = wake("hold: navigate", NavigationKind::Start);
+    let second = wake("navigate again", NavigationKind::Freehand);
+    let first_seq = bus::publish_json(&bus.js, first.subject(), &first, None).await.unwrap();
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the navigator's prompt", || log.locked().prompted == 1).await;
+        let second_seq = bus::publish_json(&bus.js, second.subject(), &second, None).await.unwrap();
+        until("the second wake's steer", || log.locked().steered.len() == 1).await;
+        gate.add_permits(1);
+        bus.until_acked(second_seq).await;
+        bus.until_acked(first_seq).await;
+        let records = timeline_on(&bus, &thread, |records| {
+            records.iter().any(|record| {
+                record.message == first.id && matches!(&record.entries[..], [TimelineEntry::NoReply { .. }])
+            })
+        })
+        .await;
+        let record = records.into_iter().find(|record| record.message == first.id).unwrap();
+        let [entry] = &record.entries[..] else { panic!("{record:?}") };
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Steered, .. }), "{entry:?}");
+        assert!(timeout(QUIET, to_lead.next()).await.is_err(), "neither wake sends a notice to the conductor");
+        assert_eq!(bus.ledger.narrowed(&thread, None).await.unwrap(), first.allow);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
 /// The reply answering a step of another conductor's run tells what the runs started answering it spent.
 #[tokio::test]
 async fn the_reply_to_a_step_tells_what_the_runs_started_answering_it_spent() {

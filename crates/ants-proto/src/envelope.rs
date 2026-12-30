@@ -216,7 +216,8 @@ pub struct Envelope {
     /// The trail run whose navigator the message wakes, on the run's conductor's message to the navigator on the run's
     /// thread, and where the run waits ([`NavigatorWake`]): the navigator's `navigate` answers that run. The
     /// conductor's daemon, finding a message to itself is that wake, lets `navigate` through the thread's narrowed tool
-    /// rules ([`Envelope::allow`]) for its turn. Only the conductor's daemon sets it. Never copied by
+    /// rules ([`Envelope::allow`]) for its turn. Another conductor's wake sends no final reply: its text stays on the
+    /// navigator's thread. Only the conductor's daemon sets it. Never copied by
     /// [`Envelope::reply`] or [`Envelope::follow_up`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigates: Option<Box<NavigatorWake>>,

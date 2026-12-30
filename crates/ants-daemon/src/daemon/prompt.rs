@@ -436,7 +436,8 @@ impl Inbox<'_> {
         if let Some(limit) = &mut limit {
             limit.terminal_report = terminal_report;
         }
-        let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
+        let unanswered =
+            unanswered(completed, asked, own, self.unowned_wake(incoming), self.external_navigation(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
         let end = turn_end(cancelled_by.as_ref(), limit.as_ref(), harness_notice);
         let (background, harness) = (reply.background.clone(), reply.harness);
@@ -495,7 +496,13 @@ impl Inbox<'_> {
             let given = Given {
                 text: format!("[ants] {reason}"),
                 limit: None,
-                unanswered: unanswered(None, None, false, self.unowned_wake(incoming)),
+                unanswered: unanswered(
+                    None,
+                    None,
+                    false,
+                    self.unowned_wake(incoming),
+                    self.external_navigation(incoming),
+                ),
                 cut: None,
                 tokens: 0,
                 title: None,
@@ -1355,18 +1362,20 @@ struct Reported {
 }
 
 /// Why a turn that ended sends no reply, if it sends none: the session asked a human answering a trail step, called
-/// `complete`, the message was another ant's reply to the ant's `own`, or a provider's wake on a thread no human owns
-/// (`unowned`).
+/// `complete`, the message was another ant's reply to the ant's `own`, a provider's wake on a thread no human owns
+/// (`unowned`), or another conductor's wake for `navigation`, whose answer is the `navigate` tool.
 fn unanswered(
     completed: Option<crate::mcp::Completed>,
     asked: Option<UserId>,
     own: bool,
     unowned: bool,
+    navigation: bool,
 ) -> Option<(NoReplyWhy, Option<String>)> {
     match (completed, asked) {
         (_, Some(whom)) => Some((NoReplyWhy::Asked, Some(format!("asked {whom}")))),
         (Some(completed), None) => Some((NoReplyWhy::Completed, completed.reason)),
         (None, None) if own => Some((NoReplyWhy::ReplyToOwn, None)),
+        (None, None) if navigation => Some((NoReplyWhy::Navigation, None)),
         (None, None) => unowned.then_some((NoReplyWhy::Unowned, None)),
     }
 }

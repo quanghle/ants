@@ -415,6 +415,7 @@ fn no_reply(end: &NoReply, text: &str) -> String {
         (NoReplyWhy::Steered, None) => "steered".to_owned(),
         (NoReplyWhy::Asked, _) => "asked a human, the trail step answered after the answer".to_owned(),
         (NoReplyWhy::Unowned, _) => "wake on a thread no human owns, answer kept on the thread".to_owned(),
+        (NoReplyWhy::Navigation, _) => "trail navigation, final text kept on the thread; navigate answers".to_owned(),
     };
     if text.is_empty() { why } else { format!("{why}: {text}") }
 }

@@ -27,6 +27,20 @@ const SPEND_TRIES: usize = 64;
 const SPEND_TRIES_AT_ONCE: usize = 8;
 
 impl Inbox<'_> {
+    /// A wake another conductor sent to this ant as its run's navigator: only `navigate` answers it, never a reply.
+    pub(super) fn external_navigation(&self, incoming: &Incoming) -> bool {
+        let envelope = &incoming.envelope;
+        envelope.navigates.is_some()
+            && envelope.from != *self.ant
+            && !envelope.webhook
+            && !self.humans.is_human(&envelope.from)
+            && envelope.on_behalf_of.is_none()
+            && envelope.escalation.is_none()
+            && envelope.approval.is_none()
+            && incoming.post.is_none()
+            && !incoming.forge_notice()
+    }
+
     /// Whether `incoming` is another ant's reply to a message or post the ant sent, which is prompted but not answered
     /// back, so that two ants answering each other stop after one reply: given what was read of a post's thread.
     /// Never a message carrying an escalation or an approval request, a webhook's, a trail step, nor the resume of a

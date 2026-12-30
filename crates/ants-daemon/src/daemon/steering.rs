@@ -221,9 +221,10 @@ impl Inbox<'_> {
     /// Settle `incoming`, the message at stream sequence `seq`, whose prompt `by`'s message `id` steered and took the
     /// answer of. A trail step's conductor is told so in any case ([`Envelope::step_notice`]), its call failing. Another
     /// message's sender is told so, unless it is a post, a forge notice, another ant's reply to the ant's own message,
-    /// or a message whose answer goes elsewhere than its sender, or the thread has no turns left: those end with no reply
-    /// ([`NoReplyWhy::Steered`]). Either outcome is kept on the machine when it cannot be recorded or sent, so the retry
-    /// settles the message the same way rather than prompting the harness with it again.
+    /// a navigator's wake from another conductor, or a message whose answer goes elsewhere than its sender, or the
+    /// thread has no turns left: those end with no reply ([`NoReplyWhy::Steered`]). Either outcome is kept on the
+    /// machine when it cannot be recorded or sent, so the retry settles the message the same way rather than prompting
+    /// the harness with it again.
     pub(super) async fn superseded(
         &self,
         h @ Handling { incoming, seq, .. }: Handling<'_>,
@@ -238,7 +239,8 @@ impl Inbox<'_> {
             && !envelope.webhook
             && !incoming.forge_notice()
             && envelope.from != *self.ant
-            && envelope.escalation.is_none();
+            && envelope.escalation.is_none()
+            && !self.external_navigation(incoming);
         let notice = if envelope.trail_step.is_some() && incoming.post.is_none() {
             // A step's conductor is told whatever turns the thread has left, the step's own included: its call fails.
             let text =

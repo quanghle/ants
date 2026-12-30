@@ -89,6 +89,14 @@ impl Inbox<'_> {
             }
             None => text,
         };
+        let text = if self.external_navigation(incoming) {
+            format!(
+                "[ants] Another conductor woke this ant as a trail run's navigator. Only navigate answers it; \
+                 final text stays on this thread, sent to nobody. Without navigate the run keeps waiting.\n\n{text}"
+            )
+        } else {
+            text
+        };
         let text = match &self.tasks {
             Some(stores) => match crate::tasks::note::recent_decisions(stores, self.ant, thread).await {
                 Some(decisions) => format!("{text}\n\n{decisions}"),

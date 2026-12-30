@@ -97,6 +97,8 @@ pub enum NoReplyWhy {
     /// The message was a provider's wake ([`crate::Envelope::wake_provider`]) on a thread no human owns, such as a
     /// dream's or a reminder's on a new thread: its answer stays on the thread, sent to nobody.
     Unowned,
+    /// Another conductor woke the navigator of a trail run: `navigate` answers it, and final text stays on the thread.
+    Navigation,
 }
 
 /// How a prompt ended ([`TimelineEntry::Ended`]).

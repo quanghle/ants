@@ -551,8 +551,8 @@ impl Inbox<'_> {
     /// retried it after a failed attempt or a hold for a sign-in or a provider limit, once a notice of it is stored on
     /// its thread, so `ants thread show` tells what became of it. The notice answers the sender, as a reply would,
     /// unless no reply can go to it: a webhook's goes to the thread's owner, and one to an ant out of turns, or to a
-    /// channel post, an escalation going up to a member of its level or its leader's answer to the stuck ant, to the
-    /// human who withdrew it. The human an assistant withdrew a message for by
+    /// channel post, an escalation going up to a member of its level or its leader's answer to the stuck ant, or
+    /// another conductor's navigator wake, to the human who withdrew it. The human an assistant withdrew a message for by
     /// a record of its own is told too, unless the notice goes to it. What a failed attempt kept on the machine for
     /// the retry, the harness's answer or its reply, is forgotten. The ant goes idle on the thread then, unless the
     /// message joined a prompt running there.
@@ -590,7 +590,7 @@ impl Inbox<'_> {
         let notice = if blocker && by == ant {
             // The sender replaced its own digest. A notice to itself would start a turn for the withdrawn wake.
             None
-        } else if blocker || incoming.post.is_some() || chain {
+        } else if blocker || incoming.post.is_some() || chain || self.external_navigation(incoming) {
             Some(to_human(by.clone()))
         } else if envelope.webhook {
             Some(to_human(self.humans.human_owner(envelope.owner.as_ref()).unwrap_or_else(|| by.clone())))

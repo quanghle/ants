@@ -6278,7 +6278,7 @@
                 "type": "null"
               }
             ],
-            "description": "The trail run whose navigator the message wakes, on the run's conductor's message to the navigator on the run's\nthread, and where the run waits ([`NavigatorWake`]): the navigator's `navigate` answers that run. The\nconductor's daemon, finding a message to itself is that wake, lets `navigate` through the thread's narrowed tool\nrules ([`Envelope::allow`]) for its turn. Only the conductor's daemon sets it. Never copied by\n[`Envelope::reply`] or [`Envelope::follow_up`]."
+            "description": "The trail run whose navigator the message wakes, on the run's conductor's message to the navigator on the run's\nthread, and where the run waits ([`NavigatorWake`]): the navigator's `navigate` answers that run. The\nconductor's daemon, finding a message to itself is that wake, lets `navigate` through the thread's narrowed tool\nrules ([`Envelope::allow`]) for its turn. Another conductor's wake sends no final reply: its text stays on the\nnavigator's thread. Only the conductor's daemon sets it. Never copied by\n[`Envelope::reply`] or [`Envelope::follow_up`]."
           },
           "notice": {
             "anyOf": [
@@ -13743,6 +13743,11 @@
           {
             "const": "unowned",
             "description": "The message was a provider's wake ([`crate::Envelope::wake_provider`]) on a thread no human owns, such as a\ndream's or a reminder's on a new thread: its answer stays on the thread, sent to nobody.",
+            "type": "string"
+          },
+          {
+            "const": "navigation",
+            "description": "Another conductor woke the navigator of a trail run: `navigate` answers it, and final text stays on the thread.",
             "type": "string"
           }
         ]
