@@ -45,11 +45,12 @@ read for fork tips. Bare `/trail map` reads all proposals, including places with
 reads proposals touching matching edges. Failed evidence reads warn explicitly rather than appearing empty. Chat also
 reads ranked tip votes
 and retired tips from their public route; if a fork tip's votes are missing from that ranked response, it warns.
-Run detail does not expose thread spend or held route-change details over HTTP: the latter warns when a run is
-waiting on a requested route change, and the bus host can still show both.
+Run detail shows the spend of its step threads and the details of a held route change when the run waits for its
+navigator. It warns explicitly when either cannot be read, rather than displaying empty spend or route details.
 
 `GET /v1/colonies/{c}/trail-runs/{id}/journal` returns the answered calls in call order, also after a run
-finishes; `/pending` returns calls waiting for answers and those queued for room, empty after completion; and
+finishes; `/pending` returns calls waiting for answers, those queued for room and held route changes, empty after
+completion; and
 `/children` returns the children of that conductor and parent. Journal and children accept `cursor` and `limit`.
 The service never returns the opaque interpreter session or dump. All three reads use the same device rights as
 the run header, including read-only Web access, and return `404` for unknown runs.
@@ -60,7 +61,9 @@ nested step threads follow up to three runs deep. An item has `thread`, `runs` a
 `step_of` when it is a step's own thread. The service discovers conductors from the thread's stored markers and
 unfinished-run indices. Read it again when `trail-runs` or a step's status tells of a run on that thread; it adds no
 SSE scope. The same roles and `TrailsRead` capability as other trail reads apply. Unavailable storage is `503`, not
-an empty result.
+an empty result. Chat uses the steps recorded for this run on its thread and reads `GET …/spend?thread=T` for each
+step thread. It sums total spend across those threads and their ants, including ants asked on them, without counting
+other runs' threads or child runs' steps. Ants asked by agent() calls that counted no spend are named separately.
 
 `GET /v1/colonies/{c}/trail-map` lists ranked edges and retirements; `from` (or `place`) selects a place
 or `start`, and `outcome` filters by the outcome the place ended with. The page uses `cursor` and `limit`;

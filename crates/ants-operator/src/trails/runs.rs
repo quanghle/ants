@@ -2,15 +2,14 @@
 //! batched direct gets.
 
 pub(crate) use ants_tui::trails::runs::Pick;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
+pub(crate) use ants_tui::trails::runs::RunSpend;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use ants_daemon::limits::caps::Spent;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{
     JournalEntry, NavigationWait, PendingCall, QueuedCall, RatingOutcome, RunId, SESSIONS_BUCKET, TRAIL_RUNS_BUCKET,
-    ThreadId, TrailFunction, TrailName, TrailRating, TrailRun, TrailSession, TrailStepThread, UserId, Uuid,
-    parse_trail_run_key, subject, trail_run_key, trail_session_key, trail_thread_steps_prefix,
+    ThreadId, TrailName, TrailRating, TrailRun, TrailSession, TrailStepThread, UserId, Uuid, parse_trail_run_key,
+    subject, trail_run_key, trail_session_key, trail_thread_steps_prefix,
 };
 use anyhow::{Result, bail};
 use async_nats::jetstream;
@@ -82,43 +81,6 @@ pub(crate) struct Detail {
     pub(super) navigation: Option<NavigationWait>,
 }
 
-/// What the threads of a run's steps spent, as the daemons of the ants on them keep it in [`SESSIONS_BUCKET`]
-/// ([`crate::ants::spend`]): in all, whatever humans' messages there gave fresh allowances, and by ant, an ant a step's
-/// ant asked on its thread included; and the ants its steps went to that counted nothing there, as one whose harness
-/// reports no spend. A child run's steps count on its own record.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub(crate) struct RunSpend {
-    #[serde(flatten)]
-    pub(crate) total: Spent,
-    /// The ants that spent anything, by name.
-    pub(crate) by_ant: Vec<AntSpent>,
-    /// The ants its agent() steps went to that counted no spend on their threads.
-    pub(crate) uncounted: Vec<UserId>,
-}
-
-/// What one ant spent on a run's step threads.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct AntSpent {
-    pub(crate) ant: UserId,
-    #[serde(flatten)]
-    pub(crate) spent: Spent,
-}
-
-/// The run's spend from what each ant spent on each of its step threads, `spent`, the ants its agent() steps went to
-/// being `asked`.
-pub(super) fn run_spend(spent: &HashMap<ThreadId, Vec<(UserId, Spent)>>, asked: &BTreeSet<UserId>) -> RunSpend {
-    let mut by_ant: BTreeMap<UserId, Spent> = BTreeMap::new();
-    for (ant, s) in spent.values().flatten() {
-        *by_ant.entry(ant.clone()).or_default() += *s;
-    }
-    by_ant.retain(|_, s| s.tokens > 0 || s.cost > 0.0);
-    let mut total = Spent::default();
-    by_ant.values().for_each(|s| total += *s);
-    let uncounted = asked.iter().filter(|ant| !by_ant.contains_key(*ant)).cloned().collect();
-    let by_ant = by_ant.into_iter().map(|(ant, spent)| AntSpent { ant, spent }).collect();
-    RunSpend { total, by_ant, uncounted }
-}
-
 /// What the step threads of `run`, which `journal` and `pending` tell the calls of, spent: the threads its conductor
 /// recorded under the run's thread for it, each just before its step went out.
 async fn spend_of(
@@ -129,20 +91,12 @@ async fn spend_of(
 ) -> Result<RunSpend> {
     let prefix = trail_thread_steps_prefix(&run.conductor, &run.thread);
     let filter = subject::kv(TRAIL_RUNS_BUCKET, format_args!("{prefix}*"));
-    let function = |call: u32| {
-        let answered = journal.iter().find(|e| e.call == call).map(|e| e.function);
-        answered.or_else(|| pending.iter().find(|c| c.call == call).map(|c| c.function))
-    };
     let (mut threads, mut asked) = (HashSet::new(), BTreeSet::new());
     for (key, value) in latest_in(js, TRAIL_RUNS_BUCKET, &filter).await? {
         let Some(step) = key.strip_prefix(&prefix).and_then(|step| step.parse::<ThreadId>().ok()) else { continue };
         let Some(marker) = parse::<TrailStepThread>(&key, &value).filter(|m| m.run == run.run) else { continue };
         // A step sent anew keeps its call: a marker of no call known is one of a human() step only to the owner.
-        let to_ant = match function(marker.call) {
-            Some(function) => function == TrailFunction::Agent,
-            None => run.owner.as_ref() != Some(&marker.to),
-        };
-        if to_ant {
+        if ants_tui::trails::runs::step_to_ant(marker.call, &marker.to, run.owner.as_ref(), journal, pending) {
             asked.insert(marker.to);
         }
         threads.insert(step);
@@ -231,11 +185,11 @@ pub(crate) fn table(runs: &[TrailRun], rated: &Rated, now: DateTime<Utc>) -> Str
     ants_tui::trails::runs::table_with(runs, now, Some(&|r| super::ratings::rated_cell(rated.get(&r.run))))
 }
 
-pub(super) use ants_tui::trails::runs::{destination, entered, gist};
+pub(super) use ants_tui::trails::runs::{destination, entered, gist, run_spend};
 
-/// The shared run detail, with the bus-only spend when available.
+/// The shared run detail, with the spend when available.
 pub(super) fn render(detail: &Detail, now: DateTime<Utc>) -> String {
-    let spend = detail.spend.as_ref().map(spent);
+    let spend = detail.spend.as_ref().map(ants_tui::trails::runs::spent);
     ants_tui::trails::runs::render(
         ants_tui::trails::runs::Detail {
             run: &detail.run,
@@ -249,27 +203,4 @@ pub(super) fn render(detail: &Detail, now: DateTime<Utc>) -> String {
         },
         now,
     )
-}
-
-/// What a run's step threads spent, in all and by ant, and the ants of its steps that counted none.
-fn spent(spend: &RunSpend) -> String {
-    let RunSpend { total, by_ant, uncounted } = spend;
-    let mut out = format!("spent on its step threads: {} tokens, cost {:.2}", total.tokens, total.cost);
-    match &by_ant[..] {
-        [] => {}
-        [one] => {
-            let _ = write!(out, ", all by {}", one.ant);
-        }
-        all => {
-            let by: Vec<String> =
-                all.iter().map(|a| format!("{} {} tokens, cost {:.2}", a.ant, a.spent.tokens, a.spent.cost)).collect();
-            let _ = write!(out, " ({})", by.join("; "));
-        }
-    }
-    out.push('\n');
-    if !uncounted.is_empty() {
-        let names: Vec<&str> = uncounted.iter().map(UserId::as_str).collect();
-        let _ = writeln!(out, "counted no spend, as a harness reporting none: {}", names.join(", "));
-    }
-    out
 }

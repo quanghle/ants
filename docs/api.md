@@ -373,7 +373,9 @@ the ends of matching edges, including with `start`. The proposal items retain th
 (`state`, `reason`, `since` and `humans`). The page takes `cursor` and `limit` (1–1000); missing or unreadable
 map storage is `503 unavailable`, never an empty result. `GET …/trail-runs/{id}/journal` returns `TrailJournalPage`, its call
 entries oldest by call, including answered calls of finished runs. `GET …/trail-runs/{id}/pending` returns
-`TrailRunPending`, with `pending` and `queued`, empty for finished runs and never exposing a session dump.
+`TrailRunPending`, with `pending`, `queued` and `changes` (held route changes, each with its step call, ant, thread,
+requested change and optional step answer). All three are empty for finished runs; the opaque interpreter session and
+dump are never exposed.
 `GET …/trail-runs/{id}/children` returns `TrailRunPage`, selected by both conductor and parent. Journal and
 children support `cursor` and `limit`; an unknown run is `404`, an invalid run id `400`. These reads use the
 same `TrailsRead` policy as headers, including Web read access.

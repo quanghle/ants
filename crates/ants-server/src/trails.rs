@@ -1877,14 +1877,17 @@ async fn run_detail(
             let key = ants_proto::trail_session_key(&run.conductor, &run.run);
             let (value, _) = kv.lookup_last(&key).await.map_err(internal)?;
             let session = match value {
-                Lookup::Value(value) => serde_json::from_slice::<ants_proto::TrailSession>(&value)
-                    .inspect_err(|error| tracing::warn!(key, %error, "skipping malformed trail session"))
-                    .ok(),
+                Lookup::Value(value) => Some(
+                    serde_json::from_slice::<ants_proto::TrailSession>(&value)
+                        .map_err(|error| anyhow::anyhow!("reading trail session {key}: {error}"))
+                        .map_err(internal)?,
+                ),
                 Lookup::NoValue => None,
                 Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
             };
-            let (pending, queued) = session.map_or_default(|session| (session.pending, session.queued));
-            json(api::TrailRunPending { pending, queued })
+            let (pending, queued, changes) =
+                session.map_or_default(|session| (session.pending, session.queued, session.changes));
+            json(api::TrailRunPending { pending, queued, changes })
         }
         "children" => {
             let entries = kv.lasts(&format!("{}.*", run.conductor)).await.map_err(internal)?;

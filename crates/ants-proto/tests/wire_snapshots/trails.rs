@@ -348,7 +348,10 @@ fn trails() {
 fn public_trail_run_details_and_map_place() {
     use ants_proto::api::{TrailMapPlace, TrailMapProposal, TrailRunPending};
     let session = trail_session();
-    snap("trail_run_pending", &TrailRunPending { pending: session.pending, queued: session.queued });
+    snap(
+        "trail_run_pending",
+        &TrailRunPending { pending: session.pending, queued: session.queued, changes: session.changes },
+    );
     snap(
         "trail_journal_page",
         &ants_proto::api::Page {

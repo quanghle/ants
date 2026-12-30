@@ -588,7 +588,7 @@ async fn run_details_and_map_place_reads(h: &TrailHttpFixture) {
         let (status, _, value) = call_at(h.address, signed("GET", path, &jwt, &web, b"")).await;
         assert_eq!(status, StatusCode::OK, "{path}: {value}");
         if path == &pending {
-            assert_eq!(value, json!({"pending":[],"queued":[]}));
+            assert_eq!(value, json!({"pending":[],"queued":[],"changes":[]}));
         } else {
             assert_eq!(value["items"], json!([]));
         }
@@ -616,8 +616,6 @@ async fn run_details_and_map_place_reads(h: &TrailHttpFixture) {
 }
 
 async fn run_pending_children_and_finished_reads(h: &TrailHttpFixture, run: &RunId, mut record: ants_proto::TrailRun) {
-    use ants_proto::{PendingCall, QueuedCall, TrailFunction, TrailParent, TrailSession};
-
     let f = &h.f;
     let kv = h.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
     let journal = f.path(&format!("/trail-runs/{run}/journal"));
@@ -625,33 +623,10 @@ async fn run_pending_children_and_finished_reads(h: &TrailHttpFixture, run: &Run
     let children = f.path(&format!("/trail-runs/{run}/children"));
     let web = KeyPair::new_user();
     let jwt = f.jwt(&web, "alice", "web");
-    let other = RunId::generate();
-    let session = TrailSession {
-        session: "opaque session never exposed".into(),
-        dump: Some("f".repeat(64)),
-        pending: vec![PendingCall {
-            call: 4,
-            function: TrailFunction::Agent,
-            args: json!({"prompt":"pending"}),
-            to: "dev-a".parse().unwrap(),
-            thread: ants_proto::ThreadId::generate(),
-            message: Uuid::new_v4(),
-            sent_at: h.now,
-            sent: true,
-            turn_budget: 3,
-            retries: 0,
-            asked: false,
-            phase: None,
-        }],
-        queued: vec![QueuedCall {
-            call: 5,
-            function: TrailFunction::Human,
-            args: json!({"questions":[]}),
-            phase: None,
-        }],
-        anew: vec![],
-        changes: vec![],
-    };
+    kv.put(ants_proto::trail_session_key(&record.conductor, run), b"broken".as_slice().into()).await.unwrap();
+    let (status, _, value) = call_at(h.address, signed("GET", &pending, &jwt, &web, b"")).await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
+    let session = run_pending_session(h.now);
     kv.put(ants_proto::trail_session_key(&record.conductor, run), serde_json::to_vec(&session).unwrap().into())
         .await
         .unwrap();
@@ -672,17 +647,12 @@ async fn run_pending_children_and_finished_reads(h: &TrailHttpFixture, run: &Run
         (status, value["pending"][0]["call"].as_u64(), value["queued"][0]["call"].as_u64()),
         (StatusCode::OK, Some(4), Some(5))
     );
-    assert!(value.get("session").is_none() && value.get("dump").is_none() && value.get("changes").is_none());
-    let mut child = run_record(RunId::generate(), h.now);
-    child.parent = Some(TrailParent { run: run.clone(), call: 2, origin_thread: record.thread.clone() });
-    kv.put(&child.key(), serde_json::to_vec(&child).unwrap().into()).await.unwrap();
-    let mut foreign = run_record(RunId::generate(), h.now);
-    foreign.conductor = "dev-b".parse().unwrap();
-    foreign.parent = child.parent.clone();
-    kv.put(&foreign.key(), serde_json::to_vec(&foreign).unwrap().into()).await.unwrap();
-    let mut unrelated = run_record(RunId::generate(), h.now);
-    unrelated.parent = Some(TrailParent { run: other, call: 2, origin_thread: record.thread.clone() });
-    kv.put(&unrelated.key(), serde_json::to_vec(&unrelated).unwrap().into()).await.unwrap();
+    assert!(value.get("session").is_none() && value.get("dump").is_none());
+    assert_eq!(value["changes"], json!(session.changes));
+    assert_eq!(value["changes"][0]["change"]["kind"], "switch_and_return");
+    assert_eq!(value["changes"][0]["change"]["return_at"], "back");
+    assert_eq!(value["changes"][0]["change"]["state"], json!({"key":"value"}));
+    let child = run_pending_children(h, run, &record).await;
     let (status, _, value) = call_at(h.address, signed("GET", &children, &jwt, &web, b"")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -697,7 +667,10 @@ async fn run_pending_children_and_finished_reads(h: &TrailHttpFixture, run: &Run
     record.ended_at = Some(h.now);
     kv.put(&record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
     let (status, _, value) = call_at(h.address, signed("GET", &pending, &jwt, &web, b"")).await;
-    assert_eq!((status, &value["pending"], &value["queued"]), (StatusCode::OK, &json!([]), &json!([])));
+    assert_eq!(
+        (status, &value["pending"], &value["queued"], &value["changes"]),
+        (StatusCode::OK, &json!([]), &json!([]), &json!([]))
+    );
     let (status, _, value) = call_at(h.address, signed("GET", &journal, &jwt, &web, b"")).await;
     assert_eq!((status, value["items"].as_array().unwrap().len()), (StatusCode::OK, 2));
     for route in ["journal", "pending", "children"] {
@@ -706,6 +679,71 @@ async fn run_pending_children_and_finished_reads(h: &TrailHttpFixture, run: &Run
         let path = f.path(&format!("/trail-runs/bad!/{route}"));
         assert_eq!(call_at(h.address, signed("GET", &path, &jwt, &web, b"")).await.0, StatusCode::BAD_REQUEST);
     }
+}
+
+fn run_pending_session(now: chrono::DateTime<Utc>) -> ants_proto::TrailSession {
+    use ants_proto::{PendingCall, QueuedCall, TrailFunction, TrailSession};
+    TrailSession {
+        session: "opaque session never exposed".into(),
+        dump: Some("f".repeat(64)),
+        pending: vec![PendingCall {
+            call: 4,
+            function: TrailFunction::Agent,
+            args: json!({"prompt":"pending"}),
+            to: "dev-a".parse().unwrap(),
+            thread: ants_proto::ThreadId::generate(),
+            message: Uuid::new_v4(),
+            sent_at: now,
+            sent: true,
+            turn_budget: 3,
+            retries: 0,
+            asked: false,
+            phase: None,
+        }],
+        queued: vec![QueuedCall {
+            call: 5,
+            function: TrailFunction::Human,
+            args: json!({"questions":[]}),
+            phase: None,
+        }],
+        anew: vec![],
+        changes: vec![ants_proto::HeldChange {
+            call: 4,
+            by: "dev-a".parse().unwrap(),
+            thread: ants_proto::ThreadId::generate(),
+            change: ants_proto::RouteChange {
+                kind: ants_proto::ChangeKind::SwitchAndReturn,
+                trail: Some("held-trail".parse().unwrap()),
+                at: Some("fix".into()),
+                state: Some(json!({"key":"value"})),
+                return_at: Some("back".into()),
+                reason: "held change reason".into(),
+                run: None,
+            },
+            answer: None,
+        }],
+    }
+}
+
+async fn run_pending_children(
+    h: &TrailHttpFixture,
+    run: &RunId,
+    record: &ants_proto::TrailRun,
+) -> ants_proto::TrailRun {
+    use ants_proto::TrailParent;
+    let kv = h.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let other = RunId::generate();
+    let mut child = run_record(RunId::generate(), h.now);
+    child.parent = Some(TrailParent { run: run.clone(), call: 2, origin_thread: record.thread.clone() });
+    kv.put(&child.key(), serde_json::to_vec(&child).unwrap().into()).await.unwrap();
+    let mut foreign = run_record(RunId::generate(), h.now);
+    foreign.conductor = "dev-b".parse().unwrap();
+    foreign.parent = child.parent.clone();
+    kv.put(&foreign.key(), serde_json::to_vec(&foreign).unwrap().into()).await.unwrap();
+    let mut unrelated = run_record(RunId::generate(), h.now);
+    unrelated.parent = Some(TrailParent { run: other, call: 2, origin_thread: record.thread.clone() });
+    kv.put(&unrelated.key(), serde_json::to_vec(&unrelated).unwrap().into()).await.unwrap();
+    child
 }
 
 async fn map_place_detail_reads(h: &TrailHttpFixture, run: &RunId) {

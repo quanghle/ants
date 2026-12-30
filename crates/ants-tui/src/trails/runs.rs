@@ -1,12 +1,14 @@
 //! Shared trail run grammar.
 use crate::text::{after_colon, ago, one_line};
+use ants_proto::api::Spent;
 use ants_proto::provider::Starter;
 use ants_proto::{
-    CallAnswer, GotoArgs, JournalEntry, LegVia, NavigationWait, PendingCall, QueuedCall, RunDetour, RunState,
-    TrailFunction, TrailLeg, TrailRating, TrailRun,
+    CallAnswer, GotoArgs, JournalEntry, LegVia, NavigationWait, PendingCall, QueuedCall, RunDetour, RunState, ThreadId,
+    TrailFunction, TrailLeg, TrailRating, TrailRun, UserId,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::str::FromStr;
 
@@ -16,7 +18,7 @@ fn local(at: DateTime<Utc>) -> String {
     at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
 }
 
-/// Evidence the two hosts render together; only the bus host can add spend.
+/// Evidence the two hosts render together.
 #[derive(Debug, Clone, Copy)]
 pub struct Detail<'a> {
     pub run: &'a TrailRun,
@@ -27,6 +29,81 @@ pub struct Detail<'a> {
     pub ratings: &'a [TrailRating],
     pub navigation: Option<&'a NavigationWait>,
     pub spend: Option<&'a str>,
+}
+
+/// What the step threads of a run spent, in all, by ant and by the ants that counted nothing.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct RunSpend {
+    #[serde(flatten)]
+    pub total: Spent,
+    /// The ants that spent anything, by name.
+    pub by_ant: Vec<AntSpent>,
+    /// The ants its agent() steps went to that counted no spend on their threads.
+    pub uncounted: Vec<UserId>,
+}
+
+/// What one ant spent on a run's step threads.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AntSpent {
+    pub ant: UserId,
+    #[serde(flatten)]
+    pub spent: Spent,
+}
+
+/// Whether a recorded step's recipient is an ant the run asked, not a human() call's owner.
+pub fn step_to_ant(
+    call: u32,
+    to: &UserId,
+    owner: Option<&UserId>,
+    journal: &[JournalEntry],
+    pending: &[PendingCall],
+) -> bool {
+    let function = journal
+        .iter()
+        .find(|entry| entry.call == call)
+        .map(|entry| entry.function)
+        .or_else(|| pending.iter().find(|entry| entry.call == call).map(|entry| entry.function));
+    match function {
+        Some(function) => function == TrailFunction::Agent,
+        None => owner != Some(to),
+    }
+}
+
+/// The spend of each step thread, by ant, and the ants asked by agent() calls that counted nothing.
+pub fn run_spend(spent: &HashMap<ThreadId, Vec<(UserId, Spent)>>, asked: &BTreeSet<UserId>) -> RunSpend {
+    let mut by_ant: BTreeMap<UserId, Spent> = BTreeMap::new();
+    for (ant, s) in spent.values().flatten() {
+        *by_ant.entry(ant.clone()).or_default() += *s;
+    }
+    by_ant.retain(|_, s| s.tokens > 0 || s.cost > 0.0);
+    let mut total = Spent::default();
+    by_ant.values().for_each(|s| total += *s);
+    let uncounted = asked.iter().filter(|ant| !by_ant.contains_key(*ant)).cloned().collect();
+    let by_ant = by_ant.into_iter().map(|(ant, spent)| AntSpent { ant, spent }).collect();
+    RunSpend { total, by_ant, uncounted }
+}
+
+/// What a run's step threads spent, in all and by ant, and the ants of its steps that counted none.
+pub fn spent(spend: &RunSpend) -> String {
+    let RunSpend { total, by_ant, uncounted } = spend;
+    let mut out = format!("spent on its step threads: {} tokens, cost {:.2}", total.tokens, total.cost);
+    match &by_ant[..] {
+        [] => {}
+        [one] => {
+            let _ = write!(out, ", all by {}", one.ant);
+        }
+        all => {
+            let by: Vec<String> =
+                all.iter().map(|a| format!("{} {} tokens, cost {:.2}", a.ant, a.spent.tokens, a.spent.cost)).collect();
+            let _ = write!(out, " ({})", by.join("; "));
+        }
+    }
+    out.push('\n');
+    if !uncounted.is_empty() {
+        let names: Vec<&str> = uncounted.iter().map(UserId::as_str).collect();
+        let _ = writeln!(out, "counted no spend, as a harness reporting none: {}", names.join(", "));
+    }
+    out
 }
 
 /// The public run listing in columns, shared with chat.

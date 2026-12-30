@@ -1022,16 +1022,18 @@ async fn trail_show(api: &HttpApi, base: &str, human: &UserId, what: ants_tui::t
             }
         };
         let pending = match client.trail_pending(&run.run).await {
-            Ok(Some(pending)) => pending,
+            Ok(Some(pending)) => Some(pending),
             Ok(None) => {
                 warnings.push("pending calls unavailable: service route not found".into());
-                ants_proto::api::TrailRunPending::default()
+                None
             }
             Err(error) => {
                 warnings.push(format!("pending calls unavailable: {error}"));
-                ants_proto::api::TrailRunPending::default()
+                None
             }
         };
+        let empty = ants_proto::api::TrailRunPending::default();
+        let calls = pending.as_ref().unwrap_or(&empty);
         let children = match client.trail_children(&run.run).await {
             Ok(Some(children)) => children,
             Ok(None) => {
@@ -1043,33 +1045,25 @@ async fn trail_show(api: &HttpApi, base: &str, human: &UserId, what: ants_tui::t
                 Vec::new()
             }
         };
-        let mut ratings = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for (trail, _) in ants_proto::route_trails(&run) {
-            if !seen.insert(trail.clone()) {
-                continue;
+        let ratings = trail_run_ratings(api, base, &run, &mut warnings).await;
+        let navigation = trail_navigation(&run, pending.as_ref(), &mut warnings);
+        let spend = match trail_spend(api, base, &run, &journal, &calls.pending).await {
+            Ok(spend) => Some(ants_tui::trails::runs::spent(&spend)),
+            Err(error) => {
+                warnings.push(format!("run spend unavailable: {error:#}"));
+                None
             }
-            match all::<ants_proto::TrailRating>(api, base, &format!("trails/{}/ratings", encoded(trail.as_str())))
-                .await
-            {
-                Ok(found) => ratings.extend(
-                    found.into_iter().filter(|rating| rating.run == run.run && rating.conductor == run.conductor),
-                ),
-                Err(error) => warnings.push(format!("ratings unavailable for {trail}: {error:#}")),
-            }
-        }
-        ratings.sort_by(|a, b| a.trail.cmp(&b.trail));
-        let navigation = trail_navigation(&run, &mut warnings);
+        };
         ants_tui::trails::runs::render(
             ants_tui::trails::runs::Detail {
                 run: &run,
-                pending: &pending.pending,
-                queued: &pending.queued,
+                pending: &calls.pending,
+                queued: &calls.queued,
                 journal: &journal,
                 children: &children,
                 ratings: &ratings,
                 navigation: navigation.as_ref(),
-                spend: None,
+                spend: spend.as_deref(),
             },
             Utc::now(),
         )
@@ -1077,15 +1071,82 @@ async fn trail_show(api: &HttpApi, base: &str, human: &UserId, what: ants_tui::t
     Ok(exec::Done { line, page: Some(page), warnings, ..exec::Done::default() })
 }
 
-fn trail_navigation(run: &ants_proto::TrailRun, warnings: &mut Vec<String>) -> Option<ants_proto::NavigationWait> {
-    let navigation = ants_proto::NavigationWait::of(run, &[]).filter(|_| !run.finished());
-    if navigation
-        .as_ref()
-        .is_some_and(|wait| wait.navigation.kind == ants_proto::NavigationKind::Request && wait.change.is_none())
+async fn trail_run_ratings(
+    api: &HttpApi,
+    base: &str,
+    run: &ants_proto::TrailRun,
+    warnings: &mut Vec<String>,
+) -> Vec<ants_proto::TrailRating> {
+    let mut ratings = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (trail, _) in ants_proto::route_trails(run) {
+        if !seen.insert(trail.clone()) {
+            continue;
+        }
+        let tail = format!("trails/{}/ratings", ants_proto::api::encode_query(trail.as_str()));
+        match all::<ants_proto::TrailRating>(api, base, &tail).await {
+            Ok(found) => {
+                ratings.extend(
+                    found.into_iter().filter(|rating| rating.run == run.run && rating.conductor == run.conductor),
+                );
+            }
+            Err(error) => warnings.push(format!("ratings unavailable for {trail}: {error:#}")),
+        }
+    }
+    ratings.sort_by(|a, b| a.trail.cmp(&b.trail));
+    ratings
+}
+
+fn trail_navigation(
+    run: &ants_proto::TrailRun,
+    pending: Option<&ants_proto::api::TrailRunPending>,
+    warnings: &mut Vec<String>,
+) -> Option<ants_proto::NavigationWait> {
+    let navigation = ants_proto::NavigationWait::of(run, pending.map_or(&[][..], |pending| &pending.changes))
+        .filter(|_| !run.finished());
+    if let Some(wait) = &navigation
+        && wait.navigation.kind == ants_proto::NavigationKind::Request
+        && wait.change.is_none()
     {
-        warnings.push("route change details unavailable: HTTP does not expose held route changes".into());
+        if pending.is_none() {
+            warnings.push("route change details unavailable: pending calls could not be read".into());
+        } else if let Some(call) = wait.navigation.call {
+            warnings.push(format!("route change details unavailable: no held change for call {call}"));
+        }
     }
     navigation
+}
+
+async fn trail_spend(
+    api: &HttpApi,
+    base: &str,
+    run: &ants_proto::TrailRun,
+    journal: &[ants_proto::JournalEntry],
+    pending: &[ants_proto::PendingCall],
+) -> Result<ants_tui::trails::runs::RunSpend> {
+    let found: ants_proto::api::ThreadTrailRuns =
+        get(api, base, &format!("threads/{}/trail-runs", run.thread)).await.context("step threads unavailable")?;
+    let root = found
+        .items
+        .into_iter()
+        .find(|item| item.thread == run.thread)
+        .ok_or_else(|| anyhow::anyhow!("step threads unavailable: service omitted the run's thread"))?;
+    let mut threads = std::collections::BTreeSet::new();
+    let mut asked = std::collections::BTreeSet::new();
+    for step in root.steps.into_iter().filter(|step| step.run == run.run && step.conductor == run.conductor) {
+        if ants_tui::trails::runs::step_to_ant(step.call, &step.to, run.owner.as_ref(), journal, pending) {
+            asked.insert(step.to);
+        }
+        threads.insert(step.thread);
+    }
+    let mut spent = std::collections::HashMap::new();
+    for thread in threads {
+        let reports: Vec<ants_proto::api::ThreadSpendReport> = all(api, base, &format!("spend?thread={thread}"))
+            .await
+            .with_context(|| format!("thread {thread} unavailable"))?;
+        spent.insert(thread, reports.into_iter().map(|report| (report.ant, report.total)).collect());
+    }
+    Ok(ants_tui::trails::runs::run_spend(&spent, &asked))
 }
 
 async fn trail_runs(api: &HttpApi, base: &str, runs: Vec<ants_proto::TrailRun>) -> Result<exec::Done> {

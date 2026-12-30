@@ -237,11 +237,13 @@ pub struct TrailMapPlaceReply {
     pub retired: Option<crate::PlaceRetired>,
 }
 
-/// The calls of a run still waiting, or queued for room; never the opaque interpreter session.
+/// The calls of a run still waiting, queued for room, or holding a route change; never the opaque interpreter session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TrailRunPending {
     pub pending: Vec<crate::PendingCall>,
     pub queued: Vec<crate::QueuedCall>,
+    #[serde(default)]
+    pub changes: Vec<crate::HeldChange>,
 }
 
 /// A saved place's description, its live fork tips and the dream proposals touching it.

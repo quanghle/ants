@@ -9013,6 +9013,46 @@
         },
         "type": "object"
       },
+      "HeldChange": {
+        "description": "A route change an ant asked while answering a step of a run, held in the run's session ([`TrailSession::changes`])\nuntil the step is answered, then with the step's answer, held from the script until the change is applied or\nrefused.",
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JournalEntry"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The step's answer, once it arrived: what the script takes when the change is a detour or refused."
+          },
+          "by": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The ant asking: the step's recipient."
+          },
+          "call": {
+            "description": "The step's call.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "change": {
+            "$ref": "#/components/schemas/RouteChange"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId",
+            "description": "The step's thread, where a refusal is told the ant."
+          }
+        },
+        "required": [
+          "call",
+          "by",
+          "thread",
+          "change"
+        ],
+        "type": "object"
+      },
       "Hold": {
         "description": "What a daemon holds a message for, after its tools may have run, in a [`MessageMark::Retrying`] mark.",
         "oneOf": [
@@ -26667,8 +26707,15 @@
         "type": "object"
       },
       "TrailRunPending": {
-        "description": "The calls of a run still waiting, or queued for room; never the opaque interpreter session.",
+        "description": "The calls of a run still waiting, queued for room, or holding a route change; never the opaque interpreter session.",
         "properties": {
+          "changes": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/HeldChange"
+            },
+            "type": "array"
+          },
           "pending": {
             "items": {
               "$ref": "#/components/schemas/PendingCall"

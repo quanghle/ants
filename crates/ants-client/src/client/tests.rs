@@ -19,12 +19,32 @@ use crate::error::ErrorKind;
 use crate::p;
 use crate::sealed::State;
 
+fn public_trail_held_change() -> ants_proto::HeldChange {
+    use ants_proto::{ChangeKind, HeldChange, RouteChange, ThreadId};
+    HeldChange {
+        call: 3,
+        by: p("dev"),
+        thread: ThreadId::generate(),
+        change: RouteChange {
+            kind: ChangeKind::SwitchAndReturn,
+            trail: Some("fix".parse().unwrap()),
+            at: Some("patch".into()),
+            state: None,
+            return_at: Some("back".into()),
+            reason: "held reason".into(),
+            run: None,
+        },
+        answer: None,
+    }
+}
+
 #[test]
 fn public_trail_details_keep_typed_paths_pages_and_missing_runs() {
     use ants_proto::api::{TrailMapPlace, TrailRunPending};
-    use ants_proto::{CallAnswer, JournalEntry, RunId, TrailFunction};
+    use ants_proto::{CallAnswer, HeldChange, JournalEntry, RunId, TrailFunction};
 
-    struct Http(Rc<RefCell<Vec<HttpRequest>>>);
+    let held = public_trail_held_change();
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>, HeldChange);
     impl Api for Http {
         fn http(&self) -> bool {
             true
@@ -45,7 +65,7 @@ fn public_trail_details_keep_typed_paths_pages_and_missing_runs() {
             } else if request.path.ends_with("/children") {
                 br#"{"items":[]}"#.to_vec()
             } else if request.path.ends_with("/pending") {
-                serde_json::to_vec(&TrailRunPending::default()).unwrap()
+                serde_json::to_vec(&TrailRunPending { changes: vec![self.1.clone()], ..Default::default() }).unwrap()
             } else {
                 serde_json::to_vec(&TrailMapPlace {
                     place: "demo@fix".parse().unwrap(),
@@ -63,7 +83,7 @@ fn public_trail_details_keep_typed_paths_pages_and_missing_runs() {
     }
     let calls = Rc::new(RefCell::new(Vec::new()));
     let client = Client::new(
-        Rc::new(Http(calls.clone())),
+        Rc::new(Http(calls.clone(), held.clone())),
         Session {
             human: p("alice"),
             domain: None,
@@ -93,7 +113,10 @@ fn public_trail_details_keep_typed_paths_pages_and_missing_runs() {
         ]
     );
     assert!(block_on(client.trail_children(&run)).unwrap().unwrap().is_empty());
-    assert_eq!(block_on(client.trail_pending(&run)).unwrap(), Some(TrailRunPending::default()));
+    assert_eq!(
+        block_on(client.trail_pending(&run)).unwrap(),
+        Some(TrailRunPending { changes: vec![held], ..Default::default() })
+    );
     assert_eq!(
         block_on(client.trail_map_place(&"demo@fix".parse().unwrap(), Some("bug"))).unwrap().unwrap().description,
         "fix it"

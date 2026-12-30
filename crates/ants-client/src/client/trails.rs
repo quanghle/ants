@@ -17,7 +17,7 @@ impl Client {
         self.trail_page("reading the trail journal", &tail).await
     }
 
-    /// Calls a live run is waiting for or has queued, never its opaque session.
+    /// Calls a live run is waiting for or has queued, and held route changes, never its opaque session.
     pub async fn trail_pending(&self, run: &RunId) -> Result<Option<TrailRunPending>, Error> {
         if !self.http() {
             return Err(Error::invalid("reading pending trail calls", "pending trail calls require HTTP"));

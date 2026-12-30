@@ -2624,50 +2624,19 @@ async fn work_trail_evidence(
 ) {
     use ants_tui::trail::Job;
     let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
-    let entry = ants_proto::JournalEntry {
-        call: 1,
-        function: ants_proto::TrailFunction::Agent,
-        args: serde_json::json!({"prompt": "stored journal prompt"}),
-        answer: ants_proto::CallAnswer::Ok(serde_json::json!("stored journal answer")),
-    };
-    runs.put(
-        ants_proto::trail_call_key(&run.conductor, &run.run, entry.call),
-        serde_json::to_vec(&entry).unwrap().into(),
-    )
-    .await
-    .unwrap();
-    let session = ants_proto::TrailSession {
-        session: "opaque state".into(),
-        dump: None,
-        pending: vec![ants_proto::PendingCall {
-            call: 2,
-            function: ants_proto::TrailFunction::Agent,
-            args: serde_json::json!({"prompt": "stored pending prompt"}),
-            to: "dev".parse().unwrap(),
-            thread: ThreadId::generate(),
-            message: Uuid::new_v4(),
-            sent_at: Utc::now(),
-            sent: true,
-            turn_budget: 3,
-            retries: 0,
-            asked: true,
-            phase: None,
-        }],
-        queued: vec![ants_proto::QueuedCall {
-            call: 3,
-            function: ants_proto::TrailFunction::Agent,
-            args: serde_json::json!({"prompt": "stored queued prompt"}),
-            phase: None,
-        }],
-        anew: vec![],
-        changes: vec![],
-    };
-    runs.put(ants_proto::trail_session_key(&run.conductor, &run.run), serde_json::to_vec(&session).unwrap().into())
-        .await
-        .unwrap();
-    let mut child = work_run(10);
-    child.parent = Some(ants_proto::TrailParent { run: run.run.clone(), call: 4, origin_thread: run.thread.clone() });
-    runs.put(child.key(), serde_json::to_vec(&child).unwrap().into()).await.unwrap();
+    let mut held_run = run.clone();
+    held_run.navigation = Some(ants_proto::Navigation {
+        kind: ants_proto::NavigationKind::Request,
+        navigator: run.conductor.clone(),
+        leg: 0,
+        call: Some(2),
+        since: Utc::now(),
+        woken: true,
+        detour: None,
+    });
+    runs.put(held_run.key(), serde_json::to_vec(&held_run).unwrap().into()).await.unwrap();
+    let pending_thread = work_trail_evidence_calls(js, run).await;
+    work_trail_evidence_spend(js, run, pending_thread).await;
     let rating = ants_proto::TrailRating {
         trail: place.trail.clone(),
         conductor: run.conductor.clone(),
@@ -2694,12 +2663,123 @@ async fn work_trail_evidence(
         "child runs:",
         "call 4",
         "stored rating",
+        "work-trail@held",
+        "stored route reason",
+        "170 tokens, cost 0.00 (dev 150 tokens, cost 0.00; dev-other 20 tokens, cost 0.00)",
+        "counted no spend, as a harness reporting none: dev-no-spend",
     ] {
         assert!(page.contains(evidence), "{page}");
     }
     assert!(!page.contains("opaque state"), "{page}");
     assert!(shown.warnings.is_empty(), "{shown:?}");
     Box::pin(work_trail_map_evidence(js, api, base, human, place, run)).await;
+}
+
+async fn work_trail_evidence_calls(js: &async_nats::jetstream::Context, run: &ants_proto::TrailRun) -> ThreadId {
+    let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let entry = ants_proto::JournalEntry {
+        call: 1,
+        function: ants_proto::TrailFunction::Agent,
+        args: serde_json::json!({"prompt": "stored journal prompt"}),
+        answer: ants_proto::CallAnswer::Ok(serde_json::json!("stored journal answer")),
+    };
+    runs.put(
+        ants_proto::trail_call_key(&run.conductor, &run.run, entry.call),
+        serde_json::to_vec(&entry).unwrap().into(),
+    )
+    .await
+    .unwrap();
+    let pending_thread = ThreadId::generate();
+    let session = ants_proto::TrailSession {
+        session: "opaque state".into(),
+        dump: None,
+        pending: vec![ants_proto::PendingCall {
+            call: 2,
+            function: ants_proto::TrailFunction::Agent,
+            args: serde_json::json!({"prompt": "stored pending prompt"}),
+            to: "dev".parse().unwrap(),
+            thread: pending_thread.clone(),
+            message: Uuid::new_v4(),
+            sent_at: Utc::now(),
+            sent: true,
+            turn_budget: 3,
+            retries: 0,
+            asked: true,
+            phase: None,
+        }],
+        queued: vec![ants_proto::QueuedCall {
+            call: 3,
+            function: ants_proto::TrailFunction::Agent,
+            args: serde_json::json!({"prompt": "stored queued prompt"}),
+            phase: None,
+        }],
+        anew: vec![],
+        changes: vec![ants_proto::HeldChange {
+            call: 2,
+            by: "dev".parse().unwrap(),
+            thread: pending_thread.clone(),
+            change: ants_proto::RouteChange {
+                kind: ants_proto::ChangeKind::Switch,
+                trail: Some("work-trail".parse().unwrap()),
+                at: Some("held".into()),
+                state: None,
+                return_at: None,
+                reason: "stored route reason".into(),
+                run: None,
+            },
+            answer: None,
+        }],
+    };
+    runs.put(ants_proto::trail_session_key(&run.conductor, &run.run), serde_json::to_vec(&session).unwrap().into())
+        .await
+        .unwrap();
+    pending_thread
+}
+
+async fn work_trail_evidence_spend(
+    js: &async_nats::jetstream::Context,
+    run: &ants_proto::TrailRun,
+    pending_thread: ThreadId,
+) {
+    let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let marker = |call, to: &str| ants_proto::TrailStepThread {
+        run: run.run.clone(),
+        call,
+        to: to.parse().unwrap(),
+        run_thread: run.thread.clone(),
+        label: None,
+        phase: None,
+    };
+    let (first, second, third) = (ThreadId::generate(), pending_thread, ThreadId::generate());
+    for (thread, call, to) in [(&first, 1, "dev"), (&second, 2, "dev"), (&third, 3, "dev-no-spend")] {
+        runs.put(
+            ants_proto::trail_thread_step_key(&run.conductor, &run.thread, thread),
+            serde_json::to_vec(&marker(call, to)).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    }
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, None, ants_proto::SESSIONS_BUCKET).await.unwrap();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    for (ant, thread, tokens) in [("dev", &first, 100), ("dev", &second, 50), ("dev-other", &first, 20)] {
+        let ledger = ants_daemon::limits::caps::Ledger::kv(kv.clone(), ant.parse().unwrap(), Default::default());
+        ledger.record_on(thread, &ants_daemon::harness::Spend::Tokens(tokens), &today).await.unwrap();
+        if ant == "dev" && thread == &second {
+            ledger.reset(thread).await.unwrap();
+            assert_eq!(
+                ants_daemon::limits::caps::thread_spent(&kv, &ant.parse().unwrap(), thread)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .tokens,
+                0
+            );
+            assert_eq!(ledger.thread_total(thread).await.unwrap().tokens, tokens);
+        }
+    }
+    let mut child = work_run(10);
+    child.parent = Some(ants_proto::TrailParent { run: run.run.clone(), call: 4, origin_thread: run.thread.clone() });
+    runs.put(child.key(), serde_json::to_vec(&child).unwrap().into()).await.unwrap();
 }
 
 async fn work_trail_map_evidence(
@@ -4466,6 +4546,10 @@ async fn work_reads_public_board_questions_and_ranked_tips() {
 async fn work_reads_trail_evidence_and_live_only_empty_tips() {
     use ants_tui::{trail::Job, trails::TipsArgs};
     let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/threads/") && line.contains("/trail-runs") {
+            let thread = line.split('/').nth(5).unwrap();
+            return Some(serde_json::json!({"items": [{"thread": thread, "runs": [], "steps": []}]}));
+        }
         if line.contains("/journal") {
             return Some(serde_json::json!({"items": [{"call": 1, "function": "agent", "args": {"prompt": "journal prompt"}, "answer": {"ok": "journal answer"}}], "next_cursor": null}));
         }
@@ -4580,7 +4664,7 @@ async fn work_trail_detail_warns_on_failed_reads_but_a_missing_map_place_is_opti
     let done =
         work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
     assert!(done.page.is_some(), "{done:?}");
-    for evidence in ["journal", "pending calls", "children"] {
+    for evidence in ["journal", "pending calls", "children", "run spend", "step threads"] {
         assert!(
             done.warnings.iter().any(|warning| warning.contains(evidence) && warning.contains("unavailable")),
             "{done:?}"
@@ -4791,7 +4875,7 @@ async fn work_map_warns_when_ranked_fork_tip_votes_are_missing() {
 }
 
 #[tokio::test]
-async fn work_map_navigation_warns_for_held_route_change_details() {
+async fn work_map_navigation_warns_when_no_held_route_change_matches() {
     use ants_tui::trail::Job;
     let mut run = work_run(1);
     run.navigation = Some(ants_proto::Navigation {
@@ -4808,7 +4892,10 @@ async fn work_map_navigation_warns_for_held_route_change_details() {
             return Some(serde_json::json!({"items": [], "next_cursor": null}));
         }
         if line.contains("/pending") {
-            return Some(serde_json::json!({"pending": [], "queued": []}));
+            return Some(serde_json::json!({"pending": [], "queued": [], "changes": []}));
+        }
+        if line.contains("/threads/") {
+            return Some(serde_json::json!({"items": [{"thread": run.thread, "runs": [], "steps": []}]}));
         }
         if line.contains("/trail-runs/") {
             return Some(serde_json::to_value(&run).unwrap());
@@ -4820,13 +4907,267 @@ async fn work_map_navigation_warns_for_held_route_change_details() {
     let done =
         work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
     assert!(done.page.as_deref().is_some_and(|page| page.contains("to take or refuse a route change")), "{done:?}");
+    assert!(done.warnings.iter().any(|warning| warning.contains("route change details unavailable")), "{done:?}");
+    assert!(!done.warnings.iter().any(|warning| warning.contains("HTTP does not expose")), "{done:?}");
+    assert!(done.page.as_deref().unwrap().contains("spent on its step threads"), "{done:?}");
+    assert!(!done.warnings.iter().any(|warning| warning.contains("run spend unavailable")), "{done:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_navigation_renders_the_matching_held_route_change() {
+    use ants_tui::trail::Job;
+    let mut run = work_run(1);
+    run.navigation = Some(ants_proto::Navigation {
+        kind: ants_proto::NavigationKind::Request,
+        navigator: "dev".parse().unwrap(),
+        leg: 0,
+        call: Some(2),
+        since: Utc::now(),
+        woken: true,
+        detour: None,
+    });
+    let (url, _, server) = recording(move |line, _| {
+        if line.contains("/journal") || line.contains("/children") || line.contains("/ratings") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        if line.contains("/pending") {
+            let change = |call, reason| {
+                serde_json::json!({"call": call, "by": "dev", "thread": run.thread, "change": {
+                    "kind": "switch", "trail": "work-trail", "at": "held", "reason": reason
+                }})
+            };
+            return Some(serde_json::json!({"pending": [], "queued": [], "changes": [
+                change(1, "wrong call"), change(2, "matching route reason")
+            ]}));
+        }
+        if line.contains("/threads/") {
+            return Some(serde_json::json!({"items": [{"thread": run.thread, "runs": [], "steps": []}]}));
+        }
+        if line.contains("/trail-runs/") {
+            return Some(serde_json::to_value(&run).unwrap());
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("work-trail@held"), "{page}");
+    assert!(page.contains("matching route reason"), "{page}");
+    assert!(!page.contains("wrong call"), "{page}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_navigation_warns_when_the_held_changes_read_fails() {
+    use ants_tui::trail::Job;
+    let mut run = work_run(1);
+    run.navigation = Some(ants_proto::Navigation {
+        kind: ants_proto::NavigationKind::Request,
+        navigator: "dev".parse().unwrap(),
+        leg: 0,
+        call: Some(2),
+        since: Utc::now(),
+        woken: true,
+        detour: None,
+    });
+    let (url, _, _, server) = recording_statuses(move |line, _| {
+        if line.contains("/pending") {
+            return Some((503, serde_json::json!({"code":"unavailable","detail":"pending store failed"})));
+        }
+        if line.contains("/journal") || line.contains("/children") || line.contains("/ratings") {
+            return Some((200, serde_json::json!({"items":[],"next_cursor":null})));
+        }
+        if line.contains("/threads/") {
+            return Some((200, serde_json::json!({"items":[{"thread":run.thread,"runs":[],"steps":[]}]})));
+        }
+        if line.contains("/trail-runs/") {
+            return Some((200, serde_json::to_value(&run).unwrap()));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("to take or refuse a route change")), "{done:?}");
+    assert!(done.warnings.iter().any(|warning| warning.contains("route change details unavailable")), "{done:?}");
     assert!(
-        done.warnings
-            .iter()
-            .any(|warning| warning.contains("route change details unavailable") && warning.contains("HTTP")),
+        done.warnings.iter().any(|warning| warning.contains("pending calls unavailable") && warning.contains("503")),
         "{done:?}"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn work_run_spend_warns_when_step_markers_fail() {
+    use ants_tui::trail::Job;
+    let run = work_run(1);
+    let (url, _, _, server) = recording_statuses(move |line, _| {
+        if line.contains("/threads/") {
+            return Some((
+                503,
+                serde_json::json!({"type":"about:blank","status":503,"title":"step marker store failed",
+                    "code":"unavailable","detail":"step marker store failed"}),
+            ));
+        }
+        if line.contains("/journal") || line.contains("/children") || line.contains("/ratings") {
+            return Some((200, serde_json::json!({"items":[],"next_cursor":null})));
+        }
+        if line.contains("/pending") {
+            return Some((200, serde_json::json!({"pending":[],"queued":[],"changes":[]})));
+        }
+        if line.contains("/trail-runs/") {
+            return Some((200, serde_json::to_value(&run).unwrap()));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    assert!(!done.page.as_deref().unwrap().contains("spent on its step threads"), "{done:?}");
+    assert!(
+        done.warnings.iter().any(|warning| warning.contains("step threads unavailable")
+            && warning.contains("503")
+            && warning.contains("step marker store failed")),
+        "{done:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_run_spend_filters_root_steps_pages_spend_and_warns_on_any_failed_thread() {
+    use ants_tui::trail::Job;
+    let (mut first, mut second, nested, other) =
+        (ThreadId::generate(), ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
+    if first > second {
+        std::mem::swap(&mut first, &mut second);
+    }
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_page = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (url, mut received, server) =
+        work_run_spend_service(work_run(1), &first, &second, &nested, &other, fail.clone(), fail_page.clone()).await;
+    let api = HttpApi::new(&url).unwrap();
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(!page.contains("spent on its step threads"), "{page}");
+    assert!(
+        done.warnings.iter().any(|warning| warning.contains("run spend unavailable") && warning.contains("503")),
+        "{done:?}"
+    );
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert!(calls.iter().any(|(line, _)| line.contains(&format!("spend?thread={first}"))), "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("cursor=next")), "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains(&format!("spend?thread={second}"))), "{calls:?}");
+    assert!(
+        !calls.iter().any(|(line, _)| line.contains(nested.as_str()) || line.contains(other.as_str())),
+        "{calls:?}"
+    );
+    fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    fail_page.store(true, std::sync::atomic::Ordering::Relaxed);
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    assert!(!done.page.as_deref().unwrap().contains("spent on its step threads"), "{done:?}");
+    assert!(
+        done.warnings.iter().any(|warning| warning.contains("run spend unavailable")
+            && warning.contains("503")
+            && warning.contains("spend page failed")),
+        "{done:?}"
+    );
+    fail_page.store(false, std::sync::atomic::Ordering::Relaxed);
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("120 tokens, cost 0.50 (dev-a 100 tokens, cost 0.50; dev-b 20 tokens, cost 0.00)"), "{page}");
+    assert!(!page.contains("counted no spend"), "{page}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    server.abort();
+}
+
+async fn work_run_spend_service(
+    run: ants_proto::TrailRun,
+    first: &ThreadId,
+    second: &ThreadId,
+    nested: &ThreadId,
+    other: &ThreadId,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_page: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>, tokio::task::JoinHandle<()>) {
+    let (root, one, two, child, foreign) =
+        (run.thread.clone(), first.clone(), second.clone(), nested.clone(), other.clone());
+    let (url, received, _, server) = recording_statuses(move |line, _| {
+        if line.contains("/journal") {
+            return Some((
+                200,
+                serde_json::json!({"items": [
+                {"call": 1, "function": "agent", "args": {}, "answer": {"ok": null}}
+            ], "next_cursor": null}),
+            ));
+        }
+        if line.contains("/pending") {
+            return Some((
+                200,
+                serde_json::json!({"pending": [
+                {"call": 2, "function": "human", "args": {}, "to": "owner", "thread": two,
+                 "message": Uuid::nil(), "sent_at": Utc::now(), "sent": true, "turn_budget": 1, "retries": 0}
+            ], "queued": [], "changes": []}),
+            ));
+        }
+        if line.contains("/children") || line.contains("/ratings") {
+            return Some((200, serde_json::json!({"items": [], "next_cursor": null})));
+        }
+        if line.contains("/threads/") && line.contains("/trail-runs") {
+            let step = |thread: &ThreadId, run: &ants_proto::RunId, conductor: &str, call, to: &str| {
+                serde_json::json!({"run":run,"conductor":conductor,"call":call,"to":to,"thread":thread,
+                    "stage":"started","at":Utc::now()})
+            };
+            let own = &run.run;
+            return Some((
+                200,
+                serde_json::json!({"items": [
+                    {"thread":root,"runs":[],"steps":[step(&one,own,"dev",1,"dev-a"),step(&two,own,"dev",2,"owner"),
+                        step(&foreign,&work_run(2).run,"dev",4,"foreign"),step(&foreign,own,"other",5,"foreign")]},
+                    {"thread":child,"runs":[],"steps":[step(&child,own,"dev",3,"nested")]}
+                ]}),
+            ));
+        }
+        if line.contains("/spend?thread=") {
+            let thread = if line.contains(one.as_str()) { &one } else { &two };
+            if thread == &two {
+                if fail.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Some((503, serde_json::json!({"code":"unavailable","detail":"spend store failed"})));
+                }
+                return Some((200, serde_json::json!({"items": [], "next_cursor": null})));
+            }
+            let cursor = line.contains("cursor=");
+            if cursor && fail_page.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some((
+                    503,
+                    serde_json::json!({"type":"about:blank","status":503,"title":"spend page failed",
+                        "code":"unavailable","detail":"spend page failed"}),
+                ));
+            }
+            return Some((
+                200,
+                serde_json::json!({"items": [{
+                "ant":if cursor { "dev-b" } else { "dev-a" }, "thread":thread,
+                "spent":{"tokens":1,"cost":0.0},
+                "total":{"tokens":if cursor { 20 } else { 100 },"cost":if cursor { 0.0 } else { 0.5 }}
+            }], "next_cursor":if cursor { None } else { Some("next") }}),
+            ));
+        }
+        if line.contains("/trail-runs/") {
+            return Some((200, serde_json::to_value(&run).unwrap()));
+        }
+        None
+    })
+    .await;
+    (url, received, server)
 }
 
 #[tokio::test]

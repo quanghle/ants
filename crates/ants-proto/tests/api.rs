@@ -620,6 +620,16 @@ fn trail_run_journal_pending_children_and_map_place_routes_are_scoped_public_rea
     }
     assert!(validate("TrailRunPending", &json!({"pending":[],"queued":[]})).is_empty());
     assert!(!validate("TrailRunPending", &json!({"pending":[]})).is_empty());
+    assert_eq!(
+        document["components"]["schemas"]["TrailRunPending"]["properties"]["changes"]["items"]["$ref"],
+        "#/components/schemas/HeldChange"
+    );
+    let held = json!({"call":4,"by":"dev","thread":"thread","change":{"kind":"switch_and_return","trail":"fix",
+        "at":"patch","state":{"key":"value"},"return_at":"back","reason":"held reason"}});
+    assert!(validate("TrailRunPending", &json!({"pending":[],"queued":[],"changes":[held]})).is_empty());
+    assert!(!validate("TrailRunPending", &json!({"pending":[],"queued":[],"changes":[{"call":4}]})).is_empty());
+    let pending: TrailRunPending = serde_json::from_value(json!({"pending":[],"queued":[]})).unwrap();
+    assert!(pending.changes.is_empty());
     assert!(!validate("TrailMapPlace", &json!({"place":{"trail":"demo"},"description":"x","tips":[]})).is_empty());
 }
 

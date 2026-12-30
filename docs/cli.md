@@ -27,13 +27,14 @@ Text task and board pages also show known missing-review gaps. A failed mileston
 names the task already changed, so retrying does not create a duplicate. Board and task pages read open questions
 across the board's humans and warn when that read fails. Task show also warns for missing resume evidence; task list
 and ready retain resume labels when colony entries are readable. Trail tips include rank, votes, and retired tips
-when requested. Trail run detail reads the journal, pending and queued calls and children over HTTP; `/trail map PLACE`
+when requested. Trail run detail reads the journal, pending and queued calls, held route changes, children and the
+spend of its step threads over HTTP; `/trail map PLACE`
 reads the saved place's description and live fork tips; the whole-map proposals route also finds proposals for removed
 places and places without edges. Descriptions of other shown places come from the saved trails list. Failed evidence
 reads, including missing fork-tip votes, warn explicitly; an unknown or removed map place has no detail and does not
 hide the retained edges or its proposals. A waypoint a saved trail no longer declares is shown as `no longer saved`,
 not as a failed read or a removed trail.
-Run detail warns when held route-change details are unavailable over HTTP. Bare `/trail map` reads all pending
+Run detail warns when held route changes or step-thread spend cannot be read. Bare `/trail map` reads all pending
 proposals, including places without edges; `/trail map --outcome OUTCOME` shows proposals touching matching edges.
 The independent command still refuses until the remaining chat surfaces are connected.
 Its HTTP host is tested internally for a single signed SSE connection per colony, reconnect cursors, and signed writes;
