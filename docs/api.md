@@ -185,17 +185,25 @@ against its actual subject: inbox `Envelope` must match its sender and webhook f
 sender and webhook flag; `NotesPost` its thread and sender; `ApprovalRequest` and `ApprovalDecision` their ant and, for a
 decision, request ID; `DeadLetter` its ant; `Timeline` its thread and ant; and `AdminOrder` its ant and machine (either
 machine for a move). A body is read as the first `Message` variant it matches; if that variant does not belong on the
-subject, the message is omitted from direct lookup, thread history and thread replay. An inbox is confined to its
-authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
-write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first
-successful response for repeated writes with the same key and bytes; a changed body returns `409 idempotency_conflict`.
-Thread replay includes an approval decision only when its request belongs to that thread, even if the request was
-stored before the cursor; a decision for another thread is omitted. Public messaging SSE snapshots and replay keep
-the request and decision as separate entities: a request uses its `id`, while a decision uses a sequence-based UUID
-in the `dec1` namespace (the stored stream sequence in its low 64 bits), derived from its subject rather than any
-extra `id` field. The decision retains `request_id` and any extra fields in its body; its key and revision are the
-same in fresh snapshots, replay and live changes. Timeline and dead-letter records likewise use sequence-based UUIDs
-(`feed` and `dead`), not the ID of their referenced message.
+subject, or a field decoded by that variant is duplicated, the message is omitted from direct lookup, history, live
+SSE, snapshots and replay. The raw body and the JSON value delivered to clients must both decode to a variant that
+belongs on the subject: a duplicated field of another variant cannot change the delivered type, even when the raw body
+decodes as the subject's variant. The same validation applies to channel snapshots and aggregate `GET …/messages`;
+forged records are absent both live and after reconnect.
+An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A
+message write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the
+first successful response for repeated writes with the same key and bytes; a changed body returns
+`409 idempotency_conflict`.
+Thread history, snapshots, replay and live delivery include an approval decision only when a valid request stored
+earlier for the same ant belongs to that thread, even if the request was stored before the cursor; a missing request,
+a forged request and a decision for another thread are omitted. Request lookups are confined to the ant's
+approval-request subject and to positions preceding the decision; repeated lookups reuse that ant's already scanned
+positions within each read, and the first valid publication of a request ID owns its thread. Public messaging SSE
+snapshots and replay keep the request and decision as separate entities: a request uses its `id`, while a decision
+uses a sequence-based UUID in the `dec1` namespace (the stored stream sequence in its low 64 bits), derived from
+its subject rather than any extra `id` field. The decision retains `request_id` and any extra fields in its body;
+its key and revision are the same in fresh snapshots, replay and live changes. Timeline and dead-letter records
+likewise use sequence-based UUIDs (`feed` and `dead`), not the ID of their referenced message.
 `GET …/messages` remains history, with its own cursor and limit. `GET …/messages/search` searches stored messages by `from`, `to`, `channel`, `type` (repeat
 or comma-separate `message`, `escalation`, `mention`, `post`, `note`, `approval`, `decision`, `dead`), `grep`,
 `since` and `until`. Times are RFC 3339 or UTC dates, or durations back from now such as `2h`; `0` removes the bound.

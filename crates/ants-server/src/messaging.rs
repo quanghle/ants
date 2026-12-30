@@ -1,6 +1,6 @@
 //! Messaging HTTP operations over the internal JetStream stores.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{
     Arc, Weak,
@@ -1230,6 +1230,7 @@ struct MessageRange {
 struct FoundMessage {
     rev: u64,
     subject: String,
+    message: api::Message,
     body: serde_json::Value,
 }
 
@@ -1257,8 +1258,7 @@ async fn find_message(
             .map_err(|e| unavailable(format!("finding the last ANTS stream sequence: {e:#}")))?
     };
     let mut found = Vec::<FoundMessage>::new();
-    let mut requests: HashMap<(UserId, Uuid), Option<ThreadId>> = HashMap::new();
-    let mut decisions = HashMap::new();
+    let mut decisions = BTreeMap::new();
     for filter in message_filters(principal, id, thread, mode) {
         reading::read_back_until(
             js,
@@ -1281,21 +1281,13 @@ async fn find_message(
                 if !can_read(principal, subject) || found.iter().any(|message| message.rev == seq) {
                     return ControlFlow::Continue(());
                 }
-                let Ok(message) = serde_json::from_slice::<api::Message>(payload) else {
+                let Some((message, mut value)) = stored_message(payload, subject) else {
                     return ControlFlow::Continue(());
                 };
-                if !message_on_subject(&message, subject) {
-                    return ControlFlow::Continue(());
-                }
                 if let Some(id) = id
                     && message_id(&message) != Some(id)
                 {
                     return ControlFlow::Continue(());
-                }
-                if thread.is_some()
-                    && let api::Message::ApprovalRequest(request) = &message
-                {
-                    requests.insert((request.ant.clone(), request.id), Some(request.thread_id.clone()));
                 }
                 if let Some(thread) = thread
                     && message_thread(&message) != Some(thread)
@@ -1311,9 +1303,6 @@ async fn find_message(
                 {
                     return ControlFlow::Continue(());
                 }
-                let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
-                    return ControlFlow::Continue(());
-                };
                 if ((thread.is_some() && matches!(mode, MessageMode::Messages)) || matches!(mode, MessageMode::Inbox))
                     && let Some(object) = value.as_object_mut()
                 {
@@ -1322,7 +1311,7 @@ async fn find_message(
                         serde_json::json!(chrono::DateTime::<chrono::Utc>::from(stored_at)),
                     );
                 }
-                found.push(FoundMessage { rev: seq, subject: subject.to_owned(), body: value });
+                found.push(FoundMessage { rev: seq, subject: subject.to_owned(), message, body: value });
                 if id.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
             },
         )
@@ -1333,7 +1322,7 @@ async fn find_message(
         }
     }
     if let Some(thread) = thread {
-        filter_decisions(js, thread, mode, last, &mut found, &mut requests, &decisions).await?;
+        filter_decisions(js, thread, &mut found, &decisions).await?;
     }
     Ok(message_page(found, thread, limit, mode))
 }
@@ -1365,51 +1354,37 @@ fn message_page(
 async fn filter_decisions(
     js: &jetstream::Context,
     thread: &ThreadId,
-    mode: MessageMode,
-    last: u64,
     found: &mut Vec<FoundMessage>,
-    requests: &mut HashMap<(UserId, Uuid), Option<ThreadId>>,
-    decisions: &HashMap<u64, (UserId, Uuid)>,
+    decisions: &BTreeMap<u64, (UserId, Uuid)>,
 ) -> ApiResult<()> {
-    if matches!(mode, MessageMode::ThreadReplay) {
-        for (ant, request) in decisions.values() {
-            if let std::collections::hash_map::Entry::Vacant(entry) = requests.entry((ant.clone(), *request)) {
-                let known = approval_thread(js, ant, *request, last).await?;
-                entry.insert(known);
-            }
-        }
-    }
-    found.retain(|message| {
-        decisions
-            .get(&message.rev)
-            .is_none_or(|key| requests.get(key).is_some_and(|known| known.as_ref() == Some(thread)))
-    });
+    let mut requests = crate::events::ApprovalRequests::default();
+    let retained = retained_decisions(js, thread, decisions, &mut requests).await?;
+    found.retain(|message| !decisions.contains_key(&message.rev) || retained.contains(&message.rev));
     Ok(())
 }
 
-async fn approval_thread(
+pub(crate) async fn retained_decisions(
     js: &jetstream::Context,
-    ant: &UserId,
-    request: Uuid,
-    last: u64,
-) -> ApiResult<Option<ThreadId>> {
-    let mut thread = None;
-    reading::read_back_until(js, &subject::approvals(ant), DeliverPolicy::All, last, |_, _, subject, payload| {
-        let Ok(api::Message::ApprovalRequest(approval)) = serde_json::from_slice::<api::Message>(payload) else {
-            return ControlFlow::Continue(());
-        };
-        if approval.id != request || approval.check_subject(subject).is_err() {
-            return ControlFlow::Continue(());
+    thread: &ThreadId,
+    decisions: &BTreeMap<u64, (UserId, Uuid)>,
+    requests: &mut crate::events::ApprovalRequests,
+) -> ApiResult<HashSet<u64>> {
+    let mut retained = HashSet::new();
+    for (seq, (ant, request)) in decisions.iter().rev() {
+        if requests
+            .thread(Some(js), ant.as_str(), &request.to_string(), seq.saturating_sub(1))
+            .await
+            .map_err(unavailable)?
+            .as_ref()
+            == Some(thread)
+        {
+            retained.insert(*seq);
         }
-        thread = Some(approval.thread_id);
-        ControlFlow::Break(())
-    })
-    .await
-    .map_err(unavailable)?;
-    Ok(thread)
+    }
+    Ok(retained)
 }
 
-fn message_on_subject(message: &api::Message, subject: &str) -> bool {
+pub(crate) fn message_on_subject(message: &api::Message, subject: &str) -> bool {
     match message {
         api::Message::Envelope(message) => {
             subject::parse_inbox(subject).is_some() && message.check_subject(subject).is_ok()
@@ -1436,6 +1411,19 @@ fn message_on_subject(message: &api::Message, subject: &str) -> bool {
             subject::parse_admin_order(subject).is_some() && message.subjects().iter().any(|own| own == subject)
         }
     }
+}
+
+pub(crate) fn message_value_on_subject(message: &api::Message, subject: &str, value: &serde_json::Value) -> bool {
+    message_on_subject(message, subject)
+        && serde_json::from_value::<api::Message>(value.clone())
+            .ok()
+            .is_some_and(|message| message_on_subject(&message, subject))
+}
+
+pub(crate) fn stored_message(payload: &[u8], subject: &str) -> Option<(api::Message, serde_json::Value)> {
+    let message = serde_json::from_slice::<api::Message>(payload).ok()?;
+    let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    message_value_on_subject(&message, subject, &value).then_some((message, value))
 }
 
 fn message_id(message: &api::Message) -> Option<Uuid> {
@@ -1784,32 +1772,7 @@ async fn scope_snapshot(
         }
         Some(("channel", channel)) => {
             let channel = channel.parse::<ChannelId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
-            let mut entries = Vec::new();
-            reading::read_back_until(
-                js,
-                subject::ALL_CHANNELS,
-                after.map_or(DeliverPolicy::All, |seq| DeliverPolicy::ByStartSequence {
-                    start_sequence: seq.saturating_add(1),
-                }),
-                head,
-                |rev, _, subject, payload| {
-                    if subject::parse_chan(subject).is_some_and(|(id, _)| id == channel)
-                        && can_read(principal, subject)
-                        && let Ok(body) = serde_json::from_slice::<serde_json::Value>(payload)
-                        && let Some(entity) = message_entity(FoundMessage { rev, subject: subject.to_owned(), body })
-                    {
-                        entries.push(entity);
-                    }
-                    ControlFlow::Continue(())
-                },
-            )
-            .await
-            .map_err(unavailable)?;
-            entries.sort_by_key(|entity| entity.rev);
-            if after.is_none() && entries.len() > 100 {
-                entries.drain(..entries.len() - 100);
-            }
-            (api::EntityKind::Message, entries, head)
+            channel_snapshot(js, principal, &channel, after, head).await?
         }
         _ if name == "messages" => {
             let (mode, limit) =
@@ -1821,6 +1784,40 @@ async fn scope_snapshot(
         _ if name == "reactions" => (api::EntityKind::Reaction, Vec::new(), head),
         _ => return Ok(None),
     }))
+}
+
+async fn channel_snapshot(
+    js: &jetstream::Context,
+    principal: &Principal,
+    channel: &ChannelId,
+    after: Option<u64>,
+    head: u64,
+) -> ApiResult<(api::EntityKind, Vec<api::Entity>, u64)> {
+    let mut entries = Vec::new();
+    reading::read_back_until(
+        js,
+        subject::ALL_CHANNELS,
+        after
+            .map_or(DeliverPolicy::All, |seq| DeliverPolicy::ByStartSequence { start_sequence: seq.saturating_add(1) }),
+        head,
+        |rev, _, subject, payload| {
+            if subject::parse_chan(subject).is_some_and(|(id, _)| id == *channel)
+                && can_read(principal, subject)
+                && let Some((message, body)) = stored_message(payload, subject)
+                && let Some(entity) = message_entity(FoundMessage { rev, subject: subject.to_owned(), message, body })
+            {
+                entries.push(entity);
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    entries.sort_by_key(|entity| entity.rev);
+    if after.is_none() && entries.len() > 100 {
+        entries.drain(..entries.len() - 100);
+    }
+    Ok((api::EntityKind::Message, entries, head))
 }
 
 async fn read_marks_snapshot(
@@ -1918,7 +1915,8 @@ async fn thread_state_entities(
 }
 
 fn message_entity(message: FoundMessage) -> Option<api::Entity> {
-    let (key, _, _, _) = crate::events::message_key(&message.subject, Some(&message.body), message.rev)?;
+    let (key, _, _, _) =
+        crate::events::message_key(&message.subject, &message.message, Some(&message.body), message.rev)?;
     Some(api::Entity { kind: api::EntityKind::Message, key, rev: message.rev, body: Some(message.body) })
 }
 

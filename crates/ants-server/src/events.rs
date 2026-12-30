@@ -216,26 +216,7 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
     let deleted = operation(row) == ChangeOp::Delete;
     let mut value = if deleted { None } else { Some(serde_json::from_slice::<Value>(&row.payload).ok()?) };
     let (kind, key) = match source {
-        Source::Messages => {
-            let (key, thread, to, channel) = message_key(&row.subject, value.as_ref(), row.seq)?;
-            if !message_readable(principal, &row.subject) {
-                return None;
-            }
-            if let Some((prefix, id)) = scope.as_str().split_once(':') {
-                match prefix {
-                    "thread"
-                        if thread.as_deref() != Some(id)
-                            && !matches!(ants_proto::subject::parse_approvals(&row.subject), Some((_, Some(_)))) =>
-                    {
-                        return None;
-                    }
-                    "channel" if channel.as_ref().is_none_or(|channel| channel.as_str() != id) => return None,
-                    "inbox" if to.as_ref().is_none_or(|to| to.as_str() != id) => return None,
-                    _ => {}
-                }
-            }
-            (EntityKind::Message, key)
-        }
+        Source::Messages => (EntityKind::Message, scoped_message_key(scope, row, principal, value.as_ref())?),
         Source::Kv(bucket) => {
             let key = ants_proto::subject::kv_key(bucket, &row.subject)?;
             let kind = kv_kind(bucket, key)?;
@@ -313,7 +294,35 @@ fn check_reaction_key(bucket: &str, key: &str, value: Option<&Value>) -> Option<
 
 type MessageKey = (String, Option<String>, Option<UserId>, Option<ants_proto::ChannelId>);
 
-pub(crate) fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<MessageKey> {
+fn scoped_message_key(scope: &Scope, row: &Stored, principal: &Principal, value: Option<&Value>) -> Option<String> {
+    let message = serde_json::from_slice::<Message>(&row.payload).ok()?;
+    let (key, thread, to, channel) = message_key(&row.subject, &message, value, row.seq)?;
+    if !message_readable(principal, &row.subject) {
+        return None;
+    }
+    if let Some((prefix, id)) = scope.as_str().split_once(':') {
+        match prefix {
+            "thread"
+                if thread.as_deref() != Some(id)
+                    && !matches!(ants_proto::subject::parse_approvals(&row.subject), Some((_, Some(_)))) =>
+            {
+                return None;
+            }
+            "channel" if channel.as_ref().is_none_or(|channel| channel.as_str() != id) => return None,
+            "inbox" if to.as_ref().is_none_or(|to| to.as_str() != id) => return None,
+            _ => {}
+        }
+    }
+    Some(key)
+}
+
+pub(crate) fn message_key(subject: &str, message: &Message, value: Option<&Value>, seq: u64) -> Option<MessageKey> {
+    if !value.map_or_else(
+        || crate::messaging::message_on_subject(message, subject),
+        |value| crate::messaging::message_value_on_subject(message, subject, value),
+    ) {
+        return None;
+    }
     let field = |name| value?.get(name)?.as_str().map(str::to_owned);
     let id = || field("id");
     let thread = || field("thread_id");
@@ -386,12 +395,83 @@ fn message_readable(principal: &Principal, subject: &str) -> bool {
     false
 }
 
+#[derive(Default)]
+struct ApprovalIndex {
+    through: u64,
+    requests: HashMap<String, (u64, ants_proto::ThreadId)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ApprovalRequests {
+    ants: HashMap<String, ApprovalIndex>,
+    #[cfg(test)]
+    scans: usize,
+}
+
+impl ApprovalRequests {
+    pub(crate) async fn thread(
+        &mut self,
+        js: Option<&jetstream::Context>,
+        ant: &str,
+        request: &str,
+        through: u64,
+    ) -> Result<Option<ants_proto::ThreadId>> {
+        self.advance(js, ant, through).await?;
+        Ok(self
+            .ants
+            .get(ant)
+            .and_then(|index| index.requests.get(request))
+            .filter(|(seq, _)| *seq <= through)
+            .map(|(_, thread)| thread.clone()))
+    }
+
+    async fn advance(&mut self, js: Option<&jetstream::Context>, ant: &str, through: u64) -> Result<()> {
+        let Some(js) = js else { return Ok(()) };
+        let Ok(ant_id) = ant.parse::<UserId>() else { return Ok(()) };
+        let index = self.ants.entry(ant.to_owned()).or_default();
+        if index.through < through {
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+            // Advance only this ant's request subject, and never through the decision itself.
+            let filter = ants_proto::subject::approvals(&ant_id);
+            let mut gets = Gets::open(js, ants_proto::STREAM, &filter, Position::from_seq(index.through + 1)).await?;
+            loop {
+                match gets.next().await.map_err(|e| anyhow::anyhow!("{e:?}"))? {
+                    Got::Stored(row) if row.seq <= through => {
+                        let Some((Message::ApprovalRequest(request), _)) =
+                            crate::messaging::stored_message(&row.payload, &row.subject)
+                        else {
+                            continue;
+                        };
+                        // The first valid publication owns the request, even if it is later repeated.
+                        index.requests.entry(request.id.to_string()).or_insert((row.seq, request.thread_id));
+                    }
+                    Got::Stored(_) | Got::End => break,
+                    Got::Relayed { seq, .. } if seq > through => break,
+                    Got::Relayed { .. } | Got::More => continue,
+                }
+            }
+            index.through = through;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scans(&self) -> usize {
+        self.scans
+    }
+}
+
 async fn scoped_entity(
     js: Option<&jetstream::Context>,
     scope: &Scope,
     source: Source,
     row: &Stored,
     principal: &Principal,
+    requests: &mut ApprovalRequests,
+    head: Option<u64>,
 ) -> Result<Option<Entity>> {
     let entity = entity(scope, source, row, principal);
     if source == Source::Kv(ants_proto::REACTIONS_BUCKET) && principal.role == Role::Ant {
@@ -416,17 +496,13 @@ async fn scoped_entity(
     if entity.is_none() {
         return Ok(None);
     }
-    let mut rows = Rows::open(js, Source::Messages, 0, row.seq.saturating_sub(1)).await?;
-    while let Some(previous) = rows.next().await? {
-        if !matches!(ants_proto::subject::parse_approvals(&previous.subject), Some((owner, None)) if owner == ant) {
-            continue;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&previous.payload) else { continue };
-        if value["id"].as_str() == Some(request) {
-            return Ok(entity.filter(|_| value["thread_id"].as_str() == scope.as_str().strip_prefix("thread:")));
-        }
+    if let Some(head) = head {
+        requests.advance(js, ant, head).await?;
     }
-    Ok(None)
+    let thread = requests.thread(js, ant, request, row.seq.saturating_sub(1)).await?;
+    Ok(entity.filter(|_| {
+        thread.as_ref().is_some_and(|thread| Some(thread.as_str()) == scope.as_str().strip_prefix("thread:"))
+    }))
 }
 
 pub(crate) fn thread_state_for(key: &str, human: &str) -> bool {
@@ -592,8 +668,13 @@ pub(crate) async fn history(
     let mut rows = Rows::open(js, Source::Messages, 0, head.pos).await?;
     let mut page = VecDeque::new();
     let mut found = before.is_none() && after.is_none();
+    let mut requests = ApprovalRequests::default();
     while let Some(row) = rows.next().await? {
-        let Some(entity) = scoped_entity(js, scope, Source::Messages, &row, principal).await? else { continue };
+        let Some(entity) =
+            scoped_entity(js, scope, Source::Messages, &row, principal, &mut requests, Some(head.pos)).await?
+        else {
+            continue;
+        };
         if before.is_some() && Uuid::parse_str(&entity.key).ok() == before {
             found = true;
             break;
@@ -1062,7 +1143,11 @@ async fn scope_snapshot(
     if crate::tasks::is_scope(scope) && js.is_none() {
         return Ok((info.pos, Vec::new()));
     }
-    Ok((info.pos, fresh(colony, js, domain, Source::of(scope), scope, principal, info).await?))
+    Ok((
+        info.pos,
+        fresh(colony, (js, &mut ApprovalRequests::default()), domain, Source::of(scope), scope, principal, info)
+            .await?,
+    ))
 }
 
 pub(crate) async fn reason(
@@ -1096,9 +1181,9 @@ pub(crate) async fn reason(
     Ok(None)
 }
 
-async fn fresh(
+pub(crate) async fn fresh(
     colony: &Colony,
-    js: Option<&jetstream::Context>,
+    (js, requests): (Option<&jetstream::Context>, &mut ApprovalRequests),
     domain: Option<&ants_proto::JsDomain>,
     source: Source,
     scope: &Scope,
@@ -1131,7 +1216,7 @@ async fn fresh(
     let mut messages = BTreeMap::new();
     let mut rows = Rows::open(js, source, 0, info.pos).await?;
     while let Some(row) = rows.next().await? {
-        if let Some(entity) = scoped_entity(js, scope, source, &row, principal).await? {
+        if let Some(entity) = scoped_entity(js, scope, source, &row, principal, requests, Some(info.pos)).await? {
             if source == Source::Messages {
                 messages.insert(row.seq, entity);
                 if messages.len() > 100 {
@@ -1195,6 +1280,7 @@ pub struct Engine {
     closed: bool,
     keeper: Option<Arc<ants_daemon::tasks::keeper::Keeper>>,
     homes: HashMap<String, Entity>,
+    approvals: ApprovalRequests,
     _presence: Vec<presence::Lease>,
 }
 
@@ -1225,6 +1311,7 @@ impl Engine {
             closed: false,
             keeper,
             homes: HashMap::new(),
+            approvals: ApprovalRequests::default(),
             _presence: presence,
         }
     }
@@ -1389,7 +1476,10 @@ impl Engine {
             if self.colony.check(&self.principal).is_err() {
                 return Ok(());
             }
-            let Some(entity) = scoped_entity(js.as_ref(), scope, source, &row, &self.principal).await? else {
+            let Some(entity) =
+                scoped_entity(js.as_ref(), scope, source, &row, &self.principal, &mut self.approvals, Some(info.pos))
+                    .await?
+            else {
                 continue;
             };
             let op = operation(&row);
@@ -1635,7 +1725,10 @@ impl Engine {
                 if self.colony.check(&self.principal).is_err() {
                     return Ok(());
                 }
-                let Some(entity) = scoped_entity(js.as_ref(), &scope, source, &row, &self.principal).await? else {
+                let Some(entity) =
+                    scoped_entity(js.as_ref(), &scope, source, &row, &self.principal, &mut self.approvals, None)
+                        .await?
+                else {
                     continue;
                 };
                 let op = operation(&row);
@@ -1676,6 +1769,9 @@ impl Engine {
         current: &Head,
         js: Option<&jetstream::Context>,
     ) -> Result<bool> {
+        if source == Source::Messages {
+            self.approvals = ApprovalRequests::default();
+        }
         let event = resync(scope, ResyncReason::Source);
         let frame = frame(&event, &mut self.initial.cursor, &self.initial.codec, None)?;
         if !self.send(frame).await {
@@ -1686,7 +1782,16 @@ impl Engine {
         } else {
             (
                 current.pos,
-                fresh(&self.colony, js, self.initial.domain.as_ref(), source, scope, &self.principal, current).await?,
+                fresh(
+                    &self.colony,
+                    (js, &mut self.approvals),
+                    self.initial.domain.as_ref(),
+                    source,
+                    scope,
+                    &self.principal,
+                    current,
+                )
+                .await?,
             )
         };
         if matches!(scope.as_str().split(':').next(), Some("milestones" | "milestone")) {
