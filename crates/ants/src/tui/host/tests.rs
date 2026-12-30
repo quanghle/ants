@@ -891,7 +891,7 @@ async fn a_real_service_serves_the_host_without_a_bus_address() {
     let value: serde_json::Value = serde_json::from_slice(&stored.payload).unwrap();
     assert!(value["sealed"].is_object(), "{value}");
     assert!(!String::from_utf8_lossy(&stored.payload).contains("real"));
-    real_service_answers_once(&js, &mut host).await;
+    Box::pin(real_service_answers_once(&js, &mut host)).await;
     real_service_view_operations(&js, &mut host, &account).await;
     server.abort();
     ants_test_support::remove_scratch(&dir);
@@ -1862,7 +1862,6 @@ fn settings_and_fallbacks_name_the_open_task() {
         Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. }
         if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(_, Err(error)))
             if error.contains("ants-jbg.18.6")))));
-    assert!(unsupported_job(&exec::Job::Trail(ants_tui::trail::Job::List)).contains("ants-jbg.18.5"));
     assert!(unsupported_job(&exec::Job::Notify(ants_tui::notify::Job::Status)).contains("ants-jbg.18.6"));
 }
 
@@ -1882,6 +1881,1723 @@ fn slash_commands_and_ant_keys_go_through_the_shared_model() {
     assert_eq!(model.key(ants_tui::model::Key::Char('r'), Utc::now()), None);
     assert!(matches!(model.key(ants_tui::model::Key::Char('y'), Utc::now()),
         Some(Action::Run(exec::Job::Restart { ant, now: false }, _)) if ant.as_str() == "dev-a"));
+}
+
+#[tokio::test]
+async fn work_commands_store_board_and_task_changes_and_refuse_bad_writes() {
+    use ants_tui::cmd::board::BoardCommand;
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = nkeys::KeyPair::new_account();
+    let service_key = nkeys::KeyPair::new_user();
+    let alice = nkeys::KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-chat-work");
+    let creds = dir.join("service.creds");
+    std::fs::write(&creds, format!("-----BEGIN NATS USER JWT-----\n{}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n", jwt(&account, &service_key, "server", true), service_key.seed().unwrap())).unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    fixture(&js, &account, &nkeys::KeyPair::new_user(), &nkeys::XKey::new()).await;
+    let teams = js.get_key_value(ants_proto::TEAMS_BUCKET).await.unwrap();
+    let team = ants_proto::Team::unled("dev".parse().unwrap(), "alice".parse().unwrap());
+    teams
+        .put(
+            ants_proto::TEAM_DIRECTORY_KEY,
+            serde_json::to_vec(&ants_proto::TeamDirectory { teams: vec![team] }).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    let colony = js.get_key_value(ants_proto::COLONY_BUCKET).await.unwrap();
+    colony.put("dev", serde_json::to_vec(&ants_test_support::colony_entry("dev", "m1")).unwrap().into()).await.unwrap();
+    let identities = js.get_key_value(ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    identities.put("dev", serde_json::to_vec(&serde_json::json!({})).unwrap().into()).await.unwrap();
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let config = ants_server::Config::parse(&format!(
+        "[server]\nlisten = \"{address}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        account.public_key(),
+        dir.display(),
+        nats.url,
+        creds.display()
+    ))
+    .unwrap();
+    let service = ants_server::Service::new(config).unwrap();
+    let server = tokio::spawn(async move { service.run().await.unwrap() });
+    let url = format!("http://{address}");
+    let api = HttpApi::new(&url).unwrap().with_device(jwt(&account, &alice, "alice", false), alice);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if tokio::net::TcpStream::connect(address).await.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let base = account.public_key();
+    let human: ants_proto::UserId = "alice".parse().unwrap();
+    let board = "work".parse().unwrap();
+    let job = exec::Job::Board(BoardCommand::Create {
+        prefix: board,
+        title: "Work".into(),
+        team: "dev".parse().unwrap(),
+        owner: None,
+        description: None,
+        reviews: Vec::new(),
+        channel: None,
+    });
+    let update = command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(update, Update::Outcome { result: Ok(_), .. }));
+    let stored: ants_proto::Board = get(&api, &base, "boards/work").await.unwrap();
+    assert_eq!(stored.title, "Work");
+    Box::pin(work_board_commands(&js, &api, &base, &human)).await;
+    work_board_refusal(&api, &base, &human, stored.prefix.clone()).await;
+    let task = Box::pin(work_task_commands(api.clone(), base.clone(), human.clone(), stored.prefix.clone())).await;
+    Box::pin(work_milestone_commands(&js, &api, &base, &human, stored.prefix.clone(), task.clone())).await;
+    Box::pin(work_task_result_writes(&api, &base, &human, &stored.prefix, &task)).await;
+    Box::pin(work_task_input_and_accept(&api, &base, &human, &account, &url, &stored.prefix)).await;
+    let list = exec::Job::Milestone(ants_tui::cmd::milestone::MilestoneCommand::List {
+        board: None,
+        phase: None,
+        all: false,
+        after: None,
+        limit: None,
+    });
+    assert!(
+        command(
+            api.clone(),
+            base.clone(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(list, String::new()) }
+        )
+        .await
+        .is_ok()
+    );
+    work_save_trail(&js, &human).await;
+    Box::pin(work_trail_commands(&js, &nats.url, &api, &base, &human)).await;
+    server.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn work_save_trail(js: &async_nats::jetstream::Context, human: &UserId) {
+    let trails = js.get_key_value(ants_proto::TRAILS_BUCKET).await.unwrap();
+    let trail = ants_proto::SavedTrail {
+        name: "work-trail".parse().unwrap(),
+        description: "work trail".into(),
+        phases: Vec::new(),
+        places: vec![ants_proto::TrailPlace::default()],
+        script: "meta = {}".into(),
+        saved_by: ants_proto::Saver::Human { user: human.clone() },
+        saved_from: None,
+        saved_at: Utc::now(),
+    };
+    trails.put(trail.key(), serde_json::to_vec(&trail).unwrap().into()).await.unwrap();
+}
+
+async fn work_job(api: &HttpApi, base: &str, human: &UserId, job: exec::Job) -> anyhow::Result<exec::Done> {
+    let update = command(
+        api.clone(),
+        base.to_owned(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await?;
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("missing work outcome");
+    };
+    outcome.result
+}
+
+fn work_create_args(board: &ants_proto::BoardPrefix, title: &str) -> ants_tui::cmd::task::CreateArgs {
+    ants_tui::cmd::task::CreateArgs {
+        title: title.into(),
+        board: Some(board.clone()),
+        parent: None,
+        body: None,
+        acceptance: None,
+        kind: ants_proto::TaskKind::Task,
+        priority: 2,
+        area: None,
+        assign: None,
+        blocked_by: vec![],
+        discovered_from: None,
+        related: vec![],
+        defer_until: None,
+        no_trail: false,
+        recoverable: false,
+        milestone: None,
+    }
+}
+
+async fn work_task_result_writes(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    board: &ants_proto::BoardPrefix,
+    task: &ants_proto::TaskId,
+) {
+    use ants_tui::cmd::task::TaskCommand;
+    let args = work_create_args(board, "Result target");
+    let created = work_job(api, base, human, exec::Job::Task(TaskCommand::Create(Box::new(args)))).await.unwrap();
+    assert!(created.line.starts_with("created work-"), "{created:?}");
+    let target: ants_proto::TaskId = created.line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let pr = "https://example.test/work/1";
+    let link = ants_proto::TaskOp::Change {
+        task: task.clone(),
+        change: ants_proto::TaskChange::Linked {
+            link: ants_proto::Link::PullRequest { url: pr.into(), number: Some(1), merged: None },
+        },
+    };
+    let request = ants_proto::TaskRequest::new(&ants_proto::Requester::Human(human.clone()), link);
+    let existing: ants_proto::Task = get(api, base, &format!("tasks/{task}")).await.unwrap();
+    if !existing.links.iter().any(|link| matches!(link, ants_proto::Link::PullRequest { url, .. } if url == pr)) {
+        assert!(matches!(
+            crate::remote::client(api, base, human).ask_task(&request).await.unwrap(),
+            Some(ants_proto::TaskOutcome::Applied { .. })
+        ));
+    }
+    let link = ants_proto::TaskOp::Change {
+        task: target.clone(),
+        change: ants_proto::TaskChange::Linked {
+            link: ants_proto::Link::PullRequest { url: pr.into(), number: Some(1), merged: None },
+        },
+    };
+    let request = ants_proto::TaskRequest::new(&ants_proto::Requester::Human(human.clone()), link);
+    assert!(matches!(
+        crate::remote::client(api, base, human).ask_task(&request).await.unwrap(),
+        Some(ants_proto::TaskOutcome::Applied { .. })
+    ));
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Task(TaskCommand::Assign {
+            id: task.clone(),
+            who: Some(ants_tui::tasks::Who::Named(human.clone())),
+            no_assignee: false,
+            recoverable: false,
+        }),
+    )
+    .await
+    .unwrap();
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Task(TaskCommand::Assign {
+            id: target.clone(),
+            who: Some(ants_tui::tasks::Who::Named(human.clone())),
+            no_assignee: false,
+            recoverable: false,
+        }),
+    )
+    .await
+    .unwrap();
+    for (job, field) in [
+        (TaskCommand::Handoff { id: task.clone(), target, pr: Some(pr.into()) }, "handoff"),
+        (
+            TaskCommand::Hold {
+                id: task.clone(),
+                reason: "waiting".into(),
+                until: Utc::now() + chrono::Duration::hours(1),
+                pr: Some(pr.into()),
+            },
+            "hold",
+        ),
+        (TaskCommand::Resume { id: task.clone(), pr: Some(pr.into()) }, "resumed"),
+        (
+            TaskCommand::Abandon { id: task.clone(), reason: "no longer needed".into(), pr: Some(pr.into()) },
+            "abandoned",
+        ),
+    ] {
+        let outcome = work_job(api, base, human, exec::Job::Task(job)).await.unwrap();
+        assert!(outcome.page.is_none(), "{outcome:?}");
+        let stored: ants_proto::Task = get(api, base, &format!("tasks/{task}")).await.unwrap();
+        let result = stored.result_responsibility.unwrap();
+        assert_eq!(result.url, pr);
+        match field {
+            "handoff" => assert!(result.handoff.is_some()),
+            "hold" => assert_eq!(result.hold.unwrap().reason, "waiting"),
+            "resumed" => assert!(result.resumed && result.hold.is_none()),
+            "abandoned" => assert_eq!(result.abandoned.as_deref(), Some("no longer needed")),
+            _ => unreachable!(),
+        }
+    }
+}
+
+async fn work_task_input_and_accept(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    account: &nkeys::KeyPair,
+    url: &str,
+    board: &ants_proto::BoardPrefix,
+) {
+    use ants_tui::cmd::task::TaskCommand;
+    let args = work_create_args(board, "Input");
+    let created = work_job(api, base, human, exec::Job::Task(TaskCommand::Create(Box::new(args)))).await.unwrap();
+    let task: ants_proto::TaskId = created.line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let ant: UserId = "dev".parse().unwrap();
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Task(TaskCommand::Assign {
+            id: task.clone(),
+            who: Some(ants_tui::tasks::Who::Is(ants_proto::Assignee::Ant { ant: ant.clone() })),
+            no_assignee: false,
+            recoverable: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let queue: ants_proto::api::Page<ants_proto::TaskDue> = get(api, base, "queue/dev").await.unwrap();
+    let due = queue.items.iter().find(|due| due.task == task).unwrap();
+    let key = nkeys::KeyPair::new_user();
+    let ant_api = HttpApi::new(url)
+        .unwrap()
+        .with_device(jwt_principal(account, &key, "dev", false, false, None, ants_proto::Role::Ant), key);
+    let request = ants_proto::TaskRequest::new(
+        &ants_proto::Requester::Ant(ant.clone()),
+        ants_proto::TaskOp::Change {
+            task: task.clone(),
+            change: ants_proto::TaskChange::AttemptStarted {
+                ant: ant.clone(),
+                thread: ThreadId::generate(),
+                machine: "mac".parse().unwrap(),
+                trails: ants_proto::AttemptTrails::Required,
+                channel: None,
+                focus_seq: Some(due.focus_seq),
+            },
+        },
+    );
+    let started = crate::remote::client(&ant_api, base, &ant).ask_task(&request).await.unwrap();
+    let Some(ants_proto::TaskOutcome::Applied { last, .. }) = started else {
+        panic!("{started:?}");
+    };
+    let mut request = ants_proto::TaskRequest::new(
+        &ants_proto::Requester::Ant(ant.clone()),
+        ants_proto::TaskOp::Change {
+            task: task.clone(),
+            change: ants_proto::TaskChange::WaitSet {
+                wait: ants_proto::WaitSpec {
+                    kind: ants_proto::WaitKind::Input,
+                    on: Some(human.to_string()),
+                    deadline: Utc::now() + chrono::Duration::hours(1),
+                    review_target: None,
+                },
+            },
+        },
+    );
+    request.fence = Some(last);
+    let waiting = crate::remote::client(&ant_api, base, &ant).ask_task(&request).await.unwrap();
+    let Some(ants_proto::TaskOutcome::Applied { .. }) = waiting else {
+        panic!("{waiting:?}");
+    };
+    let done = work_job(
+        api,
+        base,
+        human,
+        exec::Job::Task(TaskCommand::SupplyInput {
+            id: task.clone(),
+            input: "stored input".into(),
+            wait_revision: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(done.page.is_none());
+    let stored: ants_proto::Task = get(api, base, &format!("tasks/{task}")).await.unwrap();
+    assert_eq!(stored.wait.unwrap().fired.unwrap().output.as_deref(), Some("stored input"));
+    let mut draft = ants_proto::TaskDraft::new("Triage", 2);
+    draft.untrusted = true;
+    let request = ants_proto::TaskRequest::new(
+        &ants_proto::Requester::Human(human.clone()),
+        ants_proto::TaskOp::Create { board: board.clone(), draft, parent: None },
+    );
+    let Some(ants_proto::TaskOutcome::Applied { task, .. }) =
+        crate::remote::client(api, base, human).ask_task(&request).await.unwrap()
+    else {
+        panic!("not triaged");
+    };
+    work_job(api, base, human, exec::Job::Task(TaskCommand::Accept { id: task.clone() })).await.unwrap();
+    let stored: ants_proto::Task = get(api, base, &format!("tasks/{task}")).await.unwrap();
+    assert!(!stored.in_triage());
+}
+
+async fn work_board_commands(js: &async_nats::jetstream::Context, api: &HttpApi, base: &str, human: &UserId) {
+    use ants_tui::cmd::board::BoardCommand;
+    let (api, base, human) = (api.clone(), base.to_owned(), human.clone());
+    let stored: ants_proto::Board = get(&api, &base, "boards/work").await.unwrap();
+    let show = exec::Job::Board(BoardCommand::Show { prefix: stored.prefix.clone(), json: false, follow: true });
+    let update = command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(show, String::new()) },
+    )
+    .await
+    .unwrap();
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("missing board outcome");
+    };
+    let done = outcome.result.unwrap();
+    assert!(
+        done.page.as_deref().is_some_and(|page| page.contains("team dev") && page.contains("owner alice")),
+        "{done:?}"
+    );
+    assert!(done.warnings.iter().any(|warning| warning.contains("review evidence unavailable")), "{done:?}");
+    js.create_key_value(async_nats::jetstream::kv::Config {
+        bucket: ants_proto::FORGE_CURSORS_BUCKET.into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let show = exec::Job::Board(BoardCommand::Show { prefix: stored.prefix.clone(), json: false, follow: true });
+    let update = command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(show, String::new()) },
+    )
+    .await
+    .unwrap();
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("missing board outcome");
+    };
+    let done = outcome.result.unwrap();
+    assert!(!done.warnings.iter().any(|warning| warning.contains("open questions unavailable")), "{done:?}");
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("blockers: none")), "{done:?}");
+    let pause = exec::Job::Board(BoardCommand::Pause { prefix: stored.prefix.clone() });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(pause, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Board = get(&api, &base, "boards/work").await.unwrap();
+    assert!(stored.paused.is_some());
+    let set = exec::Job::Board(BoardCommand::Set {
+        prefix: stored.prefix.clone(),
+        title: Some("Updated work".into()),
+        team: None,
+        owner: None,
+        description: Some("stored description".into()),
+        no_description: false,
+        reviews: Vec::new(),
+        no_reviews: false,
+        channel: None,
+        no_channel: false,
+    });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(set, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Board = get(&api, &base, "boards/work").await.unwrap();
+    assert_eq!(stored.title, "Updated work");
+    assert_eq!(stored.description.as_deref(), Some("stored description"));
+    let resume = exec::Job::Board(BoardCommand::Resume { prefix: stored.prefix.clone() });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(resume, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Board = get(&api, &base, "boards/work").await.unwrap();
+    assert!(stored.paused.is_none());
+}
+
+async fn work_board_refusal(api: &HttpApi, base: &str, human: &UserId, prefix: ants_proto::BoardPrefix) {
+    let duplicate = exec::Job::Board(ants_tui::cmd::board::BoardCommand::Create {
+        prefix,
+        title: "Duplicate".into(),
+        team: "dev".parse().unwrap(),
+        owner: None,
+        description: None,
+        reviews: Vec::new(),
+        channel: None,
+    });
+    assert!(
+        command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(duplicate, String::new()) }
+        )
+        .await
+        .is_err()
+    );
+}
+
+async fn work_trail_commands(
+    js: &async_nats::jetstream::Context,
+    nats: &str,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+) {
+    use ants_tui::trail::Job;
+    for job in [
+        Job::List,
+        Job::Runs,
+        Job::Map(ants_tui::trails::map::MapArgs::default()),
+        Job::Plan {
+            source: ants_tui::trail::Source::Goal("build".into()),
+            conductor: Some("dev".parse().unwrap()),
+            args: None,
+            limits: ants_proto::TrailLimits::default(),
+            thread: None,
+        },
+    ] {
+        let plan = matches!(job, Job::Plan { .. });
+        let update = command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(exec::Job::Trail(job), String::new()) },
+        )
+        .await
+        .unwrap();
+        let Update::Outcome {
+            detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))),
+            ..
+        } = update
+        else {
+            panic!("missing trail outcome")
+        };
+        let done = outcome.result.unwrap();
+        assert_eq!(done.planned.is_some(), plan);
+    }
+    let place = ants_proto::Place { trail: "work-trail".parse().unwrap(), at: None };
+    let edge = ants_tui::trails::map::EdgeName { edge: "start".into(), to: Some(place.clone()), outcome: None };
+    for (mark, expected) in [
+        (ants_tui::trails::map::MapCommand::Pin { edge: edge.clone(), why: Some("pin".into()) }, (true, false)),
+        (ants_tui::trails::map::MapCommand::Ban { edge: edge.clone(), why: Some("ban".into()) }, (false, true)),
+        (ants_tui::trails::map::MapCommand::Unpin { edge }, (false, false)),
+    ] {
+        work_job(api, base, human, exec::Job::Trail(Job::Mark(mark))).await.unwrap();
+        let map: ants_proto::api::TrailMapPage = get(api, base, "trail-map").await.unwrap();
+        let edge = map.edges.iter().find(|e| e.summary.edge.from.is_none() && e.summary.edge.to == place);
+        assert_eq!(edge.map_or((false, false), |e| (e.summary.pinned, e.summary.banned)), expected);
+    }
+    Box::pin(work_trail_effects(js, nats, api, base, human, &place)).await;
+    work_trail_places(api, base, human, place).await;
+}
+
+async fn work_trail_effects(
+    js: &async_nats::jetstream::Context,
+    nats: &str,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    place: &ants_proto::Place,
+) {
+    use ants_tui::trail::Job;
+    Box::pin(work_trail_tip(js, api, base, human, place)).await;
+    let run = work_run(9);
+    let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    runs.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Credit {
+            run: run.run.to_string().parse().unwrap(),
+            outcome: ants_proto::RatingOutcome::Worked,
+            why: Some("stored credit".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let map = js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let credit: ants_proto::MapCredit = serde_json::from_slice(
+        &map.guarded_get(&ants_proto::trail_map_human_credit_key(&run.conductor, &run.run)).await.unwrap().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(credit.outcome, ants_proto::RatingOutcome::Worked);
+    assert_eq!(credit.by, *human);
+    let nc = async_nats::connect(nats).await.unwrap();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&nc, ants_proto::subject::trail(&run.conductor)).await.unwrap();
+    nc.flush().await.unwrap();
+    let responder = tokio::spawn(async move {
+        for _ in 0..3 {
+            let message = requests.next().await.unwrap();
+            let request: ants_proto::TrailRequest = serde_json::from_slice(&message.payload).unwrap();
+            let outcome = match &request.action {
+                ants_proto::TrailAction::Start { trail, .. } => {
+                    assert!(matches!(trail, ants_proto::TrailSource::Saved(name) if name.as_str() == "work-trail"));
+                    ants_proto::TrailOutcome::Started { run: request.id.to_string().parse().unwrap() }
+                }
+                ants_proto::TrailAction::Stop { run } => {
+                    ants_proto::TrailOutcome::Stopped { run: run.clone(), waiting: vec![] }
+                }
+                ants_proto::TrailAction::Resume { run, limits } => {
+                    assert_eq!(limits.as_ref().unwrap().steps, 75);
+                    ants_proto::TrailOutcome::Resumed { run: run.clone() }
+                }
+                _ => panic!("unexpected trail action"),
+            };
+            nc.publish(request.reply_subject(), serde_json::to_vec(&request.answer(outcome)).unwrap().into())
+                .await
+                .unwrap();
+            nc.flush().await.unwrap();
+        }
+    });
+    let start = ants_tui::trails::start::Start {
+        source: ants_proto::TrailSource::Saved(place.trail.clone()),
+        args: serde_json::Value::Null,
+        conductor: run.conductor.clone(),
+        thread: ThreadId::generate(),
+        limits: ants_proto::TrailLimits::default(),
+    };
+    let started = work_job(api, base, human, exec::Job::Trail(Job::Start(Box::new(start)))).await.unwrap();
+    assert!(started.line.starts_with("started run"), "{started:?}");
+    let stopped =
+        work_job(api, base, human, exec::Job::Trail(Job::Stop(run.run.to_string().parse().unwrap()))).await.unwrap();
+    assert!(stopped.line.contains("stopped"), "{stopped:?}");
+    let resumed = work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Resume {
+            run: run.run.to_string().parse().unwrap(),
+            limits: ants_tui::trails::LimitArgs { steps: Some(75), ..Default::default() },
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(resumed.line.contains("resumed"), "{resumed:?}");
+    assert!(resumed.line.contains("75 steps"), "{resumed:?}");
+    tokio::time::timeout(Duration::from_secs(5), responder).await.unwrap().unwrap();
+}
+
+async fn work_trail_tip(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    place: &ants_proto::Place,
+) {
+    use ants_tui::trail::Job;
+    let tip = ants_proto::TrailTip {
+        trail: place.trail.clone(),
+        id: ants_proto::TipId::generate(),
+        writer: "dev".parse().unwrap(),
+        text: "stored tip".into(),
+        tip_key: None,
+        run: work_run(1).run,
+        script: "a".repeat(64),
+        written_at: Utc::now(),
+        retired: None,
+    };
+    let tips = js.get_key_value(ants_proto::TRAIL_TIPS_BUCKET).await.unwrap();
+    tips.put(tip.key(), serde_json::to_vec(&tip).unwrap().into()).await.unwrap();
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Tips(ants_tui::trails::TipsArgs {
+            name: place.trail.clone(),
+            key: None,
+            all: false,
+            retire: Some(tip.id.clone()),
+            writer: Some(tip.writer.clone()),
+        })),
+    )
+    .await
+    .unwrap();
+    let stored = tips.guarded_get(&tip.retired_key()).await.unwrap().unwrap();
+    let retired: ants_proto::TipRetired = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(retired.by, Some(human.clone()));
+}
+
+async fn work_trail_places(api: &HttpApi, base: &str, human: &UserId, place: ants_proto::Place) {
+    use ants_tui::trail::Job;
+    for (job, retired) in [
+        (
+            Job::Place(ants_tui::trails::map::PlaceCommand::Retire {
+                place: place.clone(),
+                why: Some("stored retirement".into()),
+            }),
+            true,
+        ),
+        (Job::Place(ants_tui::trails::map::PlaceCommand::Restore { place: place.clone() }), false),
+    ] {
+        command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(exec::Job::Trail(job), String::new()) },
+        )
+        .await
+        .unwrap();
+        let map: ants_proto::api::TrailMapPage = get(api, base, "trail-map").await.unwrap();
+        assert_eq!(map.retired.iter().any(|item| item.place == place), retired);
+    }
+    let job = Job::Place(ants_tui::trails::map::PlaceCommand::Restore { place });
+    assert!(
+        command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(exec::Job::Trail(job), String::new()) },
+        )
+        .await
+        .is_err()
+    );
+    let missing = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+    let job = Job::Stop(missing);
+    assert!(
+        command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(exec::Job::Trail(job), String::new()) }
+        )
+        .await
+        .is_err()
+    );
+}
+
+async fn work_milestone_commands(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    board: ants_proto::BoardPrefix,
+    task: ants_proto::TaskId,
+) {
+    use ants_tui::cmd::milestone::MilestoneCommand;
+    let job = exec::Job::Milestone(MilestoneCommand::Create {
+        name: "Release".into(),
+        board,
+        release_version: Some("1.0".into()),
+        owner: None,
+    });
+    let update = command(
+        api.clone(),
+        base.to_owned(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("missing milestone outcome")
+    };
+    let done = outcome.result.unwrap();
+    assert!(done.page.is_none(), "{done:?}");
+    let id = done.line.split_whitespace().nth(1).unwrap().to_owned();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{id}")).await.unwrap();
+    assert_eq!(snapshot.milestone.summary.name, "Release");
+    let milestone: ants_proto::MilestoneId = id.parse().unwrap();
+    for (job, blocker) in [
+        (
+            MilestoneCommand::ScopeAdd {
+                milestone: milestone.clone(),
+                tasks: vec![task.clone()],
+                blocker: true,
+                reason: None,
+            },
+            true,
+        ),
+        (
+            MilestoneCommand::Blocker {
+                milestone: milestone.clone(),
+                task: task.clone(),
+                unset: true,
+                reason: "stored change".into(),
+            },
+            false,
+        ),
+    ] {
+        command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(exec::Job::Milestone(job), String::new()) },
+        )
+        .await
+        .unwrap();
+        let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{id}")).await.unwrap();
+        let scoped = snapshot.boards.iter().flat_map(|board| &board.tasks).find(|row| row.id == task).unwrap();
+        assert_eq!(scoped.is_blocker, blocker);
+    }
+    let job = exec::Job::Milestone(MilestoneCommand::Activate {
+        milestone: milestone.clone(),
+        reason: Some("stored activation".into()),
+    });
+    command(
+        api.clone(),
+        base.to_owned(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{id}")).await.unwrap();
+    assert_eq!(snapshot.milestone.summary.phase, ants_proto::MilestonePhase::Active);
+    work_milestone_focus_and_refusal(api, base, human, &milestone).await;
+    Box::pin(work_milestone_writes(js, api, base, human, &milestone, &task)).await;
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{id}")).await.unwrap();
+    let mut host = HttpHost::new(api.clone(), base.to_owned(), human.clone());
+    host.watch(&[Wanted::new(Part::Views, Opening(1))]);
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("milestones").unwrap(),
+        kind: EntityKind::Milestone,
+        key: id,
+        rev: 1,
+        op: ChangeOp::Put,
+        body: Some(serde_json::to_value(snapshot).unwrap()),
+    }));
+    assert!(matches!(
+        host.ready.pop_front(),
+        Some(Update::Read { part: Part::Views, value: Read::Value(HostEvent::Viewed(_)), .. })
+    ));
+}
+
+async fn work_milestone_writes(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    milestone: &ants_proto::MilestoneId,
+    task: &ants_proto::TaskId,
+) {
+    use ants_tui::cmd::milestone::{CandidateCommand, ExceptionCommand, MilestoneCommand as C, TargetCommand};
+    let board: ants_proto::BoardPrefix = "extra".parse().unwrap();
+    work_milestone_board(api, base, human, &board).await;
+    let work: ants_proto::BoardPrefix = "work".parse().unwrap();
+    let commit = "a".repeat(40);
+    let tip_time = Utc::now();
+    let pr = "https://example.test/work/1";
+    Box::pin(work_milestone_removal(api, base, human, milestone, task, &work, pr)).await;
+    for command in [
+        C::Invite { milestone: milestone.clone(), board: board.clone() },
+        C::Decline { milestone: milestone.clone(), board: board.clone(), reason: Some("not yet".into()) },
+        C::Invite { milestone: milestone.clone(), board: board.clone() },
+        C::Accept {
+            milestone: milestone.clone(),
+            board: board.clone(),
+            release_version: None,
+            owner: None,
+            reason: None,
+        },
+        C::Leave {
+            milestone: milestone.clone(),
+            board: board.clone(),
+            reason: "leave".into(),
+            terms: Default::default(),
+        },
+        C::Target(TargetCommand::Set {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            repo: "https://example.test/work".into(),
+            branch: "main".into(),
+            tip: Some(commit.clone()),
+            tip_as_of: None,
+        }),
+        C::Target(TargetCommand::Tip {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            sha: "b".repeat(40),
+            as_of: Some(tip_time),
+        }),
+        C::AttestContainment(Box::new(ants_tui::cmd::milestone::AttestArgs {
+            milestone: milestone.clone(),
+            task: task.clone(),
+            pr: pr.into(),
+            landing_commit: "d".repeat(40),
+            candidate: None,
+            repo: Some("https://example.test/work".into()),
+            branch: Some("main".into()),
+            tip: Some("b".repeat(40)),
+            tip_as_of: Some(tip_time),
+            observed_at: None,
+            note: Some("stored containment".into()),
+        })),
+        C::Freeze { milestone: milestone.clone(), reason: "freeze".into() },
+        C::Exception(ExceptionCommand::Grant {
+            milestone: milestone.clone(),
+            task: task.clone(),
+            reason: "grant".into(),
+        }),
+        C::Exception(ExceptionCommand::Revoke {
+            milestone: milestone.clone(),
+            task: task.clone(),
+            reason: "revoke".into(),
+        }),
+        C::Candidate(CandidateCommand::Record {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            version: "1.0".into(),
+            commit: commit.clone(),
+        }),
+        C::Candidate(CandidateCommand::Verify {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            version: "1.0".into(),
+            commit: commit.clone(),
+            tasks: vec![task.clone()],
+            observed_at: None,
+            note: None,
+        }),
+        C::Candidate(CandidateCommand::SignOff {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            version: "1.0".into(),
+            commit: commit.clone(),
+            reason: None,
+        }),
+    ] {
+        let stage = command.name();
+        let done = work_job(api, base, human, exec::Job::Milestone(command))
+            .await
+            .unwrap_or_else(|e| panic!("{stage}: {e:#}"));
+        assert!(done.page.is_none(), "{stage}: {done:?}");
+        work_milestone_stage(js, api, base, milestone, task, &board, &stage).await;
+    }
+    work_milestone_complete(api, base, human, milestone, task, &work, &commit).await;
+}
+
+async fn work_milestone_board(api: &HttpApi, base: &str, human: &UserId, board: &ants_proto::BoardPrefix) {
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Board(ants_tui::cmd::board::BoardCommand::Create {
+            prefix: board.clone(),
+            title: "Extra".into(),
+            team: "dev".parse().unwrap(),
+            owner: None,
+            description: None,
+            reviews: vec![],
+            channel: None,
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn work_milestone_removal(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    milestone: &ants_proto::MilestoneId,
+    task: &ants_proto::TaskId,
+    work: &ants_proto::BoardPrefix,
+    pr: &str,
+) {
+    use ants_tui::cmd::milestone::MilestoneCommand as C;
+    let request = ants_proto::TaskRequest::new(
+        &ants_proto::Requester::Human(human.clone()),
+        ants_proto::TaskOp::Change {
+            task: task.clone(),
+            change: ants_proto::TaskChange::Linked {
+                link: ants_proto::Link::PullRequest { url: pr.into(), number: Some(1), merged: None },
+            },
+        },
+    );
+    assert!(matches!(
+        crate::remote::client(api, base, human).ask_task(&request).await.unwrap(),
+        Some(ants_proto::TaskOutcome::Applied { .. })
+    ));
+    let mut args = work_create_args(work, "Remove");
+    args.milestone = Some(milestone.clone());
+    let created = work_job(api, base, human, exec::Job::Task(ants_tui::cmd::task::TaskCommand::Create(Box::new(args))))
+        .await
+        .unwrap();
+    let removable: ants_proto::TaskId = created.line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let removed_pr = "https://example.test/work/2";
+    let request = ants_proto::TaskRequest::new(
+        &ants_proto::Requester::Human(human.clone()),
+        ants_proto::TaskOp::Change {
+            task: removable.clone(),
+            change: ants_proto::TaskChange::Linked {
+                link: ants_proto::Link::PullRequest { url: removed_pr.into(), number: Some(2), merged: None },
+            },
+        },
+    );
+    assert!(matches!(
+        crate::remote::client(api, base, human).ask_task(&request).await.unwrap(),
+        Some(ants_proto::TaskOutcome::Applied { .. })
+    ));
+    let preview = crate::remote::client(api, base, human)
+        .read_tasks(ants_proto::TaskReadOp::RemovalPreview {
+            milestone: milestone.clone(),
+            tasks: vec![removable.clone()],
+            request_exclusion: true,
+        })
+        .await
+        .unwrap();
+    let ants_proto::TaskReadOutcome::RemovalPreview(preview) = preview else {
+        panic!("missing removal preview");
+    };
+    let remove = C::Remove(Box::new(ants_tui::cmd::milestone::RemoveArgs {
+        milestone: milestone.clone(),
+        tasks: vec![removable.clone()],
+        preview: false,
+        reason: Some("remove".into()),
+        terms: ants_tui::cmd::milestone::RemovalArgs {
+            preview_digest: Some(preview.preview_digest),
+            request_exclusion: true,
+            ..Default::default()
+        },
+    }));
+    work_job(api, base, human, exec::Job::Milestone(remove)).await.unwrap();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{milestone}")).await.unwrap();
+    assert!(snapshot.boards.iter().flat_map(|b| &b.removal_records).any(|record| record.task == removable));
+    let resolve = C::ResolveDisarm(Box::new(ants_tui::cmd::milestone::ResolveDisarmArgs {
+        milestone: milestone.clone(),
+        task: removable.clone(),
+        pr: removed_pr.into(),
+        observed_head: None,
+        observed_at: None,
+        accept_risk: true,
+        reason: "stored risk".into(),
+        removal_seq: None,
+    }));
+    work_job(api, base, human, exec::Job::Milestone(resolve)).await.unwrap();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{milestone}")).await.unwrap();
+    let watched =
+        &snapshot.boards.iter().flat_map(|b| &b.removal_exposures).find(|e| e.task == removable).unwrap().watched_prs
+            [removed_pr];
+    assert!(
+        matches!(&watched.disarm, Some(ants_proto::DisarmStatus::Resolved { resolution: ants_proto::DisarmResolution::AcceptedRisk(risk) }) if risk.reason == "stored risk")
+    );
+    let resolve = C::ResolveLateMerge(Box::new(ants_tui::cmd::milestone::ResolveLateMergeArgs {
+        milestone: milestone.clone(),
+        task: removable,
+        pr: removed_pr.into(),
+        action: ants_proto::LateMergeAction::ScopeOnlyAck,
+        reason: "no late merge".into(),
+        follow_ups: vec![],
+        removal_seq: None,
+    }));
+    let error = work_job(api, base, human, exec::Job::Milestone(resolve)).await.unwrap_err();
+    assert!(error.to_string().contains("no late merge"), "{error:#}");
+}
+
+async fn work_milestone_stage(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    milestone: &ants_proto::MilestoneId,
+    task: &ants_proto::TaskId,
+    board: &ants_proto::BoardPrefix,
+    stage: &str,
+) {
+    let work = task.board();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{milestone}")).await.unwrap();
+    let state = &snapshot.milestone.summary;
+    match stage.split_whitespace().next().unwrap() {
+        "invite" => assert!(snapshot.boards.iter().any(|b| b.summary.board == *board)),
+        "decline" => {
+            assert!(snapshot.boards.iter().any(|b| b.summary.board == *board
+                && b.summary.participation == ants_proto::BoardParticipationState::Declined));
+        }
+        "accept" => {
+            assert!(snapshot.boards.iter().any(|b| b.summary.board == *board
+                && b.summary.participation == ants_proto::BoardParticipationState::Accepted));
+        }
+        "leave" => {
+            assert!(
+                snapshot.boards.iter().any(|b| b.summary.board == *board
+                    && b.summary.participation == ants_proto::BoardParticipationState::Left)
+            );
+        }
+        "target" => assert!(matches!(
+            snapshot.boards.iter().find(|b| b.summary.board == work).unwrap().summary.target,
+            ants_proto::EvidenceTarget::Branch { .. }
+        )),
+        "attest-containment" => {
+            let bucket = js.get_key_value(ants_proto::TASKS_BUCKET).await.unwrap();
+            let value = bucket.guarded_get(&milestone.key()).await.unwrap().unwrap();
+            let record: ants_proto::MilestoneRecord = serde_json::from_slice(&value).unwrap();
+            assert!(
+                record
+                    .milestone
+                    .attestations
+                    .iter()
+                    .any(|a| a.task == *task && a.note.as_deref() == Some("stored containment"))
+            );
+        }
+        "freeze" => assert_eq!(state.phase, ants_proto::MilestonePhase::FeatureFreeze),
+        "exception" => assert_eq!(
+            snapshot.boards.iter().flat_map(|b| &b.tasks).find(|t| t.id == *task).unwrap().freeze_exception.is_some(),
+            stage.starts_with("exception grant")
+        ),
+        "candidate" => {
+            assert!(snapshot.boards.iter().find(|b| b.summary.board == work).unwrap().summary.candidate.is_some());
+        }
+        _ => panic!("{stage}"),
+    }
+}
+
+async fn work_milestone_complete(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    milestone: &ants_proto::MilestoneId,
+    task: &ants_proto::TaskId,
+    work: &ants_proto::BoardPrefix,
+    commit: &str,
+) {
+    use ants_tui::cmd::milestone::{CandidateCommand, MilestoneCommand as C};
+    let carry = C::Carryover {
+        milestone: milestone.clone(),
+        tasks: vec![task.clone()],
+        to: None,
+        backlog: true,
+        reason: "carry".into(),
+        approvals: vec![work.clone()],
+        void_candidates: vec![(work.clone(), "1.0".into(), commit.into())],
+        void_reason: None,
+    };
+    work_job(api, base, human, exec::Job::Milestone(carry)).await.unwrap();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{milestone}")).await.unwrap();
+    assert!(!snapshot.boards.iter().flat_map(|b| &b.tasks).any(|row| row.id == *task));
+    let replacement = "c".repeat(40);
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Milestone(C::Candidate(CandidateCommand::Record {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            version: "1.1".into(),
+            commit: replacement.clone(),
+        })),
+    )
+    .await
+    .unwrap();
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Milestone(C::Candidate(CandidateCommand::Verify {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            version: "1.1".into(),
+            commit: replacement.clone(),
+            tasks: vec![],
+            observed_at: None,
+            note: None,
+        })),
+    )
+    .await
+    .unwrap();
+    work_job(
+        api,
+        base,
+        human,
+        exec::Job::Milestone(C::Candidate(CandidateCommand::SignOff {
+            milestone: milestone.clone(),
+            board: work.clone(),
+            version: "1.1".into(),
+            commit: replacement,
+            reason: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let complete = C::Complete { milestone: milestone.clone(), reason: None };
+    work_job(api, base, human, exec::Job::Milestone(complete)).await.unwrap();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{milestone}")).await.unwrap();
+    assert_eq!(snapshot.milestone.summary.phase, ants_proto::MilestonePhase::Complete);
+}
+
+async fn work_milestone_focus_and_refusal(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    milestone: &ants_proto::MilestoneId,
+) {
+    use ants_tui::cmd::milestone::MilestoneCommand;
+    let missing = "work-missing".parse().unwrap();
+    let refused = exec::Job::Milestone(MilestoneCommand::ScopeAdd {
+        milestone: milestone.clone(),
+        tasks: vec![missing],
+        blocker: false,
+        reason: None,
+    });
+    assert!(
+        command(
+            api.clone(),
+            base.to_owned(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(refused, String::new()) }
+        )
+        .await
+        .is_err()
+    );
+    let policy = exec::Job::Milestone(MilestoneCommand::Policy {
+        board: "work".parse().unwrap(),
+        spillover: false,
+        backlog: false,
+    });
+    command(
+        api.clone(),
+        base.to_owned(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(policy, String::new()) },
+    )
+    .await
+    .unwrap();
+    let clear = exec::Job::Milestone(MilestoneCommand::Focus {
+        board: "work".parse().unwrap(),
+        milestone: None,
+        none: true,
+        reason: "clear stored focus".into(),
+    });
+    command(
+        api.clone(),
+        base.to_owned(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(clear, String::new()) },
+    )
+    .await
+    .unwrap();
+    let focus = exec::Job::Milestone(MilestoneCommand::Focus {
+        board: "work".parse().unwrap(),
+        milestone: Some(milestone.clone()),
+        none: false,
+        reason: "stored focus".into(),
+    });
+    command(
+        api.clone(),
+        base.to_owned(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(focus, String::new()) },
+    )
+    .await
+    .unwrap();
+    let snapshot: ants_proto::MilestoneSnapshot = get(api, base, &format!("milestones/{milestone}")).await.unwrap();
+    assert!(
+        snapshot
+            .boards
+            .iter()
+            .find(|board| board.summary.board == "work".parse::<ants_proto::BoardPrefix>().unwrap())
+            .is_some_and(|board| board.summary.focus.status == ants_proto::FocusStatus::Focused
+                && !board.summary.focus.backlog
+                && !board.summary.focus.spillover)
+    );
+}
+
+async fn work_task_commands(
+    api: HttpApi,
+    base: String,
+    human: UserId,
+    board: ants_proto::BoardPrefix,
+) -> ants_proto::TaskId {
+    use ants_tui::cmd::task::TaskCommand;
+    let args = ants_tui::cmd::task::CreateArgs {
+        title: "Build".into(),
+        board: Some(board),
+        parent: None,
+        body: None,
+        acceptance: None,
+        kind: ants_proto::TaskKind::Task,
+        priority: 2,
+        area: None,
+        assign: None,
+        blocked_by: Vec::new(),
+        discovered_from: None,
+        related: Vec::new(),
+        defer_until: None,
+        no_trail: false,
+        recoverable: false,
+        milestone: None,
+    };
+    let job = exec::Job::Task(TaskCommand::Create(Box::new(args)));
+    let update = command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(update, Update::Outcome { result: Ok(_), .. }), "{update:?}");
+    let tasks: ants_proto::api::Page<ants_proto::Task> = get(&api, &base, "boards/work/tasks").await.unwrap();
+    assert_eq!(tasks.items.len(), 1);
+    assert_eq!(tasks.items[0].title, "Build");
+    let task = tasks.items[0].id.clone();
+    let job = exec::Job::Task(TaskCommand::Defer { id: task.clone(), until: Utc::now() + chrono::Duration::hours(1) });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(&api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert_eq!(stored.state, ants_proto::TaskState::Deferred);
+    let job = exec::Job::Task(TaskCommand::Undefer { id: task.clone() });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(&api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert_eq!(stored.state, ants_proto::TaskState::Open);
+    let job = exec::Job::Task(TaskCommand::Update(Box::new(ants_tui::cmd::task::UpdateArgs {
+        id: task.clone(),
+        title: Some("Updated build".into()),
+        body: Some("stored body".into()),
+        acceptance: None,
+        kind: None,
+        no_trail: false,
+        trail: false,
+        milestone: None,
+    })));
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(&api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert_eq!(stored.title, "Updated build");
+    assert_eq!(stored.body, "stored body");
+    Box::pin(work_task_links_and_close(&api, &base, &human, &task)).await;
+    task
+}
+
+async fn work_task_links_and_close(api: &HttpApi, base: &str, human: &UserId, task: &ants_proto::TaskId) {
+    use ants_tui::cmd::task::TaskCommand;
+    let (base, human) = (base.to_owned(), human.clone());
+    let url = "https://example.test/work";
+    let job = exec::Job::Task(TaskCommand::AddReference { id: task.clone(), label: "work".into(), url: url.into() });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert!(
+        matches!(&stored.links[..], [ants_proto::Link::Reference { label, url: stored }] if label == "work" && stored == url)
+    );
+    let job = exec::Job::Task(TaskCommand::RemoveReference { id: task.clone(), url: url.into() });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert!(stored.links.is_empty());
+    let job = exec::Job::Task(TaskCommand::Accept { id: task.clone() });
+    assert!(
+        command(
+            api.clone(),
+            base.clone(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) }
+        )
+        .await
+        .is_err()
+    );
+    let job = exec::Job::Task(TaskCommand::Close {
+        id: task.clone(),
+        reason: "stored close".into(),
+        failed: false,
+        verdict: None,
+        duplicate: ants_tui::cmd::task::DuplicateArgs::default(),
+    });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert_eq!(stored.state, ants_proto::TaskState::Done);
+    assert_eq!(stored.reason.as_deref(), Some("stored close"));
+    let job = exec::Job::Task(TaskCommand::Reopen { id: task.clone(), reason: Some("stored reopen".into()) });
+    command(
+        api.clone(),
+        base.clone(),
+        human.clone(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert_eq!(stored.state, ants_proto::TaskState::Open);
+    assert_eq!(stored.reason.as_deref(), Some("stored reopen"));
+    Box::pin(work_task_dependencies(api, &base, &human, task)).await;
+}
+
+async fn work_task_dependencies(api: &HttpApi, base: &str, human: &UserId, task: &ants_proto::TaskId) {
+    use ants_tui::cmd::task::TaskCommand;
+    let (base, human) = (base.to_owned(), human.clone());
+    let draft = ants_proto::TaskDraft::new("Dependency", 2);
+    let op = ants_proto::TaskOp::Create { board: "work".parse().unwrap(), parent: None, draft };
+    let req = ants_proto::TaskRequest::new(&ants_proto::Requester::Human(human.clone()), op);
+    let response: ants_proto::TaskReply = crate::remote::call(
+        api,
+        request("POST", path(&base, "tasks/requests"), Some(req.clone()), Some(&req.id.to_string())).unwrap(),
+    )
+    .await
+    .and_then(|value| serde_json::from_value(value).map_err(Into::into))
+    .unwrap();
+    let ants_proto::TaskOutcome::Applied { task: dependency, .. } = response.outcome else {
+        panic!("no dependency");
+    };
+    let send = |job| {
+        command(
+            api.clone(),
+            base.clone(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(exec::Job::Task(job), String::new()) },
+        )
+    };
+    send(TaskCommand::Assign {
+        id: task.clone(),
+        who: Some(ants_tui::tasks::Who::Is(ants_proto::Assignee::Human { human: human.clone() })),
+        no_assignee: false,
+        recoverable: false,
+    })
+    .await
+    .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert!(matches!(stored.assignee, Some(ants_proto::Assignee::Human { human: who }) if who == human));
+    send(TaskCommand::AddDependency { id: task.clone(), on: dependency.clone(), kind: ants_proto::DepKind::Blocks })
+        .await
+        .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert!(stored.deps.iter().any(|dep| dep.on == dependency));
+    send(TaskCommand::RemoveDependency { id: task.clone(), on: dependency.clone(), kind: ants_proto::DepKind::Blocks })
+        .await
+        .unwrap();
+    let stored: ants_proto::Task = get(api, &base, &format!("tasks/{task}")).await.unwrap();
+    assert!(!stored.deps.iter().any(|dep| dep.on == dependency));
+}
+
+#[tokio::test]
+async fn work_boards_retry_after_a_failed_read_and_preserve_pending_refreshes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let (url, _, server) = recording(move |line, _| {
+        if line.contains("/boards?") || line.contains("/boards ") {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return None;
+            }
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        if line.contains("/queue/alice") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        None
+    })
+    .await;
+    let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Boards, Opening(1))]);
+    let failed = host.jobs.next().await.unwrap();
+    assert!(matches!(failed, Update::Failed { part: Part::Boards, .. }), "{failed:?}");
+    work::completed(&mut host, &failed);
+    assert!(!host.board_in_flight);
+    host.board_read = Some(Instant::now() - Duration::from_secs(10));
+    work::poll(&mut host);
+    assert!(host.board_in_flight);
+    work::boards(&mut host, Opening(1));
+    assert!(host.board_pending);
+    let succeeded = host.jobs.next().await.unwrap();
+    assert!(matches!(succeeded, Update::Read { part: Part::Boards, .. }), "{succeeded:?}");
+    work::completed(&mut host, &succeeded);
+    assert!(host.board_in_flight);
+    assert!(!host.board_pending);
+    let pending = host.jobs.next().await.unwrap();
+    assert!(matches!(pending, Update::Read { part: Part::Boards, .. }), "{pending:?}");
+    work::completed(&mut host, &pending);
+    assert!(!host.board_in_flight);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[test]
+fn work_events_apply_board_and_task_deltas_to_the_model() {
+    let mut host =
+        HttpHost::new(HttpApi::new("http://127.0.0.1:1").unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Boards, Opening(1)), Wanted::new(Part::Views, Opening(1))]);
+    let board = ants_proto::Board {
+        prefix: "work".parse().unwrap(),
+        title: "Work".into(),
+        description: None,
+        team: "dev".parse().unwrap(),
+        owner: "alice".parse().unwrap(),
+        created_by: "alice".parse().unwrap(),
+        created_at: Utc::now(),
+        paused: None,
+        reviews: Vec::new(),
+        channel: None,
+    };
+    let mut model = ants_tui::model::Model::new(
+        live::State::new("alice".parse().unwrap(), Duration::from_secs(60)),
+        "service".into(),
+    );
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("boards").unwrap(),
+        kind: EntityKind::Board,
+        key: "work".into(),
+        rev: 1,
+        op: ChangeOp::Put,
+        body: Some(serde_json::to_value(&board).unwrap()),
+    }));
+    let Some(Update::Read { value: Read::Value(HostEvent::Read(read)), .. }) = host.ready.pop_front() else {
+        panic!("board event")
+    };
+    model.read(read, Utc::now());
+    assert!(model.data.boards.is_none());
+    model.read(ants_tui::reads::Read::Boards(ants_tui::board::Boards::default()), Utc::now());
+    assert_eq!(model.data.boards.as_ref().unwrap().boards[0].title, "Work");
+    let task = ants_proto::TaskDraft::new("Build", 2)
+        .task("work-t".parse().unwrap(), &"alice".parse().unwrap(), Utc::now())
+        .unwrap();
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("board:work").unwrap(),
+        kind: EntityKind::Task,
+        key: "work-t".into(),
+        rev: 2,
+        op: ChangeOp::Put,
+        body: Some(serde_json::to_value(&task).unwrap()),
+    }));
+    let Some(Update::Read { value: Read::Value(HostEvent::Read(read)), .. }) = host.ready.pop_front() else {
+        panic!("task event")
+    };
+    model.read(read, Utc::now());
+    assert!(model.data.boards.as_ref().unwrap().set.get(&task.id).is_some());
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("board:work").unwrap(),
+        kind: EntityKind::Task,
+        key: "work-t".into(),
+        rev: 3,
+        op: ChangeOp::Delete,
+        body: None,
+    }));
+    let Some(Update::Read { value: Read::Value(HostEvent::Read(read)), .. }) = host.ready.pop_front() else {
+        panic!("task deletion")
+    };
+    model.read(read, Utc::now());
+    assert!(model.data.boards.as_ref().unwrap().set.get(&task.id).is_none());
+    let due = ants_proto::TaskDue {
+        task: task.id,
+        holder: ants_proto::Assignee::Human { human: "alice".parse().unwrap() },
+        reason: ants_proto::DueReason::Ready,
+        priority: 2,
+        created_at: Utc::now(),
+        kind: ants_proto::TaskKind::Task,
+        area: None,
+        thread: None,
+        since: Utc::now(),
+        fence: None,
+        wait: None,
+        dispatch_rank: 3,
+        focus_seq: 0,
+    };
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("queue:alice").unwrap(),
+        kind: EntityKind::Queue,
+        key: due.key(),
+        rev: 4,
+        op: ChangeOp::Put,
+        body: Some(serde_json::to_value(&due).unwrap()),
+    }));
+    let Some(Update::Read { value: Read::Value(HostEvent::Read(read)), .. }) = host.ready.pop_front() else {
+        panic!("queue event")
+    };
+    model.read(read, Utc::now());
+    assert!(model.data.boards.as_ref().unwrap().queue.contains(&due));
+}
+
+#[test]
+fn work_trail_progress_refreshes_the_open_thread_and_ignores_invalid_board_values() {
+    let mut host =
+        HttpHost::new(HttpApi::new("http://127.0.0.1:1").unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Boards, Opening(1)), Wanted::new(Part::Views, Opening(1))]);
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("boards").unwrap(),
+        kind: EntityKind::Board,
+        key: "work".into(),
+        rev: 1,
+        op: ChangeOp::Put,
+        body: Some(serde_json::json!({"invalid": true})),
+    }));
+    assert!(matches!(
+        host.ready.pop_front(),
+        Some(Update::Read { value: Read::Value(HostEvent::Read(ants_tui::reads::Read::BoardsFailed(error))), .. })
+            if error.to_string().contains("invalid board work")
+    ));
+    let thread = ThreadId::generate();
+    host.steps = Some(ants_tui::steps::Shown { thread, ants: Vec::new(), heard: 0 });
+    let jobs = host.jobs.len();
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("trail-runs").unwrap(),
+        kind: EntityKind::TrailProgress,
+        key: "dev.run".into(),
+        rev: 2,
+        op: ChangeOp::Put,
+        body: Some(serde_json::json!({})),
+    }));
+    assert_eq!(host.jobs.len(), jobs + 1);
+    assert!(host.step_read.is_some());
+    host.event(Event::Change(ants_proto::api::Change {
+        scope: Scope::new("trail-runs").unwrap(),
+        kind: EntityKind::TrailProgress,
+        key: "dev.run".into(),
+        rev: 2,
+        op: ChangeOp::Put,
+        body: Some(serde_json::json!({})),
+    }));
+    assert_eq!(host.jobs.len(), jobs + 1);
+}
+
+#[tokio::test]
+async fn work_commands_keep_primary_reads_and_expose_unavailable_review_evidence() {
+    use ants_tui::cmd::{board::BoardCommand, task::TaskCommand};
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/review-blockers") {
+            return None;
+        }
+        if line.contains("/tasks/work-t/history") {
+            let task = ants_proto::TaskDraft::new("Build", 2)
+                .task("work-t".parse().unwrap(), &"alice".parse().unwrap(), Utc::now())
+                .unwrap();
+            return Some(serde_json::json!({"task": task, "last": 1, "items": [], "events": []}));
+        }
+        if line.contains("/tasks/work-t/why") {
+            return Some(serde_json::json!({"outcome": {"outcome": "denied", "denial": {"kind": "unknown_task", "task": "work-t"}}}));
+        }
+        if line.contains("/boards/work/tasks") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        if line.contains("/boards/work") {
+            return Some(serde_json::json!({
+                "prefix": "work", "title": "Work", "team": "dev", "owner": "alice", "created_by": "alice",
+                "created_at": "2026-12-01T00:00:00Z", "reviews": []
+            }));
+        }
+        if line.contains("/teams") {
+            return Some(serde_json::json!({"directory": {"teams": []}}));
+        }
+        if line.contains("/ants") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let human: UserId = "alice".parse().unwrap();
+    let id = "work-t".parse().unwrap();
+    let prefix = "work".parse().unwrap();
+    for (job, primary) in [
+        (exec::Job::Task(TaskCommand::Show { id, json: true }), "task"),
+        (exec::Job::Board(BoardCommand::Show { prefix, json: true, follow: false }), "prefix"),
+        (exec::Job::Board(BoardCommand::Blockers { prefix: None, json: true }), "reviews"),
+    ] {
+        let update = command(
+            api.clone(),
+            "colony".into(),
+            human.clone(),
+            None,
+            Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+        )
+        .await
+        .unwrap();
+        let Update::Outcome {
+            detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))),
+            ..
+        } = update
+        else {
+            panic!("missing command outcome");
+        };
+        let done = outcome.result.unwrap();
+        assert!(!done.warnings.is_empty(), "{primary}: {done:?}");
+        assert!(done.warnings.iter().any(|warning| warning.contains("review evidence unavailable")), "{done:?}");
+        let page = done.page.unwrap();
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert!(page.get(primary).is_some(), "{page}");
+        assert!(page["reviews"].is_null(), "{page}");
+        assert!(page["review_error"].is_string(), "{page}");
+        assert_eq!(page["unknown_detectors"][0]["kind"], "missing_review", "{page}");
+    }
+    assert!(received.try_recv().is_ok());
+    server.abort();
 }
 
 async fn real_service_answers_once(js: &async_nats::jetstream::Context, host: &mut HttpHost) {
@@ -1958,6 +3674,9 @@ async fn fixture(
         ants_proto::DEVICES_BUCKET,
         ants_proto::REACTIONS_BUCKET,
         ants_proto::TRAIL_RUNS_BUCKET,
+        ants_proto::TRAILS_BUCKET,
+        ants_proto::TRAIL_TIPS_BUCKET,
+        ants_proto::TRAIL_MAP_BUCKET,
         ants_proto::CHANNELS_BUCKET,
         ants_proto::ATTEMPTS_BUCKET,
         ants_proto::COLONY_BUCKET,
@@ -1968,6 +3687,7 @@ async fn fixture(
         ants_proto::MACHINES_BUCKET,
         ants_proto::BOARDS_BUCKET,
         ants_proto::TASKS_BUCKET,
+        ants_proto::TASK_QUEUE_BUCKET,
         ants_proto::PRESENCE_BUCKET,
     ] {
         js.create_key_value(async_nats::jetstream::kv::Config {
@@ -2017,14 +3737,23 @@ fn jwt_role(
     admin: bool,
     xkey: Option<&nkeys::XKey>,
 ) -> String {
+    jwt_principal(account, key, name, service, admin, xkey, ants_proto::Role::Human)
+}
+
+fn jwt_principal(
+    account: &nkeys::KeyPair,
+    key: &nkeys::KeyPair,
+    name: &str,
+    service: bool,
+    admin: bool,
+    xkey: Option<&nkeys::XKey>,
+    role: ants_proto::Role,
+) -> String {
     let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
     let now = u64::try_from(Utc::now().timestamp()).unwrap();
     let user = name.parse().unwrap();
-    let permissions = if service {
-        ants_proto::Permissions::for_server()
-    } else {
-        ants_proto::Permissions::for_user(&user, ants_proto::Role::Human)
-    };
+    let permissions =
+        if service { ants_proto::Permissions::for_server() } else { ants_proto::Permissions::for_user(&user, role) };
     let mut tags = if service {
         vec![ants_proto::SERVER_TAG.to_owned()]
     } else {
@@ -2040,4 +3769,512 @@ fn jwt_role(
     let payload = serde_json::json!({"iss":account.public_key(),"sub":key.public_key(),"name":name,"iat":now,"nats":{"type":"user","tags":tags,"version":2,"pub":{"allow":permissions.publish},"sub":{"allow":permissions.subscribe}}});
     let signed = format!("{header}.{}", data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes()));
     format!("{signed}.{}", data_encoding::BASE64URL_NOPAD.encode(&account.sign(signed.as_bytes()).unwrap()))
+}
+
+async fn work_done(api: &HttpApi, job: exec::Job) -> anyhow::Result<exec::Done> {
+    let update = command(
+        api.clone(),
+        "colony".into(),
+        "alice".parse().unwrap(),
+        None,
+        Request { id: Uuid::new_v4(), command: Command::Run(job, String::new()) },
+    )
+    .await?;
+    let Update::Outcome {
+        detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))), ..
+    } = update
+    else {
+        panic!("no work command outcome");
+    };
+    outcome.result
+}
+
+fn work_task(id: &str, deps: Vec<ants_proto::Dependency>, closed: bool) -> ants_proto::Task {
+    let mut draft = ants_proto::TaskDraft::new(format!("T {id}"), 2);
+    draft.deps = deps;
+    let mut task = draft.task(id.parse().unwrap(), &"alice".parse().unwrap(), Utc::now()).unwrap();
+    if closed {
+        task.state = ants_proto::TaskState::Done;
+    }
+    task
+}
+
+#[tokio::test]
+async fn work_readiness_includes_cross_board_blockers_and_renders_review_gaps() {
+    use ants_tui::cmd::{
+        board::BoardCommand,
+        task::{Filter, TaskCommand},
+    };
+    for closed in [false, true] {
+        let (url, _, server) = recording(move |line, _| {
+            if line.contains("/review-blockers") {
+                return Some(serde_json::json!({"request_id": Uuid::nil(), "by": "alice", "route": "person", "outcome": "review_blockers", "reviews": [{
+                        "task": "work-t", "pull_request": "https://example.com/pr/1", "head": null,
+                        "verified_nanos": 0, "status": "gap", "cause_code": "missing", "cause": "missing",
+                        "next_safe_action": "ask for review"
+                    }]}));
+            }
+            if line.contains("/boards/work/tasks") {
+                let dep = ants_proto::Dependency { kind: ants_proto::DepKind::Blocks, on: "base-x".parse().unwrap() };
+                return Some(serde_json::json!({"items": [work_task("work-t", vec![dep], false)], "next_cursor": null}));
+            }
+            if line.contains("/boards/base/tasks") {
+                return Some(serde_json::json!({"items": [work_task("base-x", vec![], closed)], "next_cursor": null}));
+            }
+            if line.contains("/tasks/work-t/history") {
+                let task = work_task("work-t", vec![], false);
+                return Some(serde_json::json!({"task": task, "last": 1, "items": [], "events": []}));
+            }
+            if line.contains("/tasks/work-t/why") {
+                return Some(serde_json::json!({"request_id": Uuid::nil(), "by": "alice", "route": "person", "outcome": "denied", "denial": "not_found", "what": "work-t"}));
+            }
+            if line.contains("/boards/work ") {
+                return Some(work_board("work"));
+            }
+            if line.contains("/boards ") || line.contains("/boards?") {
+                return Some(serde_json::json!({"items": [work_board("base"), work_board("work")], "next_cursor": null}));
+            }
+            if line.contains("/teams") { return Some(serde_json::json!({"directory": {"teams": []}})); }
+            if line.contains("/ants") { return Some(serde_json::json!({"items": [], "next_cursor": null})); }
+            None
+        }).await;
+        let api = HttpApi::new(&url).unwrap();
+        for board in [None, Some("work".parse().unwrap())] {
+            let done = work_done(
+                &api,
+                exec::Job::Task(TaskCommand::Ready { filter: Filter { board, ..Default::default() }, json: false }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(done.page.as_deref().is_some_and(|page| page.contains("work-t")), closed, "{done:?}");
+        }
+        let done = work_done(
+            &api,
+            exec::Job::Board(BoardCommand::Show { prefix: "work".parse().unwrap(), json: false, follow: false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            done.page.as_deref().is_some_and(|page| page.split("stalled:").next().unwrap().contains("work-t")),
+            closed,
+            "{done:?}"
+        );
+        for job in [
+            exec::Job::Task(TaskCommand::Show { id: "work-t".parse().unwrap(), json: false }),
+            exec::Job::Task(TaskCommand::Why { id: "work-t".parse().unwrap(), json: false }),
+        ] {
+            let done = work_done(&api, job).await.unwrap();
+            assert!(
+                done.page.as_deref().is_some_and(|page| page.contains("missing review") && page.contains("work-t")),
+                "{done:?}"
+            );
+        }
+        server.abort();
+    }
+}
+
+fn work_board(prefix: &str) -> serde_json::Value {
+    serde_json::json!({"prefix": prefix, "title": prefix, "team": "dev", "owner": "alice", "created_by": "alice",
+        "created_at": "2026-12-01T00:00:00Z", "reviews": []})
+}
+
+#[tokio::test]
+async fn work_scope_failure_preserves_created_or_changed_task() {
+    use ants_tui::cmd::task::{CreateArgs, TaskCommand, UpdateArgs};
+    let (url, _, server) = recording(|line, body| {
+        if !line.contains("/tasks/requests") {
+            return None;
+        }
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let outcome = if request["op"]["kind"] == "milestone" {
+            serde_json::json!({"outcome": "milestone_changed", "milestone": "ms-abc"})
+        } else {
+            serde_json::json!({"outcome": "applied", "task": "work-t", "last": 1})
+        };
+        Some(serde_json::json!({"request_id": request["id"], "by": request["by"], "outcome": outcome}))
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let args = CreateArgs {
+        title: "Build".into(),
+        board: Some("work".parse().unwrap()),
+        parent: None,
+        body: None,
+        acceptance: None,
+        kind: ants_proto::TaskKind::Task,
+        priority: 2,
+        area: None,
+        assign: None,
+        blocked_by: vec![],
+        discovered_from: None,
+        related: vec![],
+        defer_until: None,
+        no_trail: false,
+        recoverable: false,
+        milestone: Some("ms-abc".parse().unwrap()),
+    };
+    let mut update = UpdateArgs {
+        id: "work-t".parse().unwrap(),
+        title: Some("Updated".into()),
+        body: None,
+        acceptance: None,
+        kind: None,
+        no_trail: false,
+        trail: false,
+        milestone: Some("ms-abc".parse().unwrap()),
+    };
+    for job in [TaskCommand::Create(Box::new(args)), TaskCommand::Update(Box::new(update.clone()))] {
+        let error = work_done(&api, exec::Job::Task(job)).await.unwrap_err();
+        assert!(error.to_string().contains("work-t"), "{error:#}");
+        assert!(error.to_string().contains("milestone ms-abc"), "{error:#}");
+    }
+    update.title = None;
+    let error = work_done(&api, exec::Job::Task(TaskCommand::Update(Box::new(update)))).await.unwrap_err();
+    assert!(error.to_string().contains("milestone ms-abc"), "{error:#}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_supply_input_changed_is_a_failure_not_a_success() {
+    use ants_tui::cmd::task::TaskCommand;
+    let (url, _, server) = recording(|line, body| {
+        if line.contains("/tasks/work-t/history") {
+            let mut task = work_task("work-t", vec![], false);
+            task.state = ants_proto::TaskState::Waiting;
+            task.attempt = Some(ants_proto::Attempt {
+                fence: 7, ant: "dev".parse().unwrap(), thread: ThreadId::generate(), machine: "mac".parse().unwrap(),
+                started_at: Utc::now(), branch: None, ended: None, trails: Default::default(), trail_runs: Vec::new(), no_trail: None,
+            });
+            task.wait = Some(ants_proto::Wait {
+                kind: ants_proto::WaitKind::Input, on: Some("alice".into()), deadline: Utc::now() + chrono::Duration::hours(1),
+                review_target: None, standing: Vec::new(), gaps: Vec::new(), fence: 7, set_at: Utc::now(),
+                revision: Some(8), fired: None,
+            });
+            return Some(serde_json::json!({"task": task, "last": 8, "items": [], "events": []}));
+        }
+        if !line.contains("/tasks/requests") { return None; }
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        Some(serde_json::json!({"request_id": request["id"], "by": request["by"], "outcome": {"outcome": "changed", "task": "work-t"}}))
+    }).await;
+    let api = HttpApi::new(&url).unwrap();
+    let job = TaskCommand::SupplyInput { id: "work-t".parse().unwrap(), input: "path".into(), wait_revision: None };
+    let error = work_done(&api, exec::Job::Task(job)).await.unwrap_err();
+    assert!(error.to_string().contains("task work-t changed; read it again"), "{error:#}");
+    server.abort();
+}
+
+fn work_public_question_task(thread: &ThreadId) -> ants_proto::Task {
+    let mut task = work_task("work-t", vec![], false);
+    task.state = ants_proto::TaskState::Active;
+    task.attempt = Some(ants_proto::Attempt {
+        fence: 1,
+        ant: "dev".parse().unwrap(),
+        thread: thread.clone(),
+        machine: "machine".parse().unwrap(),
+        started_at: Utc::now(),
+        branch: None,
+        ended: None,
+        trails: ants_proto::AttemptTrails::Required,
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    task
+}
+
+#[tokio::test]
+async fn work_reads_public_board_questions_and_ranked_tips() {
+    use ants_tui::{
+        cmd::{board::BoardCommand, task::TaskCommand},
+        trail::Job,
+    };
+    let thread = ThreadId::generate();
+    let question = ants_proto::OpenQuestion {
+        id: Uuid::new_v4(),
+        seq: 1,
+        at: Utc::now(),
+        thread: thread.clone(),
+        from: "dev".parse().unwrap(),
+        to: "bob".parse().unwrap(),
+        questions: ants_proto::Questions {
+            questions: vec![ants_proto::Question::new("ship?", &["yes".into(), "no".into()], false).unwrap()],
+        },
+    };
+    let (url, mut received, server) = recording(move |line, _| {
+        if line.contains("/boards/work/questions") {
+            return Some(serde_json::json!({"items": [question], "next_cursor": null}));
+        }
+        if line.contains("/tasks/work-t/history") {
+            let mut task = work_task("work-t", vec![], false);
+            task.threads = vec![ants_proto::TaskThread {
+                assignee: ants_proto::Assignee::Human { human: "bob".parse().unwrap() },
+                thread: thread.clone(),
+                channel: None,
+            }];
+            return Some(serde_json::json!({"task": task, "last": 1, "items": [], "events": []}));
+        }
+        if line.contains("/boards/work/tasks") {
+            return Some(serde_json::json!({"items": [work_public_question_task(&thread)], "next_cursor": null}));
+        }
+        if line.contains("/boards/work ") {
+            return Some(work_board("work"));
+        }
+        if line.contains("/boards ") || line.contains("/boards?") {
+            return Some(serde_json::json!({"items": [work_board("work")], "next_cursor": null}));
+        }
+        if line.contains("/review-blockers") {
+            return Some(serde_json::json!({"request_id": Uuid::nil(), "by": "alice", "route": "person", "outcome": "review_blockers", "reviews": []}));
+        }
+        if line.contains("/trails/demo/tips") {
+            return Some(serde_json::json!({"items": [{
+                "trail": "demo", "id": "abcdefgh", "writer": "dev", "text": "try this",
+                "tip_key": "review", "run": Uuid::nil(), "script": "old", "written_at": Utc::now(),
+                "status": "retired", "live": false, "older_script": true, "score": 1.0,
+                "last_used": Utc::now(), "helpful": 2, "stale": 1, "wrong": 3, "votes": []
+            }], "next_cursor": null}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Task(TaskCommand::Show { id: "work-t".parse().unwrap(), json: false }))
+        .await
+        .unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("ship?") && page.contains("bob")), "{done:?}");
+    assert!(!done.warnings.iter().any(|warning| warning.contains("open questions")), "{done:?}");
+    let done = work_done(
+        &api,
+        exec::Job::Board(BoardCommand::Show { prefix: "work".parse().unwrap(), json: false, follow: false }),
+    )
+    .await
+    .unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("asks a human, unanswered")), "{done:?}");
+    assert!(!done.warnings.iter().any(|warning| warning.contains("open questions")), "{done:?}");
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Tips(ants_tui::trails::TipsArgs {
+            name: "demo".parse().unwrap(),
+            key: Some("review".into()),
+            all: true,
+            retire: None,
+            writer: None,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(done.warnings.is_empty(), "{done:?}");
+    assert!(
+        done.page.as_deref().is_some_and(|page| page.contains("+2 ~1 !3")
+            && page.contains("older script")
+            && page.contains("try this")),
+        "{done:?}"
+    );
+    let mut calls = Vec::new();
+    while let Ok((line, _)) = received.try_recv() {
+        calls.push(line);
+    }
+    assert!(calls.iter().any(|line| line.contains("/boards/work/questions")), "{calls:?}");
+    assert!(calls.iter().any(|line| line.contains("/trails/demo/tips?key=review&all=true")), "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_reports_open_trail_wiring_and_live_only_empty_tips() {
+    use ants_tui::{trail::Job, trails::TipsArgs};
+    let (url, _, server) = recording(|line, _| {
+        if line.contains("/trail-runs/") {
+            return Some(serde_json::to_value(work_run(1)).unwrap());
+        }
+        if line.contains("/trail-map") {
+            return Some(serde_json::json!({"items": [], "edges": [], "retired": []}));
+        }
+        if line.contains("/trails/demo/tips") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Tips(TipsArgs {
+            name: "demo".parse().unwrap(),
+            key: None,
+            all: false,
+            retire: None,
+            writer: None,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("no live tips on trail demo")), "{done:?}");
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Tips(TipsArgs {
+            name: "demo".parse().unwrap(),
+            key: Some("review".into()),
+            all: false,
+            retire: None,
+            writer: None,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        done.page.as_deref().is_some_and(|page| page.contains("no live tips under key review on trail demo")),
+        "{done:?}"
+    );
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    assert!(done.warnings.iter().any(|w| w.contains("ants-jbg.18.9") && w.contains("chat does not read")), "{done:?}");
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs { place: None, outcome: None })))
+            .await
+            .unwrap();
+    assert!(done.warnings.iter().any(|w| w.contains("ants-jbg.18.9") && w.contains("chat does not read")), "{done:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_writes_are_lines_without_a_pager_and_name_unavailable_evidence() {
+    use ants_tui::cmd::task::{Filter, TaskCommand};
+    let (url, _, server) = recording(|line, body| {
+        if line.contains("/tasks/requests") {
+            let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+            return Some(serde_json::json!({"request_id": request["id"], "by": request["by"], "outcome": {"outcome": "applied", "task": "work-t", "last": 5}}));
+        }
+        if line.contains("/tasks/work-t/history") {
+            return Some(serde_json::json!({"task": work_task("work-t", vec![], false), "last": 5, "items": [], "events": []}));
+        }
+        if line.contains("/review-blockers") {
+            return Some(serde_json::json!({"request_id": Uuid::nil(), "by": "alice", "route": "person", "outcome": "review_blockers", "reviews": []}));
+        }
+        if line.contains("/boards/work/tasks") {
+            return Some(serde_json::json!({"items": [work_task("work-t", vec![], false)], "next_cursor": null}));
+        }
+        if line.contains("/boards ") || line.contains("/boards?") {
+            return Some(serde_json::json!({"items": [work_board("work")], "next_cursor": null}));
+        }
+        None
+    }).await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Task(TaskCommand::Undefer { id: "work-t".parse().unwrap() })).await.unwrap();
+    assert_eq!(done.line, "work-t [open] P2 unassigned: T work-t");
+    assert!(done.page.is_none(), "{done:?}");
+    for job in [
+        TaskCommand::Show { id: "work-t".parse().unwrap(), json: false },
+        TaskCommand::List { filter: Filter::default(), all: false, state: None, json: false },
+    ] {
+        let show = matches!(&job, TaskCommand::Show { .. });
+        let done = work_done(&api, exec::Job::Task(job)).await.unwrap();
+        if show {
+            assert!(done.warnings.iter().any(|w| w.contains("open questions unavailable")), "{done:?}");
+        }
+        assert!(done.warnings.iter().any(|w| w.contains("colony") || w.contains("resume")), "{done:?}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_trail_ratings_are_paged_once_per_trail_and_shown_in_the_table() {
+    use ants_tui::trail::Job;
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/trail-runs ") || line.contains("/trail-runs?") {
+            return Some(serde_json::json!({"items": [work_run(1), work_run(2), work_run(3)], "next_cursor": null}));
+        }
+        if line.contains("/trails/work-trail/ratings") {
+            let run = if line.contains("cursor") { 3 } else { 1 };
+            let rating = ants_proto::TrailRating {
+                trail: "work-trail".parse().unwrap(),
+                conductor: "dev".parse().unwrap(),
+                run: work_run(run).run,
+                outcome: ants_proto::RatingOutcome::Worked,
+                task: "work".into(),
+                why: "stored".into(),
+                script: "a".repeat(64),
+                untrusted: false,
+                at: Utc::now(),
+            };
+            return Some(
+                serde_json::json!({"items": [rating], "next_cursor": if run == 1 { Some("older+/") } else { None }}),
+            );
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Trail(Job::Runs)).await.unwrap();
+    let page = done.page.unwrap();
+    assert!(page.lines().next().unwrap().contains("RATED"), "{page}");
+    for line in page.lines().skip(1) {
+        assert_eq!(line.contains("worked"), !line.contains(&work_run(2).run.to_string()), "{page}");
+    }
+    let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    let ratings = requests.iter().filter(|(line, _)| line.contains("/ratings")).collect::<Vec<_>>();
+    assert_eq!(ratings.len(), 2, "{ratings:?}");
+    assert!(ratings[1].0.contains("older%2B%2F"), "{ratings:?}");
+    server.abort();
+}
+
+fn work_run(n: u8) -> ants_proto::TrailRun {
+    ants_proto::TrailRun {
+        run: Uuid::from_u128(n.into()).to_string().parse().unwrap(),
+        conductor: "dev".parse().unwrap(),
+        route: vec![ants_proto::TrailLeg {
+            trail: Some("work-trail".parse().unwrap()),
+            local: false,
+            at: None,
+            phases: vec![],
+            script: String::new(),
+            args: serde_json::Value::Null,
+            first_call: 0,
+            started_at: Utc::now(),
+            steps: 0,
+            via: ants_proto::LegVia::default(),
+            outcome: None,
+        }],
+        returns: vec![],
+        detours: vec![],
+        navigation: None,
+        goal: None,
+        explored: 0,
+        owner: Some("owner".parse().unwrap()),
+        thread: ThreadId::generate(),
+        parent: None,
+        spends_from: None,
+        grants: vec![],
+        origin: ants_proto::provider::Origin {
+            by: ants_proto::provider::Starter::Human { user: "alice".parse().unwrap() },
+            channel: None,
+        },
+        work_branch: None,
+        limits: ants_proto::TrailLimits::default(),
+        state: ants_proto::RunState::Running,
+        phase: None,
+        steps: 0,
+        turns: 0,
+        started_at: Utc::now(),
+        updated_at: Utc::now(),
+        ended_at: None,
+        stopped_at: None,
+    }
+}
+
+#[test]
+fn work_trail_snapshot_burst_queues_only_one_refresh() {
+    let mut host =
+        HttpHost::new(HttpApi::new("http://127.0.0.1:1").unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Boards, Opening(1)), Wanted::new(Part::Views, Opening(1))]);
+    host.steps = Some(ants_tui::steps::Shown { thread: ThreadId::generate(), ants: Vec::new(), heard: 0 });
+    let before = host.jobs.len();
+    for n in 0..300 {
+        host.event(Event::Change(ants_proto::api::Change {
+            scope: Scope::new("trail-runs").unwrap(),
+            kind: EntityKind::TrailProgress,
+            key: format!("run{n}.end"),
+            rev: n + 1,
+            op: ChangeOp::Put,
+            body: Some(serde_json::json!({})),
+        }));
+    }
+    assert!(host.jobs.len() <= before + 1, "queued {} reads", host.jobs.len() - before);
 }

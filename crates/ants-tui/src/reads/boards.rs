@@ -2,7 +2,7 @@
 use crate::board::Boards;
 use ants_proto::{Board, BoardPrefix, Task, TaskDue, TaskId};
 /// Changed task, board and queue keys. A key with no value was deleted or cannot be read as its own entry.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct BoardChanges {
     pub tasks: Vec<(String, Option<Task>)>,
     pub boards: Vec<(String, Option<Board>)>,

@@ -22,6 +22,8 @@ use serde::de::DeserializeOwned;
 use crate::http::HttpApi;
 use crate::remote::{path, request};
 
+mod work;
+
 const POLL: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -63,6 +65,17 @@ pub(super) struct HttpHost {
     mcp: Option<(UserId, u32)>,
     mcp_sign: Option<(UserId, u32)>,
     settings: Option<UserId>,
+    board_read: Option<Instant>,
+    board_in_flight: bool,
+    board_pending: bool,
+    milestones: Option<ants_tui::milestones::io::Wanted>,
+    milestone_read: Option<Instant>,
+    milestone_in_flight: bool,
+    milestone_pending: bool,
+    steps: Option<ants_tui::steps::Shown>,
+    step_read: Option<Instant>,
+    step_in_flight: bool,
+    step_pending: bool,
     revoked: HashSet<Part>,
     snapshot_sets: HashMap<(String, EntityKind), HashSet<String>>,
     resynced: HashSet<String>,
@@ -105,6 +118,17 @@ impl HttpHost {
             mcp: None,
             mcp_sign: None,
             settings: None,
+            board_read: None,
+            board_in_flight: false,
+            board_pending: false,
+            milestones: None,
+            milestone_read: None,
+            milestone_in_flight: false,
+            milestone_pending: false,
+            steps: None,
+            step_read: None,
+            step_in_flight: false,
+            step_pending: false,
             revoked: HashSet::new(),
             backoff: RETRY,
             snapshot_sets: HashMap::new(),
@@ -134,11 +158,14 @@ impl HttpHost {
             format!("thread-states:{}", self.human),
             format!("inbox:{}", self.human),
             format!("read-marks:{}", self.human),
+            format!("queue:{}", self.human),
         ];
         for item in wanted {
             match &item.part {
                 Part::Thread(thread) => names.push(format!("thread:{thread}")),
                 Part::Channel(channel) => names.push(format!("channel:{channel}")),
+                Part::Board(board) => names.push(format!("board:{board}")),
+                Part::Milestone(milestone) => names.push(format!("milestone:{milestone}")),
                 Part::Reactions(_) if !names.iter().any(|name| name == "reactions") => names.push("reactions".into()),
                 Part::Views => {
                     if let Some(ant) = item.views.as_ref().and_then(|views| views.ant.as_ref()) {
@@ -170,6 +197,12 @@ impl HttpHost {
         }
         if scope == "boards" {
             return Some(Part::Boards);
+        }
+        if let Some(prefix) = scope.strip_prefix("board:") {
+            return prefix.parse().ok().map(Part::Board);
+        }
+        if let Some(id) = scope.strip_prefix("milestone:") {
+            return id.parse().ok().map(Part::Milestone);
         }
         if let Some(id) = scope.strip_prefix("thread:") {
             return id.parse().ok().map(Part::Thread);
@@ -584,7 +617,7 @@ impl HttpHost {
         }
         self.revisions.insert(id, rev);
         let Some(body) = body else {
-            self.deleted(kind, key);
+            self.deleted(scope, kind, key);
             return;
         };
         match kind {
@@ -649,6 +682,10 @@ impl HttpHost {
                     self.spawn(Part::Reactions(message), opening, format!("reactions?message={message}"));
                 }
             }
+            EntityKind::Board => work::board(self, key, body),
+            EntityKind::Task | EntityKind::Queue => work::entry(self, scope, kind, key, body),
+            EntityKind::Milestone => work::milestone(self, key, body),
+            EntityKind::TrailRun | EntityKind::TrailProgress => work::trail(self),
             _ => {}
         }
     }
@@ -703,10 +740,14 @@ impl HttpHost {
         }
     }
 
-    fn deleted(&mut self, kind: EntityKind, key: String) {
+    fn deleted(&mut self, scope: &str, kind: EntityKind, key: String) {
         match kind {
             EntityKind::Ant => self.colony.retain(|entry| entry.ant.as_str() != key),
             EntityKind::Channel => self.channels.retain(|entry| entry.channel.as_str() != key),
+            EntityKind::Board => work::board(self, key, serde_json::Value::Null),
+            EntityKind::Task | EntityKind::Queue => work::entry(self, scope, kind, key, serde_json::Value::Null),
+            EntityKind::Milestone => work::milestone(self, key, serde_json::Value::Null),
+            EntityKind::TrailRun | EntityKind::TrailProgress => work::trail(self),
             EntityKind::Human => {
                 if let Some(humans) = &mut self.humans
                     && let Ok(human) = key.parse()
@@ -1082,6 +1123,12 @@ impl HttpHost {
                 ),
                 Part::Home => self.spawn(Part::Home, wanted.opening, format!("home/{}", self.human)),
                 Part::Inbox => self.markers(wanted.opening),
+                Part::Boards => work::boards(self, wanted.opening),
+                Part::Milestone(_) => {
+                    if let Some(opening) = self.opening.get(&Part::Views).copied() {
+                        work::milestones(self, opening);
+                    }
+                }
                 Part::Views => {
                     self.directory_reads(wanted.opening);
                     if !self.cards.is_empty() {
@@ -1092,6 +1139,56 @@ impl HttpHost {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn watch_views(&mut self, views: &ants_tui::host::Views, opening: Opening, old: Option<&Wanted>) {
+        if old.is_none() || self.cards != views.cards {
+            self.cards.clone_from(&views.cards);
+            self.cards(opening, views.cards.clone());
+        }
+        if let Some(ant) = &views.ant
+            && (self.ant.as_ref() != Some(ant) || old.is_none_or(|old| old.opening != opening))
+        {
+            self.ant = Some(ant.clone());
+            self.ant_next = Some(Instant::now() + Duration::from_secs(10));
+            self.ant(opening, ant.clone());
+        } else if views.ant.is_none() {
+            self.ant = None;
+            self.ant_next = None;
+        }
+        if let Some((ant, asked)) = &views.memories
+            && self.memories.as_ref() != Some(&(ant.clone(), *asked))
+        {
+            self.memories = Some((ant.clone(), *asked));
+            self.memories(ant.clone(), *asked, opening);
+        }
+        if let Some(mcp) = &views.mcp {
+            if self.mcp.as_ref() != Some(&(mcp.ant.clone(), mcp.asked)) {
+                self.mcp = Some((mcp.ant.clone(), mcp.asked));
+                self.mcp(mcp.ant.clone(), mcp.asked, opening);
+            }
+            if let Some((sign, server, callback)) = &mcp.sign
+                && self.mcp_sign.as_ref() != Some(&(mcp.ant.clone(), *sign))
+            {
+                self.mcp_sign = Some((mcp.ant.clone(), *sign));
+                self.mcp_sign(mcp.ant.clone(), *sign, server.clone(), callback.clone(), opening);
+            }
+        }
+        if let Some((ant, read)) = &views.settings {
+            if *read && self.settings.as_ref() != Some(ant) {
+                self.settings = Some(ant.clone());
+                self.ready.push_back(viewed(
+                    Part::Views,
+                    opening,
+                    ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(
+                        ant.clone(),
+                        Err("reading ant settings has no HTTP operation yet; tracked in ants-jbg.18.6".into()),
+                    )),
+                ));
+            } else if !read && self.settings.as_ref() == Some(ant) {
+                self.settings = None;
             }
         }
     }
@@ -1122,56 +1219,24 @@ impl Host for HttpHost {
             if item.part == Part::Views
                 && let Some(views) = &item.views
             {
-                if old.is_none() || self.cards != views.cards {
-                    self.cards.clone_from(&views.cards);
-                    self.cards(item.opening, views.cards.clone());
-                }
-                if let Some(ant) = &views.ant
-                    && (self.ant.as_ref() != Some(ant) || old.as_ref().is_none_or(|old| old.opening != item.opening))
-                {
-                    self.ant = Some(ant.clone());
-                    self.ant_next = Some(Instant::now() + Duration::from_secs(10));
-                    self.ant(item.opening, ant.clone());
-                } else if views.ant.is_none() {
-                    self.ant = None;
-                    self.ant_next = None;
-                }
-                if let Some((ant, asked)) = &views.memories
-                    && self.memories.as_ref() != Some(&(ant.clone(), *asked))
-                {
-                    self.memories = Some((ant.clone(), *asked));
-                    self.memories(ant.clone(), *asked, item.opening);
-                }
-                if let Some(mcp) = &views.mcp {
-                    if self.mcp.as_ref() != Some(&(mcp.ant.clone(), mcp.asked)) {
-                        self.mcp = Some((mcp.ant.clone(), mcp.asked));
-                        self.mcp(mcp.ant.clone(), mcp.asked, item.opening);
-                    }
-                    if let Some((sign, server, callback)) = &mcp.sign
-                        && self.mcp_sign.as_ref() != Some(&(mcp.ant.clone(), *sign))
-                    {
-                        self.mcp_sign = Some((mcp.ant.clone(), *sign));
-                        self.mcp_sign(mcp.ant.clone(), *sign, server.clone(), callback.clone(), item.opening);
-                    }
-                }
-                if let Some((ant, read)) = &views.settings {
-                    if *read && self.settings.as_ref() != Some(ant) {
-                        self.settings = Some(ant.clone());
-                        self.ready.push_back(viewed(
-                            Part::Views,
-                            item.opening,
-                            ants_tui::watched::ViewEvent::Settings(ants_tui::settings::Event::Read(
-                                ant.clone(),
-                                Err("reading ant settings has no HTTP operation yet; tracked in ants-jbg.18.6".into()),
-                            )),
-                        ));
-                    } else if !read && self.settings.as_ref() == Some(ant) {
-                        self.settings = None;
-                    }
-                }
+                self.watch_views(views, item.opening, old.as_ref());
             }
             if old.as_ref() == Some(item) {
                 continue;
+            }
+            if item.part == Part::Views
+                && let Some(views) = &item.views
+            {
+                if self.milestones.as_ref() != Some(&views.milestones) {
+                    self.milestones = Some(views.milestones.clone());
+                    work::milestones(self, item.opening);
+                }
+                if self.steps.as_ref() != views.steps.as_ref() {
+                    self.steps = views.steps.clone();
+                    if self.steps.is_some() {
+                        work::steps(self, item.opening);
+                    }
+                }
             }
             if old.map(|old| old.opening) != Some(item.opening) {
                 match &item.part {
@@ -1187,6 +1252,8 @@ impl Host for HttpHost {
                     Part::Home => self.spawn(item.part.clone(), item.opening, format!("home/{}", self.human)),
                     Part::Inbox => self.markers(item.opening),
                     Part::Views => self.directory_reads(item.opening),
+                    Part::Boards => work::boards(self, item.opening),
+                    Part::Board(_) | Part::Milestone(_) => {}
                     _ => {}
                 }
             }
@@ -1215,6 +1282,15 @@ impl Host for HttpHost {
         {
             self.directory_reads(wanted.opening);
         }
+        if let Command::RefreshPart(part) = &request.command
+            && let Some(opening) = self.opening.get(part).copied()
+        {
+            match part {
+                Part::Boards => work::boards(self, opening),
+                Part::Views => work::milestones(self, opening),
+                _ => {}
+            }
+        }
         if let Command::Open(thread) = &request.command
             && !self.watched.contains_key(&Part::Thread(thread.clone()))
         {
@@ -1236,6 +1312,7 @@ impl Host for HttpHost {
                 self.ant_next = Some(Instant::now() + Duration::from_secs(10));
                 self.ant(opening, ant);
             }
+            work::poll(self);
             if let Some(update) = self.ready.pop_front() {
                 return update;
             }
@@ -1253,7 +1330,7 @@ impl Host for HttpHost {
                         if let Some(error) = error { self.ready.push_back(Update::Read { part: Part::Feed, opening: self.opening(&Part::Feed), value: Read::Value(HostEvent::Log(format!("opening chat event: {error:#}"))) }); }
                         if let Some(update) = self.event(event) { return update; }
                     }
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
                 }
             } else if let Some(pending) = &mut self.connecting {
                 tokio::select! {
@@ -1272,7 +1349,7 @@ impl Host for HttpHost {
                             }
                         }
                     }
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
                 }
             } else if let Some(events) = &mut self.events {
                 tokio::select! {
@@ -1294,13 +1371,13 @@ impl Host for HttpHost {
                         }
                         Err(error) => self.disconnected_after(Some(&error)),
                     },
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
                 }
             } else {
                 let wait = self.retry.map_or(RETRY, |retry| retry.saturating_duration_since(Instant::now()));
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
-                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { return update; },
+                    update = self.jobs.next(), if !self.jobs.is_empty() => if let Some(update) = update { work::completed(self, &update); return update; },
                 }
             }
         }
@@ -1492,6 +1569,9 @@ async fn run_job(
                 get(&api, &base, &format!("thread-states/{human}/reminders")).await?;
             reminders_page(&mut done, reminders);
         }
+        job @ (exec::Job::Task(_) | exec::Job::Board(_) | exec::Job::Milestone(_) | exec::Job::Trail(_)) => {
+            done = work::command(&api, &base, &human, id, job).await?;
+        }
         job @ (exec::Job::Title { .. }
         | exec::Job::React { .. }
         | exec::Job::Cancel { .. }
@@ -1533,6 +1613,9 @@ async fn run_job(
     let mut refresh = Vec::new();
     if done.channel.is_some() || done.teams {
         refresh.push(Part::Views);
+    }
+    if done.boards {
+        refresh.push(Part::Boards);
     }
     let detail = Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(
         id,
@@ -2353,10 +2436,6 @@ fn move_open(machine: &ants_proto::Machine, state: ants_proto::OrderState) -> St
 
 fn unsupported_job(job: &exec::Job) -> String {
     let (name, task) = match job {
-        exec::Job::Task(_) => ("task", "ants-jbg.18.5"),
-        exec::Job::Board(_) => ("board", "ants-jbg.18.5"),
-        exec::Job::Milestone(_) => ("milestone", "ants-jbg.18.5"),
-        exec::Job::Trail(_) => ("trail", "ants-jbg.18.5"),
         exec::Job::Assistant(_) => ("assistant", "ants-jbg.18.6"),
         exec::Job::Colony(_) => ("colony", "ants-jbg.18.6"),
         exec::Job::Notify(_) => ("notify", "ants-jbg.18.6"),

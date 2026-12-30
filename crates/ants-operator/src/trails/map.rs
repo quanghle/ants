@@ -185,20 +185,12 @@ pub(crate) fn render(shown: &Shown, now: DateTime<Utc>) -> String {
     if !shown.edges.is_empty() {
         let header = ["EDGE", "ID", "RUNS", "CREDITED", "W/P/F", "WORKED", "LAST", "MARKS"].map(str::to_owned);
         let rows: Vec<[String; 8]> = std::iter::once(header)
-            .chain(shown.edges.iter().map(|listed| {
-                let summary = &listed.summary;
-                let credits = &summary.credits;
-                [
-                    summary.edge.to_string(),
-                    listed.id.clone(),
-                    summary.runs.to_string(),
-                    summary.credited.to_string(),
-                    format!("{}/{}/{}", credits.worked, credits.partly, credits.failed),
-                    listed.rate.map_or_else(|| "-".to_owned(), |rate| format!("{:.0}%", rate * 100.0)),
-                    summary.last_used.map_or_else(|| "-".to_owned(), |at| ago(at, now)),
-                    listing::marks(summary).join(", "),
-                ]
-            }))
+            .chain(
+                shown
+                    .edges
+                    .iter()
+                    .map(|listed| ants_tui::trails::map::row(&listed.summary, &listed.id, listed.rate, now)),
+            )
             .collect();
         out.push('\n');
         out.push_str(&columns(&rows));

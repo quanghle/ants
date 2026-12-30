@@ -1,4 +1,20 @@
 //! Shared trail grammar for start.
+pub fn limits_line(limits: &ants_proto::TrailLimits) -> String {
+    let mut line = format!(
+        "{} steps, {} at once, {} turns, {} of wall time",
+        limits.steps,
+        limits.concurrency,
+        limits.turns,
+        ants_proto::duration::format(limits.wall_time())
+    );
+    if limits.explore != ants_proto::TrailLimits::DEFAULT.explore {
+        let _ = write!(line, ", {} explorations", limits.explore);
+    }
+    if !limits.autopilot {
+        line.push_str(", autopilot off");
+    }
+    line
+}
 
 pub fn json_args(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("not JSON: {e}"))

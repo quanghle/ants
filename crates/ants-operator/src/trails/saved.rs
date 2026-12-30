@@ -360,48 +360,6 @@ impl<'a> From<&'a Found> for Shown<'a> {
     }
 }
 
-/// The places of a trail to `out`, as `ants trail show` lists them: each waypoint in order, the first marked as the
-/// start and a freehand one as such, with its description, what it takes, its outcomes and its instructions; of a
-/// trail without waypoints, the outcomes of its start.
-fn places(out: &mut String, places: &[TrailPlace]) {
-    let line = |text: &str| one_line(text, usize::MAX);
-    let outcomes = |out: &mut String, place: &TrailPlace, indent: &str| {
-        if place.spec.outcomes.is_empty() {
-            return;
-        }
-        let _ = writeln!(out, "{indent}outcomes:");
-        for (outcome, meaning) in &place.spec.outcomes {
-            let _ = writeln!(out, "{indent}  {outcome}: {}", line(meaning));
-        }
-    };
-    let Some(first) = places.first() else { return };
-    if first.at.is_none() {
-        outcomes(out, first, "");
-        return;
-    }
-    let _ = writeln!(out, "places:");
-    for (i, place) in places.iter().enumerate() {
-        let at = place.at.as_deref().unwrap_or_default();
-        let marks: Vec<&str> = [(i == 0, "start"), (place.freehand(), "freehand")]
-            .into_iter()
-            .filter_map(|(marked, mark)| marked.then_some(mark))
-            .collect();
-        let marks = if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
-        let _ = writeln!(out, "  {at}{marks}: {}", line(&place.spec.description));
-        if let Some(takes) = &place.spec.takes {
-            let _ = writeln!(out, "    takes: {}", line(takes));
-        }
-        outcomes(out, place, "    ");
-        if let Some(freehand) = &place.spec.freehand {
-            let _ = writeln!(out, "    instructions:");
-            for text in freehand.lines() {
-                let text: String = text.chars().filter(|&c| c == '\t' || !c.is_control()).collect();
-                let _ = writeln!(out, "      {text}");
-            }
-        }
-    }
-}
-
 /// The trail's meta and where it is, its ratings, then its script.
 pub(crate) fn render(found: &Found, now: DateTime<Utc>) -> String {
     let Found { trail, shadows, ratings } = found;
@@ -428,7 +386,7 @@ pub(crate) fn render(found: &Found, now: DateTime<Utc>) -> String {
     if !trail.phases.is_empty() {
         let _ = writeln!(out, "phases: {}", one_line(&trail.phases.join(", "), usize::MAX));
     }
-    places(&mut out, &trail.places);
+    ants_tui::trails::saved::places(&mut out, &trail.places);
     if let Some(ratings) = ratings.as_ref().filter(|ratings| ratings.counts.total() > 0) {
         out.push_str(&super::ratings::section(ratings, now));
     }

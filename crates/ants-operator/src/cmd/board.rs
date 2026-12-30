@@ -39,30 +39,7 @@ async fn list(stores: &Stores, json: bool, now: chrono::DateTime<Utc>) -> Result
     if json {
         return boards.iter().map(|b| Ok(serde_json::to_string(b)?)).collect();
     }
-    if boards.is_empty() {
-        return Ok(vec!["no boards".to_owned()]);
-    }
-    let ready = read.set.ready(now);
-    let header = ["BOARD", "TITLE", "TEAM", "OWNER", "CHANNEL", "OPEN", "READY", "PAUSED"];
-    let mut rows = vec![header.map(str::to_owned).to_vec()];
-    for board in &boards {
-        let on = |t: &ants_proto::Task| t.id.board() == board.prefix;
-        let open = read.set.tasks().filter(|t| on(t) && !t.state.is_closed()).count();
-        rows.push(vec![
-            board.prefix.to_string(),
-            crate::text::excerpt(&board.title, 40),
-            board.team.to_string(),
-            board.owner.to_string(),
-            board.channel.as_ref().map_or_else(|| "-".to_owned(), |c| format!("#{c}")),
-            open.to_string(),
-            ready.iter().filter(|t| on(t)).count().to_string(),
-            board.paused.as_ref().map_or_else(
-                || "-".to_owned(),
-                |p| format!("by {} for {}", p.by, crate::text::short(crate::text::since(p.at, now))),
-            ),
-        ]);
-    }
-    Ok(vec![crate::text::columns(&rows)])
+    Ok(vec![ants_tui::tasks::board_table(&boards, &read.set, now)])
 }
 
 /// What `command` prints, a line each.

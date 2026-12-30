@@ -1,6 +1,7 @@
 //! Shared trail grammar.
 pub mod control;
 pub mod map;
+pub mod ratings;
 pub mod runs;
 pub mod saved;
 pub mod start;

@@ -899,5 +899,6 @@ pub fn nav_line(data: &Data) -> Line<'static> {
     line
 }
 
+pub mod render;
 #[cfg(test)]
 mod tests;

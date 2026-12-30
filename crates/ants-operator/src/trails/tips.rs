@@ -2,12 +2,11 @@
 //! steps carry them ([`TipBoard`]). A human retires a tip under its retirement key, which no ant writes ([`retire`]),
 //! and removing a saved trail purges its tips ([`purge`]).
 
-use std::fmt::Write as _;
 use std::path::Path;
 
 use ants_proto::{
-    MAX_TIP_TEXT, Ranked, Retirement, TRAIL_TIPS_BUCKET, TipBoard, TipId, TipRetired, TipStatus, TipVote, TrailName,
-    TrailTip, UserId, script_sha256, subject,
+    Ranked, Retirement, TRAIL_TIPS_BUCKET, TipBoard, TipId, TipRetired, TipStatus, TipVote, TrailName, TrailTip,
+    UserId, script_sha256, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -17,7 +16,7 @@ use serde::Serialize;
 use super::TipsArgs;
 use crate::buckets::latest_in;
 use crate::text::one_line;
-use crate::text::{ago, short, since};
+use crate::text::{short, since};
 
 /// How many characters of a tip key a listing shows.
 const KEY_WIDTH: usize = 40;
@@ -79,25 +78,7 @@ fn keyed<'a>(board: &'a TipBoard, args: &TipsArgs, script: Option<&str>, now: Da
 /// What `ants trail tips` prints: how many tips are live and retired, then the tips listed, each a row of columns
 /// followed by its text.
 pub(crate) fn render(board: &TipBoard, args: &TipsArgs, script: Option<&str>, now: DateTime<Utc>) -> String {
-    let mut out = summary(board, args, script, now);
-    out.push('\n');
-    let listed = listed(board, args, script, now);
-    if listed.is_empty() {
-        return out;
-    }
-    out.push('\n');
-    let header = ["TIP", "KEY", "WRITER", "VOTES", "STATUS", "WRITTEN"].map(str::to_owned);
-    let rows: Vec<[String; 6]> = std::iter::once(header).chain(listed.iter().map(|r| row(r, now))).collect();
-    let table = crate::text::columns(&rows);
-    let mut lines = table.lines();
-    let _ = writeln!(out, "{}", lines.next().unwrap_or_default());
-    for (line, ranked) in lines.zip(&listed) {
-        let _ = writeln!(out, "{line}");
-        for text in ranked.tip.text.lines().map(|line| one_line(line, MAX_TIP_TEXT)).filter(|l| !l.is_empty()) {
-            let _ = writeln!(out, "  {text}");
-        }
-    }
-    out
+    ants_tui::trails::tips::board_render(board, args.key.as_deref(), args.all, script, now)
 }
 
 /// The first line of [`render`]: how many of the trail's tips, under `args`' tip key if any, are live and retired.
@@ -124,17 +105,6 @@ pub(crate) fn summary(board: &TipBoard, args: &TipsArgs, script: Option<&str>, n
         n if args.all => format!("trail {name}{of}: {live}, {n} retired"),
         n => format!("trail {name}{of}: {live}, {n} retired, which --all lists"),
     }
-}
-
-/// A tip's row: id, tip key, writer, votes, status and age.
-pub(crate) fn row(ranked: &Ranked<'_>, now: DateTime<Utc>) -> [String; 6] {
-    let tip = ranked.tip;
-    let mut status = ranked.status.to_string();
-    if ranked.older_script {
-        status.push_str(", older script");
-    }
-    let written = ago(tip.written_at, now);
-    [tip.id.to_string(), key(tip), tip.writer.to_string(), votes(ranked), status, written]
 }
 
 /// The tip key a tip was left under, or `trail-wide`.

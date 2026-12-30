@@ -31,6 +31,7 @@ pub enum ViewEvent {
     Held(held::Event),
     Looks(Identities),
     Milestones(milestones::io::Event),
+    MilestoneBatch(Vec<milestones::io::Event>),
     Image(AttachmentHandle, Option<Protocol>),
 }
 
@@ -60,6 +61,11 @@ impl Model {
             ViewEvent::Held(event) => self.held_event(event, now),
             ViewEvent::Looks(identities) => self.data.looks.set(identities),
             ViewEvent::Milestones(read) => self.milestones_event(read),
+            ViewEvent::MilestoneBatch(reads) => {
+                for read in reads {
+                    self.milestones_event(read);
+                }
+            }
             ViewEvent::Image(handle, image) => self.data.images.insert(handle, image),
         }
         Vec::new()

@@ -19,6 +19,17 @@ The CLI exposes user commands, including `ask`, `inbox`, `thread`, `post`, `note
 home snapshot once without a stream. A disconnected client fails writes immediately and labels cached reads stale.
 Reconnects carry the opaque cursor, retry with backoff and `Retry-After`, and discard a scope on a resync; revoked
 credentials end the stream. `ants chat` is not shipped by this independent CLI; it refuses and names `ants-jbg.18`.
+The shared chat Work views (boards, tasks, milestones and trail runs) are being connected to signed HTTP/SSE:
+`/task`, `/board`, `/milestone` and `/trail` use the public work routes, with the service's keeper supplying task
+and milestone results. Task and board reads retain their primary result when missing-review evidence cannot be read:
+the chat warns explicitly, and JSON includes `reviews: null`, `review_error` and an unknown `missing_review` detector.
+Text task and board pages also show known missing-review gaps. A failed milestone scope after a task create or update
+names the task already changed, so retrying does not create a duplicate. Board and task pages read open questions
+across the board's humans and warn when that read fails. Task show also warns for missing resume evidence; task list
+and ready retain resume labels when colony entries are readable. Trail tips include rank, votes, and retired tips
+when requested. Trail run journal, pending calls, children and map place descriptions, fork tips and proposals are
+available over HTTP but are not yet read by chat; `ants-jbg.18.9` tracks that wiring. No unavailable evidence is shown as empty.
+The independent command still refuses until the remaining chat surfaces are connected.
 Its HTTP host is tested internally for a single signed SSE connection per colony, reconnect cursors, and signed writes;
 planned scope changes preserve the connection state, and a reconnect rereads without dropping a healthy stream.
 Resync rereads older thread and channel history; a question that already has an answer refuses another.

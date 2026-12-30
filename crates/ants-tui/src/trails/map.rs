@@ -1,6 +1,65 @@
 //! Shared trail map grammar.
 use ants_client::trails::map::Leaving;
 use ants_proto::*;
+use std::fmt::Write as _;
+
+/// The shared edge columns for either a bus listing or a public map edge.
+pub fn row(summary: &EdgeSummary, id: &str, rate: Option<f64>, now: chrono::DateTime<chrono::Utc>) -> [String; 8] {
+    [
+        summary.edge.to_string(),
+        id.to_owned(),
+        summary.runs.to_string(),
+        summary.credited.to_string(),
+        format!("{}/{}/{}", summary.credits.worked, summary.credits.partly, summary.credits.failed),
+        rate.map_or_else(|| "-".to_owned(), |rate| format!("{:.0}%", rate * 100.0)),
+        summary.last_used.map_or_else(|| "-".to_owned(), |at| crate::text::ago(at, now)),
+        ants_client::trails::map::marks(summary).join(", "),
+    ]
+}
+
+/// A public map page as a text table, including edge marks and the latest reasons.
+pub fn render(page: &ants_proto::api::TrailMapPage, now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut out = if page.edges.is_empty() {
+        "no edges on the trail map".to_owned()
+    } else {
+        format!("{} edges", page.edges.len())
+    };
+    if !page.edges.is_empty() {
+        let mut rows =
+            vec![["EDGE", "ID", "RUNS", "CREDITED", "W/P/F", "WORKED", "LAST", "MARKS"].map(str::to_owned).to_vec()];
+        for edge in &page.edges {
+            rows.push(row(&edge.summary, &edge.id, edge.rate, now).to_vec());
+        }
+        out.push('\n');
+        out.push_str(&crate::text::columns(&rows));
+        let reasons = page
+            .edges
+            .iter()
+            .flat_map(|edge| edge.summary.reasons.iter().map(move |reason| (edge, reason)))
+            .collect::<Vec<_>>();
+        if !reasons.is_empty() {
+            out.push_str("\n\nlatest reasons:");
+        }
+        for (edge, reason) in reasons {
+            let _ = writeln!(
+                out,
+                "\n  {}: {} {}: {}",
+                edge.summary.edge,
+                ants_client::trails::map::reason(reason),
+                crate::text::ago(reason.at, now),
+                ants_proto::one_line(&reason.reason, 200)
+            );
+        }
+    }
+    if !page.retired.is_empty() {
+        out.push_str("\n\nretired places, which searches and navigators no longer offer:");
+    }
+    for retired in &page.retired {
+        let why = retired.why.as_deref().map_or_default(|why| format!(": {}", ants_proto::one_line(why, 200)));
+        let _ = writeln!(out, "\n  {}, by {} {}{why}", retired.place, retired.by, crate::text::ago(retired.at, now));
+    }
+    out
+}
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MapArgs {
     /// Only the edges leaving this place, `trail@waypoint` or `trail`, or `start` for the start of runs, with their

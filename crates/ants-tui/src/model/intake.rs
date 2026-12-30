@@ -535,6 +535,9 @@ impl Model {
             Read::Teams(Ok(teams)) => data.teams = teams,
             Read::Teams(Err(e)) => self.failed("reading the teams", &e, now),
             Read::Boards(mut boards) => {
+                for changes in std::mem::take(&mut data.board_changes) {
+                    changes.apply(&mut boards);
+                }
                 boards.refresh_nav();
                 data.boards = Some(boards);
             }
@@ -542,6 +545,8 @@ impl Model {
                 if let Some(boards) = &mut data.boards {
                     changes.apply(boards);
                     boards.refresh_nav();
+                } else {
+                    data.board_changes.push(changes);
                 }
             }
             Read::BoardsFailed(e) => self.failed("reading the task boards", &e, now),

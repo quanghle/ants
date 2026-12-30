@@ -237,50 +237,9 @@ fn local(at: DateTime<Utc>) -> String {
     at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
 }
 
-/// The trail a run started, `inline` for a script given inline; its route once it went on by goto(), as in
-/// `triage -> fix@patch`; `goal` for a run started for a goal that has no place yet.
-fn trail(run: &TrailRun) -> String {
-    if run.route.len() > 1 {
-        return run.legs_text();
-    }
-    if run.route.is_empty() && run.goal.is_some() {
-        return "goal".to_owned();
-    }
-    run.first_trail().map_or_else(|| "inline".to_owned(), ToString::to_string)
-}
-
 /// The runs in columns, with the outcome each one's ratings gave, `rated`.
 pub(crate) fn table(runs: &[TrailRun], rated: &Rated, now: DateTime<Utc>) -> String {
-    let header =
-        ["RUN", "TRAIL", "CONDUCTOR", "OWNER", "STATE", "PHASE", "STEPS", "TURNS", "STARTED", "ENDED", "RATED"]
-            .map(str::to_owned);
-    let rows: Vec<[String; 11]> = std::iter::once(header)
-        .chain(runs.iter().map(|r| {
-            [
-                r.run.to_string(),
-                trail(r),
-                r.conductor.to_string(),
-                r.owner.as_ref().map_or_else(|| "-".to_owned(), ToString::to_string),
-                state_cell(r),
-                r.phase.as_deref().map_or_else(|| "-".to_owned(), |p| one_line(p, 30)),
-                format!("{}/{}", r.steps, r.limits.steps),
-                format!("{}/{}", r.turns, r.limits.turns),
-                ago(r.started_at, now),
-                r.ended_at.map_or_else(|| "-".to_owned(), |at| ago(at, now)),
-                super::ratings::rated_cell(rated.get(&r.run)),
-            ]
-        }))
-        .collect();
-    crate::text::columns(&rows)
-}
-
-/// The state of `r` in a listing's column, with why it waits on its navigator while it goes on and does: `running
-/// (fork)`.
-fn state_cell(r: &TrailRun) -> String {
-    match &r.navigation {
-        Some(navigation) if !r.finished() => format!("{} ({})", r.state.name(), navigation.kind.as_str()),
-        _ => r.state.name().to_owned(),
-    }
+    ants_tui::trails::runs::table_with(runs, now, Some(&|r| super::ratings::rated_cell(rated.get(&r.run))))
 }
 
 /// What a call of `function` with `args` asks, in short: its label ([`TrailFunction::label`]), else its prompt or

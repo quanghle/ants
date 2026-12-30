@@ -2436,7 +2436,7 @@ async fn dispatch_reads(api: &HttpApi, base: &str, device: &Device, args: &[Stri
             }
             if op == "blockers" {
                 let board = target.map(str::parse).transpose()?;
-                return output(review_evidence(api, base, human, board.as_ref(), None).await?);
+                return output(reported_evidence(api, base, human, board.as_ref(), None).await?);
             }
             let tail = match op {
                 "list" => "boards".into(),
@@ -2448,7 +2448,7 @@ async fn dispatch_reads(api: &HttpApi, base: &str, device: &Device, args: &[Stri
                 call(api, request("GET", format!("{}{}", path(base, &tail), query(args)), None::<()>, None)?).await?;
             if op == "show" {
                 let prefix = target.context("give a board")?.parse()?;
-                let evidence = review_evidence(api, base, human, Some(&prefix), None).await?;
+                let evidence = reported_evidence(api, base, human, Some(&prefix), None).await?;
                 return output(with_evidence(board, &evidence)?);
             }
             output(board)
@@ -4708,14 +4708,14 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
         "show" => {
             let task = words.get(1).context("give a task")?.parse()?;
             let history = client(api, base, human).task(&task).await?.context("task not found")?;
-            let evidence = review_evidence(api, base, human, None, Some(&task)).await?;
+            let evidence = reported_evidence(api, base, human, None, Some(&task)).await?;
             output(with_evidence(history, &evidence)?)
         }
         "history" => task_history(api, base, human, args).await,
         "why" => {
             let task = words.get(1).context("give a task")?.parse()?;
             let why = client(api, base, human).task_why(&task).await?;
-            let evidence = review_evidence(api, base, human, None, Some(&task)).await?;
+            let evidence = reported_evidence(api, base, human, None, Some(&task)).await?;
             output(with_evidence(why, &evidence)?)
         }
         "list" | "ready" => task_list(api, base, human, args, op == "ready").await,
@@ -4813,22 +4813,36 @@ async fn task_history(api: &HttpApi, base: &str, human: &UserId, args: &[String]
 }
 
 #[derive(Serialize)]
-struct ReviewEvidence {
+pub(crate) struct ReviewEvidence {
     reviews: Option<Vec<ants_proto::ReviewBlocker>>,
     #[serde(flatten)]
-    blockers: ants_client::blockers::Blockers,
+    pub(crate) blockers: ants_client::blockers::Blockers,
     #[serde(skip_serializing_if = "Option::is_none")]
-    review_error: Option<String>,
+    pub(crate) review_error: Option<String>,
 }
 
-fn with_evidence(value: impl Serialize, evidence: &ReviewEvidence) -> Result<serde_json::Value> {
+async fn reported_evidence(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    board: Option<&ants_proto::BoardPrefix>,
+    task: Option<&ants_proto::TaskId>,
+) -> Result<ReviewEvidence> {
+    let evidence = review_evidence(api, base, human, board, task).await?;
+    if let Some(error) = &evidence.review_error {
+        eprintln!("missing-review evidence could not be read: {error}");
+    }
+    Ok(evidence)
+}
+
+pub(crate) fn with_evidence(value: impl Serialize, evidence: &ReviewEvidence) -> Result<serde_json::Value> {
     let mut value = serde_json::to_value(value)?;
     let fields = value.as_object_mut().context("expected an object for review evidence")?;
     fields.extend(serde_json::to_value(evidence)?.as_object().context("expected review evidence fields")?.clone());
     Ok(value)
 }
 
-async fn review_evidence(
+pub(crate) async fn review_evidence(
     api: &HttpApi,
     base: &str,
     human: &UserId,
@@ -4851,7 +4865,6 @@ async fn review_evidence(
             board: board.cloned().or_else(|| task.map(ants_proto::TaskId::board)),
             detail: format!("missing-review evidence could not be read: {error}"),
         });
-        eprintln!("missing-review evidence could not be read: {error}");
     }
     if let Some(reviews) = &reviews
         && !reviews.is_empty()

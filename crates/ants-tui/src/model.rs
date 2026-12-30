@@ -121,6 +121,7 @@ pub struct Data {
     pub teams: Option<TeamDirectory>,
     /// The task boards and their tasks; none until read, or on a bus without them.
     pub boards: Option<board::Boards>,
+    board_changes: Vec<crate::reads::BoardChanges>,
     /// The milestone reads handed to the milestones' view; none until one is.
     pub milestones: Option<milestones::Milestones>,
     /// The reactions to the messages watched.
@@ -348,6 +349,14 @@ impl Model {
         if let Page::Channel(page) = self.page() {
             parts.push(Part::Channel(page.channel.clone()));
         }
+        if let Page::Board(page) = self.page() {
+            parts.push(Part::Board(page.prefix.clone()));
+        }
+        if let Page::Milestones(page) = self.page()
+            && let Some(milestone) = page.wanted().milestone
+        {
+            parts.push(Part::Milestone(milestone));
+        }
         let mut wanted = self.openings.watch(parts);
         let views = crate::host::Views {
             cards: self.data.live.order.clone(),
@@ -386,6 +395,7 @@ impl Model {
             humans: None,
             teams: None,
             boards: None,
+            board_changes: Vec::new(),
             milestones: None,
             reactions: Reactions::new(),
             calls: timeline::Threads::default(),

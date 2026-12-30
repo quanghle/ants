@@ -35,6 +35,11 @@ the conductor ratings, latest first. `GET /v1/colonies/{c}/trail-runs` lists run
 take the corresponding `TrailRequest`. `POST /trail-runs/{id}/rate` takes `TrailRateRequest`; only the
 conductor may rate its ended or stopped run. Ratings replace earlier ones, and a conductor's own map
 credit never replaces a stronger human or task credit.
+Chat reads each distinct trail's ratings once, across all cursor pages, for `/trail runs`; the `RATED` column
+shows each run's outcome. Saved trail detail shows its ratings; run detail shows its conductor's ratings when public
+trail ratings are available. Public routes exist for the run journal, pending calls and children, and for map place
+descriptions, fork tips and proposals; `ants-jbg.18.9` tracks reading them in chat. Chat reads ranked tip votes and retired
+tips from their public route.
 
 `GET /v1/colonies/{c}/trail-runs/{id}/journal` returns the answered calls in call order, also after a run
 finishes; `/pending` returns calls waiting for answers and those queued for room, empty after completion; and
@@ -65,6 +70,10 @@ a body. The place aliases accept `TrailMapPlaceActionRequest`: `why` alone suffi
 must agree with the action. Human/admin credentials
 may mark edges, retire places or tips; Web reads but cannot mutate them. Mutations carry a UUID as `Idempotency-Key`; an
 identical repeat returns the stored answer, and different bytes under that key are refused.
+The HTTP chat reads ranked tips, including votes and retired tips when `--all` is given; the default lists live tips
+only and reports no live tips when none are returned. It warns that run journal, pending calls and children and map
+place descriptions, fork tips and pending proposals are not yet read by chat, even though public routes exist.
+The chat currently reads a run's public header and the map's edges and retirements; `ants-jbg.18.9` tracks the remaining wiring.
 
 `GET /v1/colonies/{c}/events?stream=ID&scope=trail-runs&scope=trail-run%3AID` is a signed SSE
 stream. The first scope covers run records and progress; the second filters to one run. A fresh open
