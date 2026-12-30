@@ -1306,10 +1306,13 @@ directly to JetStream on `accounts-store`.
    - **anthub & generic reserved slugs:** `api`, `releases`, `anthub`, `health`, `healthz`, `metrics`, `git`, `ssh`,
      `webhooks`, `admin`, `org`, `orgs`, `repo`, `repos`, `user`, `users`, `explore`, `search`, `help`, `docs`,
      `status`, `raw`, `blobs`, `issues`, `pulls`.
-   - **anthub marketing routes, new claims only (`CLAIM_RESERVED_NAMES`):** `features`, `pricing`, `enterprise`,
-     `security`, `blog`. Handle, colony and team creation checks them with `validate_claim`; a path serving an existing
-     owner (credential issuance and renewal, anthub's owner refresh) checks only `validate_name`, so an owner already
-     holding one stays online, and repository names stay free of them (quang, 2026-12-17, ants-ngx).
+   - **shared-origin routes, new claims only (`CLAIM_RESERVED_NAMES`):** anthub's marketing routes `features`,
+     `pricing`, `enterprise`, `security` and `blog` (quang, 2026-12-17, ants-ngx), and `v1`, the root of the Ants API
+     ([service-split.md](service-split.md#the-shared-hosted-origin), ants-j1l). Handle, colony and team creation checks
+     them with `validate_claim`; a path serving an existing owner (credential issuance and renewal, anthub's owner
+     refresh) checks only `validate_name`, so an owner already holding one keeps it, and repository names stay free of
+     them. An owner named `v1` would be unreachable on the shared origin, so anthub checks for one before that origin
+     opens (hub-7in).
 
 ---
 

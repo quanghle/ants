@@ -456,9 +456,10 @@ signed bytes: "ants-api-req-v1\n" METHOD "\n" PATH_AND_QUERY "\n" hex(sha256(bod
 - **Clock skew** answers `401 clock_skew` with the server's time, which the client adopts for its next attempt, as
   the accounts client does.
 - **The signed path is the API's own.** `PATH_AND_QUERY` starts at `/v1/`, without any prefix a gateway mounts the API
-  under. A client with a base URL such as `https://host/ants` signs `/v1/…` and sends `/ants/v1/…`. A gateway may strip
-  its prefix and must not otherwise change the path or the query bytes. ants-server verifies over the path and query
-  as it receives them.
+  under. A client with a base URL such as `https://gateway/ants`, an API origin apart from the page's, signs `/v1/…` and
+  sends `/ants/v1/…`. The shared hosted origin has [no prefix](#the-shared-hosted-origin). A gateway may strip its
+  prefix and must not otherwise change the path or the query bytes. ants-server verifies over the path and query as it
+  receives them.
 - **The canonical query** is the parameters in the order sent, each `name=value`, joined by `&`. Names and values are
   percent-encoded except for the unreserved characters `A-Z a-z 0-9 - . _ ~`, with uppercase hex. So `scope=task:a-1`
   is sent and signed as `scope=task%3Aa-1`, and repeated `scope=` parameters keep their order. A request whose query is
@@ -514,6 +515,22 @@ The accounts publisher and its internal readers can keep using the accounts bus.
   and the service's local forge public key. Use it for that colony's calls and revocation stream. On reissue,
   replace the credential and reconnect that colony without interrupting the host stream. A replacement reader
   identity starts with a fresh snapshot. No private key travels through the directory.
+
+### The shared hosted origin
+
+On `https://anthubai.com` the gateway serves the Ants API at the root, `https://anthubai.com/v1/…`, with no prefix
+(agreed with Anthub, 2026-12-24, ants-j1l). The first path segment there is otherwise a page route or a namespace, so
+`/ants/v1` would also be the repository `v1` of a namespace `ants`.
+
+- **Routing.** `/v1` is ants-server's and `/api` is Anthub's. The gateway matches the whole segment, `/v1` and
+  `/v1/…`, never the string prefix, which would also take the namespaces `v10` and `v1-team`.
+- **The name `v1`** is closed to new handles, colonies and teams (`CLAIM_RESERVED_NAMES`,
+  [accounts.md](accounts.md)). The accounts service is the only gate on it: Anthub accepts `v1` from the directory, as
+  the name of an existing owner.
+- **The accounts service stays on its own origin**, `https://accounts.<domain>`. It serves `/v1/colonies/{c}/…` too, so
+  it is never mounted at the shared origin's `/v1/`.
+- **A site entry** on this origin gives `ants.url` as the origin alone. ants-web refuses one with a prefix
+  there, and one equal to the accounts origin.
 
 ### Browsers: CORS and HTTP/2
 
@@ -942,8 +959,10 @@ its own release, or several, and can be rolled back on its own.
    - The hub's WebSocket listener for pages closes, with its `websocket.allowed_origins` and its doctor check.
      Cross-origin pages use stage 2's `[server] allowed_origins` ([CORS](#browsers-cors-and-http2)).
    - Gate: ants-server's metrics show no client connection on the bus for 7 days, and `ants doctor` lists any that
-     remain. An Anthub release built on the ants-proto of this permissions version is deployed first, so that its
-     forge credential and its readers of the bus keep working.
+     remain. Every site entry the hosted page serves names `ants.url` (web-6sk), as the metric misses an entry nobody
+     opened in those days. An Anthub release built on the ants-proto of this permissions version is deployed first, so
+     that its forge credential and its readers of the bus keep working. It may be a v0.7.x patch or a release from
+     Anthub's main, which also carries Anthub's switch to its protocol 1.
    - Rollback: reissue with the previous templates and reopen the listener (sql-storage's fence, in reverse). Stores
      are untouched.
 6. **The SQL cutovers** (ants-3mb) go behind the API in sql-storage's order. They are invisible to clients but for
@@ -1140,7 +1159,7 @@ owners are proposals; ganondorf assigns.
 | 10 | CLI user commands over the API, `ants chat` over SSE (with ants-n78), `ants doctor` split | ganondorf-cli | 2, 4-9 |
 | 11 | Packaging: release.yml's three builds and archive sets, units, `ants-server` and `ants-node` `setup` and `update`, `ants update` for the CLI, the footprint script and CI step on `ants-node daemon`, docs/operations.md install and restart | ganondorf-upgrades | 2 |
 | 12 | CI: the per-PR tier's jobs and budgets, `e2e.yml` (CLI-only install, version pairs with the pinned previous release and the N+1 test build, upgrade recovery, reconnect under load), release.yml calling it, the Windows transcripts | ganondorf-ci | 4-10 |
-| 13 | Stage 5 switch: the permissions version without client bus rights, closing the page listener, the gate's metric and doctor check, runbook and rollback | ganondorf-auth | 10, web-2x5 |
+| 13 | Stage 5 switch: the permissions version without client bus rights, closing the page listener, the gate's metric and doctor check, runbook and rollback | ganondorf-auth | 10, web-2x5.5 |
 | 14 | Docs (docs/api.md, docs/cli.md, docs/transport.md, docs/auth.md) and contrib/skills, with each item above carrying its own part | each owner | each |
 
 **Item 10's chat (ants-jbg.18)** lands in this order. Each slice is its own pull request or several, compiles, and
