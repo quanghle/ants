@@ -337,6 +337,7 @@ fn trail_record() -> ants_proto::TrailRun {
             by: ants_proto::provider::Starter::Human { user: "alice".parse().unwrap() },
             channel: None,
         },
+        untrusted_task: false,
         work_branch: None,
         limits: ants_proto::TrailLimits::DEFAULT,
         state: ants_proto::RunState::Running,

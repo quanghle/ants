@@ -33,6 +33,7 @@ fn goal_start(thread: ThreadId, limits: TrailLimits) -> StartRun {
         args: json!("ants-1"),
         owner: Some(ants_test_support::human()),
         origin: human_origin(),
+        untrusted_task: false,
         thread,
         limits,
         spends_from: None,

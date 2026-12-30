@@ -109,6 +109,7 @@ async fn a_goto_the_conductor_cannot_follow_raises_where_it_is_called() {
         args: Value::Null,
         owner: Some(ants_test_support::human()),
         origin: human_origin(),
+        untrusted_task: false,
         thread: ThreadId::generate(),
         limits: TrailLimits::default(),
         spends_from: None,

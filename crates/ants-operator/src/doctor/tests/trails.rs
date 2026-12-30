@@ -26,6 +26,7 @@ fn record(conductor: &str, state: RunState, hours: i64, now: DateTime<Utc>) -> T
         route: vec![leg],
         owner: Some(p("alice")),
         origin: Origin { by: Starter::Human { user: p("alice") }, channel: None },
+        untrusted_task: false,
         steps: 2,
         turns: 7,
         updated_at: now - TimeDelta::minutes(30),

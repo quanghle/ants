@@ -635,8 +635,12 @@ was asked, so a daemon restarted before or after sending it sends it once. The m
 - at a start, fork or freehand place, whether to explore and the explore budget left ([Exploration](#exploration));
 - how to answer, or for a route change, who asked which change.
 
-A run an untrusted thread started wakes its navigator narrowed as a webhook's thread is, `navigate` allowed. The
-navigator answers with the MCP tool `navigate` on the run's thread, always giving a `reason` (1 to 500 characters):
+A run an untrusted thread started wakes its navigator narrowed as a webhook's thread is, `navigate` allowed. Only when
+a trusted starting thread's attempt at an untrusted task is what makes a run untrusted do the conductor's own navigator
+wake and rating invitation leave that thread alone: they carry no tool rules. A different ant's navigator wake still
+carries the webhook's rules, as do the run's steps sent to other ants. Scheduled and webhook runs, and child runs of an
+untrusted run, still narrow their own threads. The navigator answers with the MCP tool `navigate` on the run's
+thread, always giving a `reason` (1 to 500 characters):
 
 | `action` | Effect |
 |---|---|

@@ -56,6 +56,7 @@ fn run(route: Vec<TrailLeg>, by: Starter) -> TrailRun {
         spends_from: None,
         grants: Vec::new(),
         origin: Origin { by, channel: None },
+        untrusted_task: false,
         work_branch: None,
         limits: TrailLimits::default(),
         state: RunState::Running,

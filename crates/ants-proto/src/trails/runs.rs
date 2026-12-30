@@ -170,6 +170,10 @@ pub struct TrailRun {
     pub grants: Vec<StepGrant>,
     /// Where that thread came from, as the conductor's daemon settled it: a run from a webhook's thread is untrusted.
     pub origin: Origin,
+    /// The thread was trusted and only its task attempt made the run untrusted: the conductor's own notices on that
+    /// thread carry no tool rules. Steps and child runs still take the run's trust.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted_task: bool,
     /// The branch the work of the run so far is on, as the latest reply to an agent() step naming one told it, else
     /// the branch of the thread `run_trail` started the run from, which the agent() steps sent after it name
     /// ([`WorkBranch`]).

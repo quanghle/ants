@@ -107,6 +107,7 @@ impl Trails {
             goal: None,
             explored: 0,
             origin: parent.origin.clone(),
+            untrusted_task: false,
             work_branch: parent.work_branch.clone(),
             limits,
             state: RunState::Running,

@@ -44,6 +44,7 @@ impl Trails {
             args: start.args.clone(),
             owner: firing.owner.clone(),
             origin: crate::provider::context::origin(firing, None, &self.inner.humans.humans()),
+            untrusted_task: false,
             thread: firing.thread_id.clone(),
             limits: start.limits,
             spends_from: None,
@@ -53,7 +54,8 @@ impl Trails {
     }
 
     pub(super) async fn start_as(&self, run: RunId, start: StartRun) -> Result<RunId, String> {
-        let StartRun { trail, args, owner, origin, thread, mut limits, spends_from, work_branch } = start;
+        let StartRun { trail, args, owner, origin, untrusted_task, thread, mut limits, spends_from, work_branch } =
+            start;
         if self.inner.pause.get().is_some() {
             let ant = &self.inner.ant;
             return Err(format!("{ant} is paused and starts no trail run: 'ants resume {ant}' resumes it"));
@@ -114,6 +116,7 @@ impl Trails {
             goal,
             explored: 0,
             origin,
+            untrusted_task,
             work_branch,
             limits,
             state: RunState::Running,
@@ -182,6 +185,7 @@ impl Trails {
             args,
             owner: Some(by.clone()),
             origin,
+            untrusted_task: false,
             thread,
             limits,
             spends_from: None,

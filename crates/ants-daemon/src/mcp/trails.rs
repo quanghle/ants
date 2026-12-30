@@ -216,6 +216,8 @@ impl Hub {
                 .to_owned());
         }
         let (origin, untrusted) = self.checked_run_origin(thread, &current, &trail).await?;
+        let untrusted_task = untrusted.is_some();
+        let untrusted = untrusted.unwrap_or_default();
         let (described, detour) = match &trail {
             TrailSource::Script(script) => (crate::trail::script_description(script), None),
             TrailSource::Saved(name) => (None, Some(name.clone())),
@@ -244,6 +246,7 @@ impl Hub {
             args: args.args,
             owner: current.owner.clone(),
             origin,
+            untrusted_task,
             thread: thread.clone(),
             limits,
             spends_from: spends_from.clone(),
@@ -366,9 +369,9 @@ impl Hub {
         thread: &ThreadId,
         current: &Envelope,
         trail: &TrailSource,
-    ) -> Result<(Origin, String), String> {
+    ) -> Result<(Origin, Option<String>), String> {
         let (origin, attempt) = self.run_origin(thread, current).await?;
-        let Some(attempt) = attempt else { return Ok((origin, String::new())) };
+        let Some(attempt) = attempt else { return Ok((origin, None)) };
         if matches!(trail, TrailSource::Script(_)) {
             return Err(format!(
                 "{}: a run started from this thread runs only saved trails, as one from a webhook's thread does. \
@@ -377,7 +380,7 @@ impl Hub {
                 attempt.why
             ));
         }
-        Ok((origin, format!(" It runs untrusted, its steps narrowed as a webhook's thread is: {}.", attempt.why)))
+        Ok((origin, Some(format!(" It runs untrusted, its steps narrowed as a webhook's thread is: {}.", attempt.why))))
     }
 
     /// The origin of a run started from `thread`, handling `current`: the thread's ([`Hub::thread_origin`]), unless

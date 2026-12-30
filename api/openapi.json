@@ -26610,6 +26610,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "untrusted_task": {
+            "description": "The thread was trusted and only its task attempt made the run untrusted: the conductor's own notices on that\nthread carry no tool rules. Steps and child runs still take the run's trust.",
+            "type": "boolean"
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"

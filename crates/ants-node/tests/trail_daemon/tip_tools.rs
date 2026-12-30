@@ -120,6 +120,7 @@ async fn leave_tip_is_left_only_answering_a_step_of_a_saved_trail_on_a_trusted_t
         args: Value::Null,
         owner: Some(ants_test_support::human()),
         origin: Origin { by, channel: None },
+        untrusted_task: false,
         thread: ThreadId::generate(),
         limits: TrailLimits::default(),
         spends_from: None,

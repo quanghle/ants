@@ -43,6 +43,7 @@ pub fn trail_run(conductor: &UserId, trail: Option<&str>, state: RunState, at: D
         goal: None,
         explored: 0,
         origin: Origin { by: Starter::Human { user: crate::human() }, channel: None },
+        untrusted_task: false,
         work_branch: None,
         limits: TrailLimits::default(),
         state,

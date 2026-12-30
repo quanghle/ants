@@ -272,6 +272,7 @@ async fn a_run_s_end_invites_its_conductor_to_rate_it_once_unless_a_waited_answe
         args: json!({"n": 1}),
         owner: Some(human.clone()),
         origin: Origin { by: Starter::Human { user: human.clone() }, channel: None },
+        untrusted_task: false,
         thread: ThreadId::generate(),
         limits: TrailLimits::default(),
         spends_from: None,

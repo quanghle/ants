@@ -708,6 +708,7 @@ impl World {
             args: json!(plan.issue),
             owner: Some(human.clone()),
             origin: Origin { by: Starter::Human { user: human }, channel: None },
+            untrusted_task: false,
             thread: ThreadId::generate(),
             limits: TrailLimits { autopilot: plan.autopilot, ..TrailLimits::DEFAULT },
             spends_from: None,

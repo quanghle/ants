@@ -128,8 +128,7 @@ async fn an_ant_replaces_and_removes_only_the_trails_it_saved_on_trusted_threads
     let (client, _turn) = trusted(&mcp).await;
     let (_, other) = ant_mcp(&server, "dev-b", &dir, &dir.join("none")).await;
     let (other_client, _other_turn) = trusted(&other).await;
-    let first = format!("{META}1\n");
-    let second = format!("{META}2\n");
+    let [first, second] = [format!("{META}1\n"), format!("{META}2\n")];
 
     let (ok, text) = save(&client, json!({"name": "deploy", "script": first})).await;
     assert!(ok, "{text}");
@@ -180,6 +179,7 @@ async fn an_ant_replaces_and_removes_only_the_trails_it_saved_on_trusted_threads
         args: Value::Null,
         owner: Some(ants_test_support::human()),
         origin: Origin { by: Starter::Webhook { user: ant("github") }, channel: None },
+        untrusted_task: false,
         thread: ThreadId::generate(),
         limits: TrailLimits::default(),
         spends_from: None,

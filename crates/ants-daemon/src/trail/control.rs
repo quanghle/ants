@@ -125,6 +125,7 @@ impl Trails {
             args: args.clone(),
             owner: Some(by.clone()),
             origin,
+            untrusted_task: false,
             thread: thread.clone(),
             limits: *limits,
             spends_from: None,

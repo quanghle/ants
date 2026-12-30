@@ -139,6 +139,7 @@ async fn run_examples(examples: Vec<(String, Value)>, dir: &str) -> Ran {
             args,
             owner: Some(ants_test_support::human()),
             origin: children::human_origin(),
+            untrusted_task: false,
             thread: ThreadId::generate(),
             limits: TrailLimits::default(),
             spends_from: None,

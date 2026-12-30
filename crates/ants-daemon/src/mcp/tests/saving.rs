@@ -24,6 +24,38 @@ pub(super) async fn conducting_waited(server: &NatsServer) -> (Trails, async_nat
 }
 
 async fn conducting_with_worker(server: &NatsServer, worker: PathBuf) -> (Trails, async_nats::jetstream::Context) {
+    conducting_with(server, worker, Arc::new(|_| Box::pin(async { Ok(()) }))).await
+}
+
+pub(super) async fn conducting_with_outbox(
+    server: &NatsServer,
+    outbox: Outbox,
+) -> (Trails, async_nats::jetstream::Context) {
+    conducting_with(server, worker(), outbox).await
+}
+
+pub(super) async fn conducting_with_navigator(
+    server: &NatsServer,
+    outbox: Outbox,
+    navigator: ants_proto::UserId,
+) -> (Trails, async_nats::jetstream::Context) {
+    conducting_configured(server, worker(), outbox, Some(navigator)).await
+}
+
+async fn conducting_with(
+    server: &NatsServer,
+    worker: PathBuf,
+    outbox: Outbox,
+) -> (Trails, async_nats::jetstream::Context) {
+    conducting_configured(server, worker, outbox, None).await
+}
+
+async fn conducting_configured(
+    server: &NatsServer,
+    worker: PathBuf,
+    outbox: Outbox,
+    navigator: Option<ants_proto::UserId>,
+) -> (Trails, async_nats::jetstream::Context) {
     let (client, js) = crate::bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
     let configs = [
         crate::hub::trails_config(),
@@ -35,8 +67,25 @@ async fn conducting_with_worker(server: &NatsServer, worker: PathBuf) -> (Trails
     for config in configs {
         js.create_stream(config).await.unwrap();
     }
-    let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
-    let colony: Colony = Arc::new(|| Box::pin(async { Ok(Vec::new()) }));
+    if let Some(navigator) = &navigator {
+        js.create_stream(crate::hub::colony_settings_config()).await.unwrap();
+        let kv = crate::colony::settings::open(&js, None).await.unwrap();
+        let named = navigator.clone();
+        crate::colony::settings::modify(&kv, &ants_test_support::human(), |settings| {
+            settings.navigator = Some(named.clone());
+        })
+        .await
+        .unwrap();
+    }
+    let colony: Colony = Arc::new(move || {
+        let navigator = navigator.clone();
+        Box::pin(async move {
+            Ok(navigator
+                .map(|ant| ants_proto::ColonyEntry { ant, ..ants_test_support::colony_entry("nav", "m1") })
+                .into_iter()
+                .collect())
+        })
+    });
     let conducting = Conducting {
         js: js.clone(),
         js_domain: None,

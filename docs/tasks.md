@@ -1230,7 +1230,10 @@ one running.
   `manage_team`'s changes and a `task_wait`, `task_done` or `task_release` naming another task are refused, naming
   the task; the attempt still declares where its own task stands with `task_wait`, `task_done` and `task_release`,
   even when the task cannot be read, while whether the thread holds such an attempt failing to be read counts it
-  untrusted. On that thread `run_trail` refuses a script and runs a saved trail as an untrusted run, its steps
+  untrusted. Only when a trusted starting thread's attempt at an untrusted task is what makes a run untrusted do the
+  conductor's own navigator wakes and rating invitations leave that thread alone. Scheduled, webhook and child runs
+  still narrow their own threads; a different navigator and steps sent to other ants still carry the webhook's rules.
+  On that thread `run_trail` refuses a script and runs a saved trail as an untrusted run, its steps
   narrowed as a webhook's thread is, and `save_trail`, `remove_trail`, `leave_tip` and `vote_tip` are refused there
   ([trails.md](trails.md#trust)). The thread stays so once the attempt ends, as its session still holds the task's
   text: ask for trusted work, a trail to save among it, on another thread.

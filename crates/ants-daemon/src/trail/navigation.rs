@@ -191,8 +191,8 @@ impl Trails {
 
     /// The message waking the navigator of the run of `header`, `engine`, for `navigation`, and `request`, the route
     /// change it waits on, if any ([`wake`]): from the conductor on the run's thread, answering to its owner, narrowed
-    /// as a webhook's thread is for a run an untrusted thread started, naming the run and where it waits
-    /// ([`Envelope::navigates`]).
+    /// as a webhook's thread is for a run an untrusted thread started, unless only a task on the conductor's own
+    /// starting thread made it untrusted, naming the run and where it waits ([`Envelope::navigates`]).
     async fn wake_message(
         &self,
         header: &TrailRun,
@@ -252,7 +252,9 @@ impl Trails {
             sections.push(wake::explore_text(edges.as_deref(), &header.limits, header.explored));
         }
         sections.push(wake::how_to_answer(navigation.kind, request, tip_key.as_deref()));
-        let allow = (!header.origin.trusted()).then(|| WEBHOOK_ALLOW.map(str::to_owned).to_vec());
+        let own = navigation.navigator == self.inner.ant;
+        let allow = (!header.origin.trusted() && !(header.untrusted_task && own))
+            .then(|| WEBHOOK_ALLOW.map(str::to_owned).to_vec());
         let message = Envelope::on_thread(
             header.thread.clone(),
             self.inner.ant.clone(),

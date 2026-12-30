@@ -827,6 +827,7 @@ async fn a_paused_conductor_starts_no_run_and_holds_its_runs_steps_until_resumed
         args: Value::Null,
         owner: Some(human.clone()),
         origin: Origin { by: Starter::Human { user: human }, channel: None },
+        untrusted_task: false,
         thread: ThreadId::generate(),
         limits: TrailLimits::default(),
         spends_from: None,

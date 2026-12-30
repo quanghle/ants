@@ -166,8 +166,8 @@ fn rating_guidance(run: &TrailRun, live: Option<bool>) -> String {
 
 /// The message from `ant` to itself inviting it to rate `run`, its run ended done or failed; None for a run not
 /// ended so. On the run's thread, answering to its owner; narrowed as a webhook's thread is for a run an untrusted
-/// thread started, so that it is rated only there; naming the run ([`Envelope::rating_of`]), so that its turn may
-/// rate it whatever tool rules narrow the thread.
+/// thread started, unless only its task attempt made it untrusted, so that it is rated only there; naming the run
+/// ([`Envelope::rating_of`]), so that its turn may rate it whatever tool rules narrow the thread.
 pub(crate) fn invitation(ant: &UserId, run: &TrailRun, live: Option<bool>) -> Option<Envelope> {
     let ended_at = run.ended_at?;
     let name = run.named();
@@ -197,7 +197,7 @@ pub(crate) fn invitation(ant: &UserId, run: &TrailRun, live: Option<bool>) -> Op
         let _ = write!(text, "\nA child run of run {}, answering its call {}.", parent.run, parent.call);
     }
     let _ = write!(text, "\n{}", rating_guidance(run, live));
-    let allow = (!run.origin.trusted()).then(|| WEBHOOK_ALLOW.map(str::to_owned).to_vec());
+    let allow = (!run.origin.trusted() && !run.untrusted_task).then(|| WEBHOOK_ALLOW.map(str::to_owned).to_vec());
     let message = Envelope::on_thread(run.thread.clone(), ant.clone(), ant.clone(), text)
         .with_owner(run.owner.clone())
         .with_origin_thread(run.parent.as_ref().map(|parent| parent.origin_thread.clone()))

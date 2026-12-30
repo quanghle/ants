@@ -11,6 +11,17 @@ fn admin_orders_of_trails() {
 }
 
 #[test]
+fn older_run_headers_default_to_narrowing_and_the_untrusted_task_flag_is_explicit_only_when_true() {
+    let mut value = serde_json::to_value(routed_run()).unwrap();
+    assert!(value.get("untrusted_task").is_none());
+    assert!(!serde_json::from_value::<TrailRun>(value.clone()).unwrap().untrusted_task);
+    value["untrusted_task"] = serde_json::Value::Bool(true);
+    let flagged: TrailRun = serde_json::from_value(value).unwrap();
+    assert!(flagged.untrusted_task);
+    assert_eq!(serde_json::to_value(flagged).unwrap()["untrusted_task"], true);
+}
+
+#[test]
 fn trail_child_runs() {
     let child = TrailRun {
         run: "019a7d2e-0000-7000-8000-000000000007".parse().unwrap(),
@@ -39,6 +50,7 @@ fn trail_child_runs() {
         goal: None,
         explored: 0,
         origin: provider::Origin { by: provider::Starter::Human { user: user("alice") }, channel: Some(channel()) },
+        untrusted_task: false,
         work_branch: None,
         limits: TrailLimits { steps: 20, ..TrailLimits::DEFAULT },
         state: RunState::Running,
@@ -182,6 +194,7 @@ fn routed_run() -> TrailRun {
             result: Some("done: clean".to_owned()),
         }],
         origin: provider::Origin { by: provider::Starter::Human { user: user("alice") }, channel: Some(channel()) },
+        untrusted_task: false,
         work_branch: Some(WorkBranch { name: format!("ants/dev-a/{}", other_thread()), by: user("dev-a") }),
         limits: TrailLimits { steps: 20, ..TrailLimits::DEFAULT },
         state: RunState::Done { result: serde_json::json!({"tag": "v1.2.0"}) },

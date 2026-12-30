@@ -275,6 +275,10 @@ impl Bus {
 
     /// Have dev-a conduct trails, sending nothing of its own.
     async fn conduct(&mut self) -> crate::trail::Trails {
+        self.conduct_with(Arc::new(|_| Box::pin(async { Ok(()) }))).await
+    }
+
+    async fn conduct_with(&mut self, outbox: crate::mcp::Outbox) -> crate::trail::Trails {
         let configs = [
             crate::hub::trails_config(),
             crate::hub::trail_runs_config(),
@@ -295,7 +299,7 @@ impl Bus {
             saves: crate::trail::SaveThrough::Bucket,
             humans: self.humans.clone(),
             colony: self.colony.clone(),
-            outbox: Arc::new(|_| Box::pin(async { Ok(()) })),
+            outbox,
             attempts: self.markers.clone(),
             workers: crate::trail::DEFAULT_WORKERS,
             notes: Arc::new(crate::stream::notes::JetStreamNotes::new(self.js.clone(), self.dev.clone())),

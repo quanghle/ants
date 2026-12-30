@@ -304,6 +304,7 @@ impl Conductor {
             args: Value::Null,
             owner: Some(human.clone()),
             origin: Origin { by: Starter::Human { user: human }, channel: None },
+            untrusted_task: false,
             thread,
             limits,
             spends_from: None,

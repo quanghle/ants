@@ -1488,6 +1488,211 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
 }
 
 #[tokio::test]
+async fn an_untrusted_task_s_own_run_notices_leave_its_thread_trusted_for_its_declarations() {
+    use crate::provider::origins::OriginStore;
+
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-own-run-notices");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let outbox: Outbox = Arc::new(move |message| {
+        let _ = tx.send(message);
+        Box::pin(async { Ok(()) })
+    });
+    let (trails, _) = super::saving::conducting_with_outbox(&server, outbox).await;
+    trails.with_tasks(stores.clone());
+    mcp.with_trails(trails.clone());
+    let origins = OriginStore::memory();
+    mcp.with_origins(origins.clone());
+    let mut draft = TaskDraft::new("Triage the issue", 2);
+    draft.untrusted = true;
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+    let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
+    let op = TaskOp::Change { task: task.clone(), change: assign };
+    applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op.clone())).await.unwrap());
+    let current = from_human();
+    mcp.settle_origin(&current, None).await.unwrap();
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let turn = mcp.begin_checked(&current).await.unwrap();
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let (ok, text) = call(&client, "run_trail", serde_json::json!({"goal": "Find a saved trail"})).await;
+    assert!(ok && text.contains("It runs untrusted"), "{text}");
+    let run = text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse().unwrap();
+    let driving = tokio::spawn({
+        let trails = trails.clone();
+        async move { trails.serve().await }
+    });
+    let navigator = tokio::time::timeout(std::time::Duration::from_secs(5), sent.recv()).await.unwrap().unwrap();
+    assert!(navigator.navigates.as_ref().is_some_and(|wake| wake.run == run));
+    assert_eq!(navigator.allow, None);
+    assert_eq!(navigator.thread_id, current.thread_id);
+    assert!(trails.run(&run).await.unwrap().unwrap().untrusted_task);
+    drop(turn);
+    mcp.settle_origin(&navigator, None).await.unwrap();
+    let turn = mcp.begin_checked(&navigator).await.unwrap();
+    assert_eq!(mcp.origin(&current.thread_id).unwrap().by, Starter::Human { user: ants_test_support::human() });
+    let (ok, text) = call(&client, "task_wait", serde_json::json!({"kind": "time", "deadline": "1h"})).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is parked")), "{text}");
+    let (ok, text) =
+        call(&client, "task", serde_json::json!({"action": "note", "task": task, "note": "refused"})).await;
+    assert!(!ok && text.contains("this thread works on task") && text.contains("untrusted origin"), "{text}");
+    let (ok, text) = call(&client, "navigate", serde_json::json!({"action": "finish", "reason": "done"})).await;
+    assert!(ok, "{text}");
+    let invitation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let message = sent.recv().await.unwrap();
+            if message.rating_of.as_ref() == Some(&run) {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(invitation.allow, None);
+    assert!(invitation.text.contains("declare where the task stands: task_done, task_wait or task_release"));
+    drop(turn);
+    mcp.settle_origin(&invitation, None).await.unwrap();
+    let turn = mcp.begin_checked(&invitation).await.unwrap();
+    assert_eq!(mcp.origin(&current.thread_id).unwrap().by, Starter::Human { user: ants_test_support::human() });
+    let (ok, text) =
+        call(&client, "task", serde_json::json!({"action": "note", "task": task, "note": "refused"})).await;
+    assert!(!ok && text.contains("untrusted origin"), "{text}");
+    let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "not mine"})).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is released")), "{text}");
+    let stored = origins.get(&current.thread_id).await.unwrap().unwrap();
+    assert_eq!(stored.origin.by, Starter::Human { user: ants_test_support::human() });
+    drop(turn);
+    applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let _turn = mcp.begin_checked(&current).await.unwrap();
+    let link = TaskOp::Change { task: task.clone(), change: TaskChange::AttemptTrailRun { run } };
+    let request = TaskRequest {
+        fence: entry(&stores, "dev-a", &task).await.unwrap().fence,
+        thread_id: Some(current.thread_id.clone()),
+        ..TaskRequest::new(&Requester::Ant(user("dev-a")), link)
+    };
+    applied(asker.ask(&request).await.unwrap());
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "triaged"})).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is closed as done")), "{text}");
+    driving.abort();
+    let _ = driving.await;
+}
+
+#[tokio::test]
+async fn an_untrusted_task_run_s_child_narrows_its_fresh_thread_at_its_invitation() {
+    use crate::provider::origins::OriginStore;
+
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-child-run-notice");
+    let (mcp, asker, _) = serving(&home, "dev-a", &server).await;
+    let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let outbox: Outbox = Arc::new(move |message| {
+        let _ = tx.send(message);
+        Box::pin(async { Ok(()) })
+    });
+    let (trails, _) = super::saving::conducting_with_outbox(&server, outbox).await;
+    mcp.with_trails(trails.clone());
+    let origins = OriginStore::memory();
+    mcp.with_origins(origins.clone());
+    let current = from_human();
+    mcp.settle_origin(&current, None).await.unwrap();
+    let turn = mcp.begin_checked(&current).await.unwrap();
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    for (name, body) in [("parent", "await trail(\"child\")"), ("child", "1")] {
+        let script = format!("meta = {{\"name\": \"{name}\", \"description\": \"{name}\", \"phases\": []}}\n{body}\n");
+        let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": name, "script": script})).await;
+        assert!(ok, "{text}");
+    }
+    let mut draft = TaskDraft::new("Triage the issue", 2);
+    draft.untrusted = true;
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+    let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
+    let op = TaskOp::Change { task: task.clone(), change: assign };
+    applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    drop(turn);
+    let _turn = mcp.begin_checked(&current).await.unwrap();
+    let (ok, text) = call(&client, "run_trail", serde_json::json!({"name": "parent"})).await;
+    assert!(ok && text.contains("It runs untrusted"), "{text}");
+    let parent = text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse().unwrap();
+    let driving = tokio::spawn({
+        let trails = trails.clone();
+        async move { trails.serve().await }
+    });
+    let invitation = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let message = sent.recv().await.unwrap();
+            let Some(child) = &message.rating_of else { continue };
+            if *child != parent {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let child = invitation.rating_of.as_ref().unwrap();
+    let header = trails.run(child).await.unwrap().unwrap();
+    assert_eq!(header.parent.as_ref().unwrap().run, parent);
+    assert_eq!(header.thread, invitation.thread_id);
+    assert_ne!(header.thread, current.thread_id);
+    assert!(!header.untrusted_task);
+    assert_eq!(header.origin.by, Starter::Webhook { user: user("dev-b") });
+    assert_eq!(invitation.allow, Some(ants_proto::WEBHOOK_ALLOW.map(str::to_owned).to_vec()));
+    assert!(origins.get(&header.thread).await.unwrap().is_none());
+    mcp.settle_origin(&invitation, None).await.unwrap();
+    assert_eq!(origins.get(&header.thread).await.unwrap().unwrap().origin.by, Starter::Webhook { user: user("dev-a") });
+    assert_eq!(
+        origins.get(&current.thread_id).await.unwrap().unwrap().origin.by,
+        Starter::Human { user: ants_test_support::human() }
+    );
+    driving.abort();
+    let _ = driving.await;
+}
+
+#[tokio::test]
+async fn a_different_colony_navigator_is_narrowed_even_for_an_untrusted_task_run() {
+    use crate::trail::StartRun;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let outbox: Outbox = Arc::new(move |message| {
+        let _ = tx.send(message);
+        Box::pin(async { Ok(()) })
+    });
+    let (trails, _) = super::saving::conducting_with_navigator(&server, outbox, user("nav")).await;
+    let thread = ThreadId::generate();
+    let run = trails
+        .start(StartRun {
+            trail: ants_proto::TrailSource::Goal("Find a saved trail".to_owned()),
+            args: serde_json::Value::Null,
+            owner: Some(ants_test_support::human()),
+            origin: Origin { by: Starter::Webhook { user: user("dev-b") }, channel: None },
+            untrusted_task: true,
+            thread: thread.clone(),
+            limits: ants_proto::TrailLimits::default(),
+            spends_from: None,
+            work_branch: None,
+        })
+        .await
+        .unwrap();
+    let driving = tokio::spawn({
+        let trails = trails.clone();
+        async move { trails.serve().await }
+    });
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(10), sent.recv()).await.unwrap().unwrap();
+    assert_eq!(wake.to, user("nav"));
+    assert_eq!(wake.thread_id, thread);
+    assert_eq!(wake.navigates.as_ref().unwrap().run, run);
+    assert_eq!(wake.allow, Some(ants_proto::WEBHOOK_ALLOW.map(str::to_owned).to_vec()));
+    driving.abort();
+    let _ = driving.await;
+}
+
+#[tokio::test]
 async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_changes_only_its_own_task() {
     let Some(server) = NatsServer::start() else { return };
     let home = home("tasks-attempt-untrusted");

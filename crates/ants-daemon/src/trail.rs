@@ -131,6 +131,9 @@ pub struct StartRun {
     /// Where the starting thread came from: a run from an untrusted thread runs only saved trails, and its steps are
     /// as untrusted as that thread.
     pub origin: Origin,
+    /// The starting thread was trusted and only its task attempt made the run untrusted. Its own notices leave that
+    /// thread alone; steps and child runs still inherit the run's trust.
+    pub untrusted_task: bool,
     /// The thread the run reports on.
     pub thread: ThreadId,
     pub limits: TrailLimits,

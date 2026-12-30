@@ -49,6 +49,7 @@ fn record(conductor: &UserId, trail: Option<&str>, state: RunState, started: chr
         route: vec![leg],
         owner: Some(p("alice")),
         origin: Origin { by: Starter::Human { user: p("alice") }, channel: None },
+        untrusted_task: false,
         phase: Some("build".to_owned()),
         steps: 2,
         turns: 7,

@@ -330,6 +330,117 @@ async fn a_run_s_rating_invitation_rates_it_under_a_webhook_s_own_rules() {
     assert_eq!(kept, Some(vec!["read:*".to_owned()]), "the thread keeps its webhook's rules");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_conductor_s_own_navigation_does_not_narrow_or_spread_from_its_thread() {
+    use ants_proto::{NavigationKind, NavigatorWake, RunId};
+
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let trails = bus.conduct().await;
+    let (launch, _, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let human = ants_test_support::human();
+    let thread = ThreadId::generate();
+    let (first, _) = bus.send(&thread, "start").await;
+    let own = Envelope::on_thread(thread.clone(), bus.dev.clone(), bus.dev.clone(), "navigate")
+        .with_owner(Some(human.clone()))
+        .with_allow(None);
+    let own = Envelope {
+        navigates: Some(Box::new(NavigatorWake {
+            run: RunId::generate(),
+            kind: NavigationKind::Start,
+            place: None,
+            since: chrono::Utc::now(),
+        })),
+        ..own
+    };
+    let run = ants_proto::TrailRun {
+        thread: thread.clone(),
+        origin: ants_proto::provider::Origin {
+            by: ants_proto::provider::Starter::Webhook { user: "dev-b".parse().unwrap() },
+            channel: None,
+        },
+        untrusted_task: true,
+        ..ants_test_support::trail_run(
+            &bus.dev,
+            None,
+            ants_proto::RunState::Done { result: serde_json::json!(1) },
+            chrono::Utc::now(),
+        )
+    };
+    let runs = bus.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    runs.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+    let invitation = crate::trail::invitation(&bus.dev, &run, Some(false)).unwrap();
+    assert!(trails.invites(&invitation).await);
+    assert_eq!(invitation.allow, None);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!(reply.in_reply_to, Some(first.id));
+        for notice in [&own, &invitation] {
+            let seq = bus::publish_json(&bus.js, notice.subject(), notice, None).await.unwrap();
+            let reply = next_envelope(&mut replies).await;
+            assert_eq!(reply.in_reply_to, Some(notice.id));
+            assert_eq!(reply.allow, None, "the conductor's own notice does not spread its run's allowance");
+            bus.until_acked(seq).await;
+            assert_eq!(bus.ledger.narrowed(&thread, None).await.unwrap(), None);
+        }
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scheduled_goal_s_first_own_wake_narrows_its_thread_and_keeps_its_webhook_origin() {
+    use ants_proto::{TrailLimits, TrailStart};
+
+    use crate::provider::origins::OriginStore;
+
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let trails = bus.conduct_with(outbox.clone()).await;
+    let home = bus._server.dir().join("scheduled-origin");
+    std::fs::create_dir_all(&home).unwrap();
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    let mcp =
+        Mcp::start(bus.dev.clone(), &home, outbox, bus.colony.clone(), notes, bus.humans.clone(), None).await.unwrap();
+    let origins = OriginStore::memory();
+    mcp.with_origins(origins.clone());
+    mcp.with_trails(trails.clone());
+    bus.mcp = Some(mcp);
+    let start = TrailStart {
+        trail: None,
+        goal: Some("Find a saved trail".to_owned()),
+        args: serde_json::Value::Null,
+        limits: TrailLimits::default(),
+    };
+    let firing = Envelope::new("nightly".parse().unwrap(), bus.dev.clone(), "firing")
+        .from_webhook()
+        .with_owner(Some(ants_test_support::human()))
+        .starting(Some(start));
+    bus::publish_json(&bus.js, firing.subject(), &firing, None).await.unwrap();
+    let driving = tokio::spawn({
+        let trails = trails.clone();
+        async move { trails.serve().await }
+    });
+    let (launch, _, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!(reply.thread_id, firing.thread_id);
+        assert_eq!(reply.allow, Some(WEBHOOK_ALLOW.map(str::to_owned).to_vec()));
+        let stored = origins.get(&firing.thread_id).await.unwrap().unwrap();
+        assert_eq!(stored.origin.by, ants_proto::provider::Starter::Webhook { user: bus.dev.clone() });
+        assert_eq!(bus.ledger.narrowed(&firing.thread_id, None).await.unwrap(), reply.allow);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    driving.abort();
+    let _ = driving.await;
+}
+
 /// The reply answering a step of another conductor's run tells what the runs started answering it spent.
 #[tokio::test]
 async fn the_reply_to_a_step_tells_what_the_runs_started_answering_it_spent() {
