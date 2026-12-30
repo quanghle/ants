@@ -61,6 +61,12 @@ edges of removed trails remain listed and marked `removed` until they fade.
 `GET /v1/colonies/{c}/trail-map/places/{place}` reads a saved place's description, up to five live fork tips
 and matching dream proposals. It optionally takes `outcome`, validated against the saved place; a place of an
 unsaved trail is `404`, and invalid place or outcome selectors are `400`.
+`GET /v1/colonies/{c}/trail-map/proposals` lists all dream proposals when no selector is given, including proposals
+for saved or removed places with no recorded edges. `from` (or `place`) includes proposals touching the selected place
+even without edges; `outcome` alone scopes by the endpoints of matching edges, and no matching edge means no proposals.
+With both selectors, the selected place and the endpoints of matching edges apply. The page takes `cursor` and `limit`
+(1–1000); each item carries the proposing ant, dream and standing (`state`, `reason`, `since` and `humans`). Missing
+or failed map storage is `503`, not an empty success.
 `PUT /trail-map/edges/{id}` takes `TrailMapMarkRequest`: `mark` is `pinned`, `banned` or null (unpin).
 An edge no run took may be named with `new` and explicit `edge` or `to`, optional `from` and `outcome`,
 or posted to `/trail-map/edges`.
@@ -812,6 +818,8 @@ humans first, then the open, then the deferred, each with its kind and summary, 
 and its reason (`proposed to humans by the navigator nav 2h ago, finding 3.1: …`). Only that ant answers its finding;
 a human carries a proposal out with `ants trail save FILE`, `ants trail rm NAME`, `ants trail place retire PLACE` or
 `ants trail map pin EDGE`. The summary line counts them, and `ants doctor`'s `trail map` check too.
+The public proposal page uses the same ordering and scoping as that listing: unfiltered proposals include places
+with no edges; an outcome alone finds proposals only through matching edges.
 
 ### The map under load
 

@@ -122,11 +122,7 @@ pub(crate) async fn show(js: &jetstream::Context, args: &MapArgs, now: DateTime<
             tips.push([tip.id.to_string(), tip.writer.to_string(), super::tips::votes(ranked), text]);
         }
     }
-    let shown_places: Option<Vec<Place>> = (args.place.is_some() || args.outcome.is_some()).then(|| {
-        let given = args.place.as_ref().and_then(Leaving::place).cloned();
-        let edges = edges.iter().flat_map(|listed| listed.summary.edge.from.iter().chain([&listed.summary.edge.to]));
-        given.into_iter().chain(edges.cloned()).collect()
-    });
+    let shown_places = proposals::shown_places(args.place.as_ref(), args.outcome.as_deref(), &edges);
     let proposals = proposals::listed(&map, shown_places.as_deref());
     Ok(Shown {
         args: args.clone(),

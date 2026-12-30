@@ -9,6 +9,37 @@ use serde_json::{Value, json};
 fn principal() -> CursorPrincipal {
     CursorPrincipal { kind: "human".into(), name: "alice".into(), device: Some("dev-1".into()) }
 }
+
+#[test]
+fn whole_map_proposals_route_is_distinct_from_place_and_edge_reads() {
+    let path = "/v1/colonies/A/trail-map/proposals";
+    let proposal_route = route("GET", path).expect("whole-map proposal route");
+    assert_eq!((proposal_route.request, proposal_route.answer), (None, "TrailMapProposalPage"));
+    assert_eq!(proposal_route.policy.capability, Some(Capability::TrailsRead));
+    assert!(proposal_route.allows(Some(Role::Web)) && proposal_route.allows(Some(Role::Ant)));
+    assert!(!proposal_route.allows(Some(Role::Forge)));
+    assert!(proposal_route.errors.contains(&ErrorCode::Unavailable));
+    assert!(proposal_route.errors.contains(&ErrorCode::InvalidCursor));
+    let document = openapi();
+    let operation = &document["paths"]["/v1/colonies/{c}/trail-map/proposals"]["get"];
+    for name in ["from", "place", "outcome", "cursor", "limit"] {
+        assert!(operation["parameters"].as_array().unwrap().iter().any(|v| v["name"] == name), "{name}");
+    }
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TrailMapProposalPage"
+    );
+    let proposal = json!({"ant":"nav","dream":3,"finding":"3.1","kind":"pave","places":[{"trail":"removed","at":"fix"}],"summary":"script it","state":"proposed","reason":"because","since":"2026-01-01T00:00:00Z","humans":true});
+    assert!(validate("TrailMapProposalPage", &json!({"items":[proposal]})).is_empty());
+    assert!(!validate("TrailMapProposalPage", &json!({"items":[{"ant":"nav","dream":3}]})).is_empty());
+    assert_eq!(route("GET", "/v1/colonies/A/trail-map/places/removed%40fix").unwrap().answer, "TrailMapPlace");
+    assert_eq!(route("GET", "/v1/colonies/A/trail-map").unwrap().answer, "TrailMapPage");
+    assert_eq!(
+        document["components"]["schemas"]["TrailMapPlace"]["properties"]["proposals"]["items"]["$ref"],
+        "#/components/schemas/TrailMapProposal"
+    );
+}
+
 fn source(kind: &str) -> Position {
     Position { pos: 42, source: CursorSource { kind: kind.into(), incarnation: "source-1".into() } }
 }
@@ -49,6 +80,30 @@ fn board_questions_and_ranked_tips_are_scoped_public_pages() {
     assert!(!validate("TrailTipPage", &json!({"items":[{"status":"live"}]})).is_empty());
     let open = json!({"id":"019a7d2e-0000-7000-8000-000000000007","seq":2,"at":"2026-01-01T00:00:00Z","thread":"thread","from":"dev-a","to":"alice","questions":{"questions":[]}});
     assert!(validate("BoardQuestionPage", &json!({"items":[open]})).is_empty());
+}
+
+#[test]
+fn whole_map_proposals_are_a_scoped_public_page_with_the_proposal_wire() {
+    let path = "/v1/colonies/{c}/trail-map/proposals";
+    let route = route("GET", "/v1/colonies/A/trail-map/proposals").unwrap();
+    assert_eq!((route.answer, route.request), ("TrailMapProposalPage", None));
+    assert_eq!(route.policy.capability, Some(Capability::TrailsRead));
+    assert_eq!(route.scopes, &["trail-runs"]);
+    assert!(route.allows(Some(Role::Web)) && route.allows(Some(Role::Ant)));
+    assert!(!route.allows(Some(Role::Forge)));
+    assert!(route.errors.contains(&ErrorCode::Unavailable) && route.errors.contains(&ErrorCode::InvalidCursor));
+    let doc = openapi();
+    let op = &doc["paths"][path]["get"];
+    assert_eq!(
+        op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TrailMapProposalPage"
+    );
+    for name in ["from", "place", "outcome", "cursor", "limit"] {
+        assert!(op["parameters"].as_array().unwrap().iter().any(|v| v["name"] == name), "{name}");
+    }
+    let item = json!({"ant":"nav","dream":3,"finding":"3.1","kind":"pave","places":[{"trail":"removed","at":"fix"}],"summary":"script it","state":"proposed","reason":"because","since":"2026-01-01T00:00:00Z","humans":true});
+    assert!(validate("TrailMapProposalPage", &json!({"items":[item]})).is_empty());
+    assert!(!validate("TrailMapProposalPage", &json!({"items":[{"ant":"nav","dream":3}]})).is_empty());
 }
 
 #[test]

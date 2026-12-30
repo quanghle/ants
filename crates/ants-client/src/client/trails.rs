@@ -1,10 +1,11 @@
-//! Public trail run details and saved map places, read without the bus.
+//! Public trail run details and map places and proposals, read without the bus.
 
-use ants_proto::api::{Page, TrailMapPlace, TrailRunPending};
+use ants_proto::api::{Page, TrailMapPlace, TrailMapProposal, TrailRunPending};
 use ants_proto::{JournalEntry, RunId, TrailRun};
 
 use super::Client;
 use crate::error::Error;
+use crate::trails::map::Leaving;
 
 impl Client {
     /// The journal of `run`, in call order across all service pages.
@@ -84,5 +85,31 @@ impl Client {
             None => format!("trail-map/places/{place}"),
         };
         self.public("reading a trail map place", "GET", &path, None::<&()>, None).await
+    }
+
+    /// Dream proposals across the whole map, or touching a selected place or the edges of an outcome. An absent
+    /// route or failed store is an error, not an empty list; an empty list means no proposals matched.
+    pub async fn trail_map_proposals(
+        &self,
+        from: Option<&Leaving>,
+        outcome: Option<&str>,
+    ) -> Result<Vec<TrailMapProposal>, Error> {
+        const WHAT: &str = "reading trail map proposals";
+        if !self.http() {
+            return Err(Error::invalid(WHAT, "trail map proposals require HTTP"));
+        }
+        let mut query = Vec::new();
+        if let Some(from) = from {
+            query.push(format!("from={}", ants_proto::api::encode_query(&from.to_string())));
+        }
+        if let Some(outcome) = outcome {
+            query.push(format!("outcome={}", ants_proto::api::encode_query(outcome)));
+        }
+        let mut tail = "trail-map/proposals".to_owned();
+        if !query.is_empty() {
+            tail.push('?');
+            tail.push_str(&query.join("&"));
+        }
+        self.public_page_mode(WHAT, &tail, true).await
     }
 }

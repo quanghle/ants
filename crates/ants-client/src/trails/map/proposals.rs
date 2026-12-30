@@ -5,6 +5,8 @@
 use ants_proto::{MapProposal, Place, ProposalState, TrailMap, UserId};
 use serde::{Deserialize, Serialize};
 
+use super::{Leaving, Listed};
+
 /// A proposal of an ant's dream, as listed: the ant and its dream, and the proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposed {
@@ -39,6 +41,16 @@ pub fn listed(map: &TrailMap, places: Option<&[Place]>) -> Vec<Proposed> {
         key(a).cmp(&key(b))
     });
     listed
+}
+
+/// The places shown by a map listing: all proposals with no selector, otherwise the selected place and the ends of
+/// matching edges, including a selected place with no edges. An outcome alone scopes by the edges it matched.
+pub fn shown_places(from: Option<&Leaving>, outcome: Option<&str>, edges: &[Listed]) -> Option<Vec<Place>> {
+    (from.is_some() || outcome.is_some()).then(|| {
+        let given = from.and_then(Leaving::place).cloned();
+        let edges = edges.iter().flat_map(|listed| listed.summary.edge.from.iter().chain([&listed.summary.edge.to]));
+        given.into_iter().chain(edges.cloned()).collect()
+    })
 }
 
 /// Where a proposal stands, before its age and reason: `open with dev-a`, `deferred by dev-a`, `proposed to humans
@@ -107,5 +119,54 @@ mod tests {
             (json["ant"].as_str(), json["finding"].as_str(), json["state"].as_str()),
             (Some("nav"), Some("2.1"), Some("proposed"))
         );
+    }
+
+    #[test]
+    fn whole_map_and_scoped_proposals_keep_places_without_edges_and_outcome_endpoints() {
+        use ants_proto::{EdgeMark, MapEdge, MapMark};
+
+        let mut map = TrailMap::new(at());
+        let held = |ant: &str, proposals| MapProposals { ant: ant.parse().unwrap(), dream: 3, at: at(), proposals };
+        map.add(MapRecord::Proposals(held(
+            "dev-a",
+            vec![
+                proposal("3.1", ProposalKind::Pave, &["alone@fix"], ProposalState::Open),
+                proposal("3.2", ProposalKind::Pave, &["removed@old"], ProposalState::Open),
+                proposal("3.3", ProposalKind::UnusedPlaces, &["elsewhere"], ProposalState::Deferred),
+            ],
+        )));
+        map.add(MapRecord::Proposals(held(
+            "nav",
+            vec![proposal("3.4", ProposalKind::Pave, &["target"], ProposalState::Proposed)],
+        )));
+        let edge = MapEdge {
+            from: Some("source".parse().unwrap()),
+            outcome: Some("bug".to_owned()),
+            to: "target".parse().unwrap(),
+        };
+        map.add(MapRecord::Mark(MapMark {
+            edge,
+            mark: EdgeMark::Pinned,
+            by: "alice".parse().unwrap(),
+            why: None,
+            at: at(),
+        }));
+        let ids = |from: Option<&Leaving>, outcome: Option<&str>| {
+            let edges = super::super::listed(&map, from, outcome);
+            listed(&map, shown_places(from, outcome, &edges).as_deref())
+                .into_iter()
+                .map(|p| p.proposal.finding)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(None, None), ["3.4", "3.1", "3.2", "3.3"]);
+        let alone = Leaving::Place("alone@fix".parse().unwrap());
+        assert_eq!(ids(Some(&alone), None), ["3.1"]);
+        assert_eq!(ids(Some(&alone), Some("absent")), ["3.1"]);
+        let removed = Leaving::Place("removed@old".parse().unwrap());
+        assert_eq!(ids(Some(&removed), None), ["3.2"]);
+        assert_eq!(ids(None, Some("bug")), ["3.4"]);
+        assert!(ids(None, Some("absent")).is_empty());
+        assert!(ids(Some(&Leaving::Start), Some("bug")).is_empty());
+        assert!(ids(Some(&Leaving::Start), None).is_empty());
     }
 }

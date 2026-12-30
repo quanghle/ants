@@ -253,7 +253,7 @@ pub struct TrailMapPlace {
     pub proposals: Vec<TrailMapProposal>,
 }
 
-/// A dream proposal touching a place, with its ant and dream as well as the wire proposal.
+/// A dream proposal, with its ant and dream as well as the wire proposal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TrailMapProposal {
     pub ant: crate::UserId,

@@ -366,7 +366,12 @@ Trail detail is `GET …/trails/{name}` (`SavedTrail`, revision `ETag`, missing 
 `GET …/trail-map/places/{place}` returns `TrailMapPlace`: the selected saved place, its description (the trail's
 when no place description is declared), live fork tips in rank order (up to five), and matching dream proposals
 in shared map order. It accepts optional `outcome` and validates it against the saved place; invalid selectors
-are `400`, an unsaved trail `404`. `GET …/trail-runs/{id}/journal` returns `TrailJournalPage`, its call
+are `400`, an unsaved trail `404`. `GET …/trail-map/proposals` returns `TrailMapProposalPage`: all dream proposals
+without selectors, including those naming saved or removed places with no recorded edges. It accepts `from` (`place`
+is an alias) and `outcome`: a selected place includes its own proposals even without edges; an outcome scopes to
+the ends of matching edges, including with `start`. The proposal items retain their ant, dream and standing
+(`state`, `reason`, `since` and `humans`). The page takes `cursor` and `limit` (1–1000); missing or unreadable
+map storage is `503 unavailable`, never an empty result. `GET …/trail-runs/{id}/journal` returns `TrailJournalPage`, its call
 entries oldest by call, including answered calls of finished runs. `GET …/trail-runs/{id}/pending` returns
 `TrailRunPending`, with `pending` and `queued`, empty for finished runs and never exposing a session dump.
 `GET …/trail-runs/{id}/children` returns `TrailRunPage`, selected by both conductor and parent. Journal and

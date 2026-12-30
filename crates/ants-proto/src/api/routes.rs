@@ -527,7 +527,8 @@ const fn route(
             || same_path(path, "/v1/colonies/{c}/trail-runs/{id}/journal")
             || same_path(path, "/v1/colonies/{c}/trail-runs/{id}/children")
             || same_path(path, "/v1/colonies/{c}/boards/{b}/questions")
-            || same_path(path, "/v1/colonies/{c}/trail-map"))
+            || same_path(path, "/v1/colonies/{c}/trail-map")
+            || same_path(path, "/v1/colonies/{c}/trail-map/proposals"))
     {
         TRAIL_PAGE_ERRORS
     } else if method.as_bytes()[0] == b'G'
@@ -964,6 +965,7 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/v1/colonies/{c}/trail-map", None, "TrailMapPage", trails(), &["trail-runs"]),
     route("GET", "/v1/colonies/{c}/trail-map/places/{place}", None, "TrailMapPlace", trails(), &["trail-runs"]),
+    route("GET", "/v1/colonies/{c}/trail-map/proposals", None, "TrailMapProposalPage", trails(), &["trail-runs"]),
     route(
         "POST",
         "/v1/colonies/{c}/trail-map/edges",

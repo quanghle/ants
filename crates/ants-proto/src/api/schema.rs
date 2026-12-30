@@ -127,7 +127,7 @@ fn trail_parameters(path: &str, params: &mut Vec<Value>) {
         params.push(json!({"name":"key","in":"query","schema":{"type":"string","minLength":1},"description":"Only tips under this exact tip key; trail-wide tips have no key."}));
         params.push(json!({"name":"all","in":"query","schema":{"type":"boolean","default":false},"description":"Include retired tips after live tips."}));
     }
-    if path.ends_with("/trail-map") {
+    if path.ends_with("/trail-map") || path.ends_with("/trail-map/proposals") {
         if let Some(limit) = params.iter_mut().find(|param| param["name"] == "limit") {
             limit["schema"]["maximum"] = json!(1000);
         }
@@ -567,6 +567,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "TrailJournalPage" => page!(crate::JournalEntry),
         "TrailRunPending" => add::<super::TrailRunPending>(components),
         "TrailMapPlace" => add::<super::TrailMapPlace>(components),
+        "TrailMapProposalPage" => page!(super::TrailMapProposal),
         "ColonyPage" => page!(crate::ColonyEntry),
         "AdminOrderPage" => page!(crate::AdminOrderItem),
         "MovePage" => page!(crate::Move),

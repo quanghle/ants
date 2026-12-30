@@ -440,6 +440,7 @@ async fn map_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Respo
     let op = http.op();
     match (route.method, route.path) {
         ("GET", "/v1/colonies/{c}/trail-map") => map(js, js_domain, path).await,
+        ("GET", "/v1/colonies/{c}/trail-map/proposals") => map_proposals(js, js_domain, path).await,
         ("GET", "/v1/colonies/{c}/trail-map/places/{place}") => {
             let selected = name
                 .as_deref()
@@ -1142,6 +1143,28 @@ async fn map(
     domain: Option<&ants_proto::JsDomain>,
     path: &str,
 ) -> ApiResult<Response<Body>> {
+    let (from, outcome) = map_selectors(path)?;
+    let colony = saved(js, domain).await.map_err(internal)?;
+    if let Some(ants_client::trails::map::Leaving::Place(place)) = &from {
+        validate_place(place, outcome.as_deref(), &colony, false)?;
+    }
+    let mut map = map_records(js, domain).await?;
+    map.saved(colony.iter().map(|trail| trail.name.clone()));
+    let listed = ants_client::trails::map::listed(&map, from.as_ref(), outcome.as_deref());
+    let items = listed
+        .into_iter()
+        .map(|listed| api::TrailMapEdge { summary: listed.summary, id: listed.id, rate: listed.rate })
+        .collect();
+    let page: api::Page<api::TrailMapEdge> = page_value(items, path)?;
+    json(api::TrailMapPage {
+        edges: page.items.clone(),
+        items: page.items,
+        retired: map.retired().cloned().collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+fn map_selectors(path: &str) -> ApiResult<(Option<ants_client::trails::map::Leaving>, Option<String>)> {
     let from = query(path, "from")
         .into_iter()
         .chain(query(path, "place"))
@@ -1163,29 +1186,48 @@ async fn map(
     if outcome.as_deref().is_some_and(|outcome| !ants_proto::is_outcome_name(outcome)) {
         return Err(failure(ErrorCode::InvalidRequest));
     }
-    let colony = saved(js, domain).await.map_err(internal)?;
+    Ok((from, outcome))
+}
+
+async fn map_records(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+) -> ApiResult<ants_proto::TrailMap> {
+    let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
+    let entries = kv.lasts(">").await.map_err(internal)?;
+    Ok(ants_client::trails::map::read(
+        Utc::now(),
+        entries.messages.into_iter().filter_map(|message| Some((message.key, message.value?))),
+    ))
+}
+
+async fn map_proposals(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    path: &str,
+) -> ApiResult<Response<Body>> {
+    use ants_client::trails::map::{listed, proposals};
+
+    let (from, outcome) = map_selectors(path)?;
+    let colony = if from.is_some() || outcome.is_some() { saved(js, domain).await.map_err(internal)? } else { vec![] };
     if let Some(ants_client::trails::map::Leaving::Place(place)) = &from {
         validate_place(place, outcome.as_deref(), &colony, false)?;
     }
-    let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
-    let entries = kv.lasts(">").await.map_err(internal)?;
-    let mut map = ants_client::trails::map::read(
-        Utc::now(),
-        entries.messages.into_iter().filter_map(|message| Some((message.key, message.value?))),
-    );
-    map.saved(colony.iter().map(|trail| trail.name.clone()));
-    let listed = ants_client::trails::map::listed(&map, from.as_ref(), outcome.as_deref());
-    let items = listed
+    let mut map = map_records(js, domain).await?;
+    if from.is_some() || outcome.is_some() {
+        map.saved(colony.iter().map(|trail| trail.name.clone()));
+    }
+    let places = if from.is_some() || outcome.is_some() {
+        let edges = listed(&map, from.as_ref(), outcome.as_deref());
+        proposals::shown_places(from.as_ref(), outcome.as_deref(), &edges)
+    } else {
+        None
+    };
+    let items = proposals::listed(&map, places.as_deref())
         .into_iter()
-        .map(|listed| api::TrailMapEdge { summary: listed.summary, id: listed.id, rate: listed.rate })
+        .map(|proposed| api::TrailMapProposal { ant: proposed.ant, dream: proposed.dream, proposal: proposed.proposal })
         .collect();
-    let page: api::Page<api::TrailMapEdge> = page_value(items, path)?;
-    json(api::TrailMapPage {
-        edges: page.items.clone(),
-        items: page.items,
-        retired: map.retired().cloned().collect(),
-        next_cursor: page.next_cursor,
-    })
+    page(items, path)
 }
 
 async fn map_place(
@@ -1217,12 +1259,7 @@ async fn map_place(
         .take(5)
         .map(|ranked| ranked.tip.clone())
         .collect();
-    let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
-    let entries = kv.lasts(">").await.map_err(internal)?;
-    let map = ants_client::trails::map::read(
-        Utc::now(),
-        entries.messages.into_iter().filter_map(|message| Some((message.key, message.value?))),
-    );
+    let map = map_records(js, domain).await?;
     let proposals = ants_client::trails::map::proposals::listed(&map, Some(std::slice::from_ref(place)))
         .into_iter()
         .map(|proposed| api::TrailMapProposal { ant: proposed.ant, dream: proposed.dream, proposal: proposed.proposal })

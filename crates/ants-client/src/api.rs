@@ -152,8 +152,24 @@ pub trait Api {
 
 /// Call a public route and decode its JSON, preserving typed service errors and absent responses.
 pub async fn http_json(api: &dyn Api, request: HttpRequest) -> Result<Option<serde_json::Value>, ApiError> {
+    http_json_mode(api, request, false).await
+}
+
+/// A required public route: a 404 is a typed error rather than an absent resource.
+pub(crate) async fn http_json_required(
+    api: &dyn Api,
+    request: HttpRequest,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    http_json_mode(api, request, true).await
+}
+
+async fn http_json_mode(
+    api: &dyn Api,
+    request: HttpRequest,
+    required: bool,
+) -> Result<Option<serde_json::Value>, ApiError> {
     let answer = api.call(request).await?;
-    if answer.status == 404 {
+    if answer.status == 404 && !required {
         return Ok(None);
     }
     if answer.status >= 400 {

@@ -174,6 +174,99 @@ fn public_http_board_questions_and_ranked_tips_follow_all_pages_without_bus() {
 }
 
 #[test]
+fn public_trail_map_proposals_follow_pages_and_preserve_failures() {
+    use ants_proto::api::TrailMapProposal;
+    use serde_json::json;
+
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>, bool);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            self.1
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let (status, value) = if request.path.contains("outcome=missing") {
+                (404, json!({"type":"about:blank","code":"not_found","title":"not found","status":404}))
+            } else if request.path.contains("outcome=failed") {
+                (503, json!({"type":"about:blank","code":"unavailable","title":"unavailable","status":503}))
+            } else if request.path.contains("outcome=repeat") {
+                (200, json!({"items":[],"next_cursor":"repeat"}))
+            } else if request.path.contains("cursor=next") {
+                (200, json!({"items":[]}))
+            } else {
+                let item = TrailMapProposal {
+                    ant: p("nav"),
+                    dream: 3,
+                    proposal: ants_proto::MapProposal {
+                        finding: "3.1".into(),
+                        kind: ants_proto::ProposalKind::Pave,
+                        places: vec!["removed@fix".parse().unwrap()],
+                        summary: "script it".into(),
+                        state: ants_proto::ProposalState::Proposed,
+                        reason: Some("because".into()),
+                        since: "2026-01-01T00:00:00Z".parse().unwrap(),
+                        humans: true,
+                    },
+                };
+                (200, json!({"items":[item],"next_cursor":"next"}))
+            };
+            Box::pin(async move { Ok(HttpAnswer::new(status, serde_json::to_vec(&value).unwrap())) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no bus")
+        }
+    }
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let client = Client::new(
+        Rc::new(Http(calls.clone(), true)),
+        Session {
+            human: p("alice"),
+            domain: None,
+            account: Some("A".into()),
+            name: "cli".into(),
+            capabilities: crate::device::Capabilities::all(),
+            web: true,
+        },
+    );
+    let all = block_on(client.trail_map_proposals(None, None)).unwrap();
+    assert_eq!((all.len(), all[0].ant.as_str(), all[0].dream), (1, "nav", 3));
+    assert_eq!(all[0].proposal.state, ants_proto::ProposalState::Proposed);
+    assert_eq!(all[0].proposal.places[0].to_string(), "removed@fix");
+    let from = crate::trails::map::Leaving::Place("demo@fix".parse().unwrap());
+    assert_eq!(block_on(client.trail_map_proposals(Some(&from), Some("bug & more"))).unwrap(), all);
+    assert_eq!(block_on(client.trail_map_proposals(Some(&crate::trails::map::Leaving::Start), None)).unwrap(), all);
+    assert!(matches!(
+        block_on(client.trail_map_proposals(None, Some("failed"))).unwrap_err().kind,
+        ErrorKind::Api(ApiError::Problem(problem)) if problem.problem.code == ants_proto::api::ErrorCode::Unavailable
+    ));
+    assert!(matches!(
+        block_on(client.trail_map_proposals(None, Some("missing"))).unwrap_err().kind,
+        ErrorKind::Api(ApiError::Problem(problem)) if problem.problem.code == ants_proto::api::ErrorCode::NotFound
+    ));
+    assert!(block_on(client.trail_map_proposals(None, Some("repeat"))).is_err());
+    let bus = Client::new(Rc::new(Http(calls.clone(), false)), client.session().clone());
+    assert!(matches!(
+        block_on(bus.trail_map_proposals(None, None)).unwrap_err().kind,
+        ErrorKind::Invalid(reason) if reason == "trail map proposals require HTTP"
+    ));
+    assert_eq!(
+        calls.borrow().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/v1/colonies/A/trail-map/proposals",
+            "/v1/colonies/A/trail-map/proposals?cursor=next",
+            "/v1/colonies/A/trail-map/proposals?from=demo%40fix&outcome=bug%20%26%20more",
+            "/v1/colonies/A/trail-map/proposals?from=demo%40fix&outcome=bug%20%26%20more&cursor=next",
+            "/v1/colonies/A/trail-map/proposals?from=start",
+            "/v1/colonies/A/trail-map/proposals?from=start&cursor=next",
+            "/v1/colonies/A/trail-map/proposals?outcome=failed",
+            "/v1/colonies/A/trail-map/proposals?outcome=missing",
+            "/v1/colonies/A/trail-map/proposals?outcome=repeat",
+            "/v1/colonies/A/trail-map/proposals?outcome=repeat&cursor=repeat",
+        ]
+    );
+}
+
+#[test]
 fn public_http_client_routes_task_and_team_reads_without_bus_operations() {
     #[derive(Default)]
     struct Http(Rc<RefCell<Vec<HttpRequest>>>);

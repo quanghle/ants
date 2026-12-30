@@ -400,7 +400,175 @@ async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
     tip_routes(&h).await;
     run_routes(&h).await;
     run_details_and_map_place_reads(&h).await;
+    whole_map_proposals(&h).await;
+    map_proposal_errors(&h).await;
     task.abort();
+}
+
+async fn map_proposal_records(h: &TrailHttpFixture) {
+    use ants_proto::{MapEdge, MapProposal, MapProposals, ProposalKind, ProposalState};
+
+    let store = h.js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let proposal = |finding: &str, kind, places: &[&str], state, humans| MapProposal {
+        finding: finding.into(),
+        kind,
+        places: places.iter().map(|place| place.parse().unwrap()).collect(),
+        summary: format!("summary {finding}"),
+        state,
+        reason: (state != ProposalState::Open).then(|| "because".into()),
+        since: h.now,
+        humans,
+    };
+    let held = |ant: &str, dream, proposals| MapProposals { ant: ant.parse().unwrap(), dream, at: h.now, proposals };
+    let put = async |held: MapProposals| {
+        store.put(held.key(), serde_json::to_vec(&held).unwrap().into()).await.unwrap();
+    };
+    put(held(
+        "nav",
+        7,
+        vec![
+            proposal("7.1", ProposalKind::Pave, &["new-place@fix"], ProposalState::Proposed, true),
+            proposal("7.2", ProposalKind::UnusedPlaces, &["removed@old"], ProposalState::Open, false),
+        ],
+    ))
+    .await;
+    put(held(
+        "dev-b",
+        8,
+        vec![
+            proposal("8.1", ProposalKind::MergePlaces, &["http-trail", "removed@old"], ProposalState::Deferred, false),
+            proposal("8.2", ProposalKind::Pave, &["waypoint-trail@fix"], ProposalState::Open, false),
+        ],
+    ))
+    .await;
+    let edge = MapEdge {
+        from: Some("http-trail".parse().unwrap()),
+        outcome: Some("bug".into()),
+        to: "waypoint-trail@fix".parse().unwrap(),
+    };
+    let mark = ants_proto::MapMark {
+        edge: edge.clone(),
+        mark: ants_proto::EdgeMark::Pinned,
+        by: "alice".parse().unwrap(),
+        why: None,
+        at: h.now,
+    };
+    store.put(ants_proto::trail_map_mark_key(&edge), serde_json::to_vec(&mark).unwrap().into()).await.unwrap();
+}
+
+async fn whole_map_proposals(h: &TrailHttpFixture) {
+    use ants_proto::{ProposalKind, ProposalState};
+
+    map_proposal_records(h).await;
+    let f = &h.f;
+    let key = &h.key;
+    let jwt = &h.jwt;
+    let read = async |tail: &str| {
+        let path = f.path(tail);
+        let (status, _, value) = call_at(h.address, signed("GET", &path, jwt, key, b"")).await;
+        (status, value)
+    };
+    let (status, value) = read("/trail-map/proposals").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let page: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    fn ids(page: &api::Page<api::TrailMapProposal>) -> Vec<&str> {
+        page.items.iter().map(|item| item.proposal.finding.as_str()).collect()
+    }
+    assert_eq!(ids(&page), ["7.1", "1.1", "8.2", "1.1", "7.2", "8.1"]);
+    assert_eq!((page.items[0].ant.as_str(), page.items[0].dream), ("nav", 7));
+    assert_eq!(
+        (page.items[0].proposal.state, page.items[0].proposal.reason.as_deref()),
+        (ProposalState::Proposed, Some("because"))
+    );
+    assert!(page.items[0].proposal.humans);
+    let (status, value) = read("/trail-map/proposals?place=removed%40old").await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    assert_eq!(ids(&scoped), ["7.2", "8.1"]);
+    let (status, value) = read("/trail-map/proposals?place=detail-trail").await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    assert_eq!(ids(&scoped), ["1.1"]);
+    assert_eq!(scoped.items[0].proposal.kind, ProposalKind::Pave);
+    let (status, value) = read("/trail-map/proposals?outcome=bug").await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    assert_eq!(ids(&scoped), ["8.2", "8.1"]);
+    let (status, value) = read("/trail-map/proposals?outcome=absent").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["items"], json!([]));
+    let (status, value) = read("/trail-map/proposals?from=start&outcome=bug").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["items"], json!([]));
+    let (status, value) = read("/trail-map/proposals?from=http-trail&outcome=bug").await;
+    assert_eq!(status, StatusCode::OK);
+    let scoped: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    assert_eq!(ids(&scoped), ["8.2", "8.1"]);
+    let (status, value) = read("/trail-map/proposals?limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    let first: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    assert_eq!(ids(&first), ["7.1"]);
+    let cursor = first.next_cursor.unwrap();
+    let (status, value) = read(&format!("/trail-map/proposals?limit=1&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let next: api::Page<api::TrailMapProposal> = serde_json::from_value(value).unwrap();
+    assert_eq!(ids(&next), ["1.1"]);
+}
+
+async fn map_proposal_errors(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let key = &h.key;
+    let jwt = &h.jwt;
+    let read = async |tail: &str| {
+        let path = f.path(tail);
+        let (status, _, value) = call_at(h.address, signed("GET", &path, jwt, key, b"")).await;
+        (status, value)
+    };
+    for query in [
+        "from=bad!",
+        "place=bad%",
+        "outcome=bad!",
+        "from=http-trail&place=http-trail",
+        "outcome=bug&outcome=other",
+        "limit=0",
+        "cursor=!",
+    ] {
+        assert_eq!(read(&format!("/trail-map/proposals?{query}")).await.0, StatusCode::BAD_REQUEST, "{query}");
+    }
+    let web = KeyPair::new_user();
+    let web_jwt = f.jwt(&web, "alice", "web");
+    let path = f.path("/trail-map/proposals");
+    assert_eq!(call_at(h.address, signed("GET", &path, &web_jwt, &web, b"")).await.0, StatusCode::OK);
+    let forge = KeyPair::new_user();
+    let forge_jwt = f.jwt(&forge, "forge", "forge");
+    assert_eq!(call_at(h.address, signed("GET", &path, &forge_jwt, &forge, b"")).await.0, StatusCode::FORBIDDEN);
+    h.js.delete_key_value(ants_proto::TRAILS_BUCKET).await.unwrap();
+    let (status, value) = read("/trail-map/proposals").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!value["items"].as_array().unwrap().is_empty());
+    let (status, value) = read("/trail-map/proposals?outcome=bug").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
+    h.js.create_key_value(async_nats::jetstream::kv::Config {
+        bucket: ants_proto::TRAILS_BUCKET.into(),
+        history: 10,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.js.delete_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    for tail in ["/trail-map/proposals", "/trail-map/proposals?outcome=bug", "/trail-map/proposals?from=http-trail"] {
+        let (status, value) = read(tail).await;
+        assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{tail}");
+    }
+    h.js.create_key_value(async_nats::jetstream::kv::Config {
+        bucket: ants_proto::TRAIL_MAP_BUCKET.into(),
+        history: 10,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (status, value) = read("/trail-map/proposals").await;
+    assert_eq!((status, &value["items"]), (StatusCode::OK, &json!([])));
 }
 
 async fn run_details_and_map_place_reads(h: &TrailHttpFixture) {

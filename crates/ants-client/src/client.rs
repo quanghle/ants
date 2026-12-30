@@ -192,20 +192,45 @@ impl Client {
         body: Option<&impl Serialize>,
         id: Option<&str>,
     ) -> Result<Option<T>, Error> {
+        self.public_mode(what, method, tail, body, id, false).await
+    }
+
+    async fn public_mode<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        method: &str,
+        tail: &str,
+        body: Option<&impl Serialize>,
+        id: Option<&str>,
+        required: bool,
+    ) -> Result<Option<T>, Error> {
         let path = self.route(what, tail)?;
         let body = body.map(serde_json::to_vec).transpose().map_err(|e| Error::invalid(what, e))?.unwrap_or_default();
         let mut request = crate::api::HttpRequest::new(method, path, body);
         if let Some(id) = id {
             request = request.header("Idempotency-Key", id.to_owned());
         }
-        let Some(value) = crate::api::http_json(&*self.transport, request).await.map_err(|e| Error::api(what, e))?
-        else {
+        let answer = if required {
+            crate::api::http_json_required(&*self.transport, request).await
+        } else {
+            crate::api::http_json(&*self.transport, request).await
+        };
+        let Some(value) = answer.map_err(|e| Error::api(what, e))? else {
             return Ok(None);
         };
         serde_json::from_value(value).map(Some).map_err(|e| Error::malformed(what, e))
     }
 
     async fn public_page<T: serde::de::DeserializeOwned>(&self, what: &str, tail: &str) -> Result<Vec<T>, Error> {
+        self.public_page_mode(what, tail, false).await
+    }
+
+    async fn public_page_mode<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        tail: &str,
+        required: bool,
+    ) -> Result<Vec<T>, Error> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = BTreeSet::new();
@@ -219,7 +244,8 @@ impl Client {
             } else {
                 tail.to_owned()
             };
-            let page: Option<ants_proto::api::Page<T>> = self.public(what, "GET", &route, None::<&()>, None).await?;
+            let page: Option<ants_proto::api::Page<T>> =
+                self.public_mode(what, "GET", &route, None::<&()>, None, required).await?;
             let Some(page) = page else {
                 return Err(Error::invalid(what, "service route not found"));
             };
