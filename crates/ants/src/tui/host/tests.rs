@@ -3,6 +3,82 @@
 use super::*;
 use ants_daemon::bus::relayed::{self, GuardedKv as _};
 
+#[derive(Clone, Default)]
+struct ServiceLogs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl ServiceLogs {
+    fn capture(&self) -> ServiceLogGuard {
+        ServiceLogGuard { logs: self.clone(), _subscriber: ants_test_support::capture_logs(self.clone()) }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct ServiceLogGuard {
+    logs: ServiceLogs,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+impl Drop for ServiceLogGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let lines = self.logs.lines();
+            eprintln!(
+                "HTTP chat host service logs:\n{}",
+                if lines.is_empty() { "(no warnings or errors)".to_owned() } else { lines.join("\n") }
+            );
+        }
+    }
+}
+
+impl tracing::Subscriber for ServiceLogs {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.level() <= &tracing::Level::WARN && meta.target().starts_with("ants_server")
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        use tracing::field::{Field, Visit};
+
+        struct Fields(Vec<String>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0.insert(0, format!("{value:?}"));
+                } else {
+                    self.0.push(format!("{}={value:?}", field.name()));
+                }
+            }
+        }
+
+        let mut fields = Fields(Vec::new());
+        event.record(&mut fields);
+        let meta = event.metadata();
+        self.0.lock().unwrap().push(format!("{} {}: {}", meta.level(), meta.target(), fields.0.join(" ")));
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn the_real_service_log_capture_keeps_the_underlying_error() {
+    let logs = ServiceLogs::default();
+    let _guard = logs.capture();
+    tracing::info!(target: "ants_server::messaging", "not a failure");
+    tracing::error!(target: "ants_server::messaging", error = %"underlying failure", "messaging store operation failed");
+    assert_eq!(
+        logs.lines(),
+        ["ERROR ants_server::messaging: messaging store operation failed error=underlying failure"]
+    );
+}
+
 async fn recording(
     response: impl Fn(&str, &[u8]) -> Option<serde_json::Value> + Send + 'static,
 ) -> (String, tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>, tokio::task::JoinHandle<()>) {
@@ -850,6 +926,8 @@ async fn sending_to_a_human_without_a_device_refuses_before_writing() {
 #[tokio::test]
 async fn a_real_service_serves_the_host_without_a_bus_address() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let logs = ServiceLogs::default();
+    let _logs = logs.capture();
     let account = nkeys::KeyPair::new_account();
     let service_key = nkeys::KeyPair::new_user();
     let alice = nkeys::KeyPair::new_user();
@@ -1798,7 +1876,7 @@ async fn real_service_withdraw(js: &async_nats::jetstream::Context, host: &mut H
         edit: Some(Box::new(exec::Edit { text: "withdraw me".into(), files: Vec::new() })),
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| panic!("first withdrawal failed: {error:#}"));
     let Update::Outcome {
         result: Ok(_),
         detail: Some(Read::Value(HostEvent::Finished(exec::Finished::Requested(_, outcome)))),
@@ -1817,12 +1895,10 @@ async fn real_service_withdraw(js: &async_nats::jetstream::Context, host: &mut H
     assert!(
         matches!(serde_json::from_slice::<ants_proto::MessageMark>(&stored).unwrap(), ants_proto::MessageMark::Withdrawn { by, .. } if by == human)
     );
-    assert!(matches!(
-        run(exec::Job::Withdraw { ants: vec!["dev-a".parse().unwrap()], message: message.id, edit: None })
-            .await
-            .unwrap(),
-        Update::Outcome { result: Ok(_), .. }
-    ));
+    let repeated = run(exec::Job::Withdraw { ants: vec!["dev-a".parse().unwrap()], message: message.id, edit: None })
+        .await
+        .unwrap_or_else(|error| panic!("repeated withdrawal failed: {error:#}"));
+    assert!(matches!(repeated, Update::Outcome { result: Ok(_), .. }));
 }
 
 #[test]

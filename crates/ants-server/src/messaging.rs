@@ -634,8 +634,12 @@ async fn queue(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
 
 async fn human_withdrawal(r: &MessagingRequest<'_>, request: &CancelRequest) -> ApiResult<Response<Body>> {
     let message = request.withdraw.ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
-    let kv = DirectKv::new(r.js, r.domain, ATTEMPTS_BUCKET).await.map_err(unavailable)?;
-    let found = delivery_queue::mark(&kv, &request.ant, &message).await.map_err(unavailable)?;
+    let kv = DirectKv::new(r.js, r.domain, ATTEMPTS_BUCKET)
+        .await
+        .map_err(|e| unavailable(format!("opening the attempts bucket for withdrawal: {e:#}")))?;
+    let found = delivery_queue::mark(&kv, &request.ant, &message)
+        .await
+        .map_err(|e| unavailable(format!("reading the mark for withdrawal: {e:#}")))?;
     if let Some(
         MessageMark::Started { thread_id, .. }
         | MessageMark::Finished { thread_id, .. }
@@ -651,16 +655,22 @@ async fn human_withdrawal(r: &MessagingRequest<'_>, request: &CancelRequest) -> 
         return withdrawal_mark(request, mark);
     }
     let query = QueueRequest::new(request.ant.clone(), request.by.clone());
-    let answers = delivery_queue::ask(&r.js.client(), &query).await.map_err(unavailable)?;
+    let answers = delivery_queue::ask(&r.js.client(), &query)
+        .await
+        .map_err(|e| unavailable(format!("asking the queue for withdrawal: {e:#}")))?;
     if let Some(answers) = &answers {
         let humans = queue_humans(r.js, r.domain).await?;
-        let (waiting, _) =
-            delivery_queue::waiting(r.js, &kv, &request.ant, humans, answers, usize::MAX).await.map_err(unavailable)?;
+        let (waiting, _) = delivery_queue::waiting(r.js, &kv, &request.ant, humans, answers, usize::MAX)
+            .await
+            .map_err(|e| unavailable(format!("reading the queue for withdrawal: {e:#}")))?;
         if !waiting.iter().any(|m| m.id == message && m.thread_id == request.thread_id) {
             return Err(failure(ErrorCode::NotFound));
         }
     }
-    match attempts::withdraw(&kv, &request.ant, &message, &request.by, None).await.map_err(unavailable)? {
+    match attempts::withdraw(&kv, &request.ant, &message, &request.by, None)
+        .await
+        .map_err(|e| unavailable(format!("storing the withdrawal: {e:#}")))?
+    {
         Some(mark) => withdrawal_mark(request, mark),
         None => json(request.answer(true)),
     }
@@ -1242,7 +1252,9 @@ async fn find_message(
     let last = if let Some(last) = through {
         last
     } else {
-        reading::last_sequence(js, "", Reading::Gets, STREAM).await.map_err(unavailable)?
+        reading::last_sequence(js, "", Reading::Gets, STREAM)
+            .await
+            .map_err(|e| unavailable(format!("finding the last ANTS stream sequence: {e:#}")))?
     };
     let mut found = Vec::<FoundMessage>::new();
     let mut requests: HashMap<(UserId, Uuid), Option<ThreadId>> = HashMap::new();
@@ -1315,7 +1327,7 @@ async fn find_message(
             },
         )
         .await
-        .map_err(unavailable)?;
+        .map_err(|e| unavailable(format!("reading message filter {filter}: {e:#}")))?;
         if id.is_some() && !found.is_empty() {
             break;
         }

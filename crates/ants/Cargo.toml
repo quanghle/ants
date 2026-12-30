@@ -46,6 +46,7 @@ ants-server = { path = "../ants-server" }
 ants-test-support.workspace = true
 ants-tui = { workspace = true, features = ["test-support"] }
 async-nats.workspace = true
+tracing.workspace = true
 
 [features]
 test-protocol-next = ["ants-proto/test-protocol-next"]
