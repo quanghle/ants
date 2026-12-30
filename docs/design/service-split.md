@@ -332,7 +332,8 @@ Neither queue route of today gives what the ant pane shows. `GET …/queue/{hold
   proxy that docs/transport.md already describes (`/v1/*` to it). No client needs an inbound port on a worker machine.
 - **Restart.** `launchctl kickstart -k gui/$UID/ants.server` or `systemctl --user restart ants-server`. Clients
   reconnect and resume from their cursors. Every installed service starts again after any exit, as today. The service
-  unit runs `ants-server serve`; `ants-server setup` also requires the companion `ants-node` for its daemon. The CLI
+  unit runs `ants-server serve`; `ants-server setup` also requires the companion `ants-node` for its daemon and for
+  the closing trail-worker check when its config lists ants, including `--no-services`. The CLI
   updater never downloads NATS or restarts services; node and service updates check the bundled NATS version.
 - **One-time move from v0.17.0.** Stop the old single-binary services before unpacking: the split `ants` is CLI-only
   and cannot run old units. Setup leaves an existing unit whose program differs untouched and names the switch
@@ -791,7 +792,7 @@ event: presence      data: {human, device, following, since} (ephemeral, no id)
 | MCP | Served by the daemon on loopback or `mcp.sock`. `ants-node mcp` is the stdio bridge harnesses launch. |
 | Upgrades | `ants-server update` for the hub, `ants-node update` for worker machines and `ants update` for the CLI. Hub first, then the other machines, then clients, within the protocol window. |
 | Remote user commands | Everything in the CLI's list above, from any machine that reaches ants-server. Nothing in it reads the local daemon's state. |
-| Doctor | `ants doctor` (CLI): config, credentials, the server's reachability, version and protocol, clock skew, then `GET …/health` (stores, outbox and ingester lag, daemons and versions across the colony, revocations not yet reported). `ants-server doctor`: the service's checks (stores, listener, TLS and HTTP/2, `allowed_origins`, signer). `ants-node doctor`: today's machine checks (daemons, harnesses, leaf, units). |
+| Doctor | `ants doctor` (CLI): config, credentials, the server's reachability, version and protocol, clock skew, then `GET …/health` (stores, outbox and ingester lag, daemons and versions across the colony, revocations not yet reported). `ants-server doctor`: the service's checks (stores, listener, TLS and HTTP/2, `allowed_origins`, signer), plus the trail worker only when its config lists ants; no installed daemon unit means looking for a sibling `ants-node`, then `~/.ants/bin` and `PATH`, failing if absent. `ants-node doctor`: today's machine checks (daemons, harnesses, leaf, units, trail worker). |
 
 ### Devices and registration
 

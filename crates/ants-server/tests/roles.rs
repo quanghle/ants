@@ -85,6 +85,73 @@ fn service_help_and_operator_flags_keep_their_names() {
     assert!(!daemon.status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn service_setup_and_doctor_use_a_sibling_node_worker_when_ants_are_configured() {
+    use std::path::Path;
+
+    let dir = ants_test_support::scratch_dir("service-node-worker").canonicalize().unwrap();
+    let home = dir.join("home");
+    let binaries = dir.join("binaries");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&binaries).unwrap();
+    let service = binaries.join("ants-server");
+    let actual = Path::new(env!("CARGO_BIN_EXE_ants-server"));
+    std::fs::hard_link(actual, &service).or_else(|_| std::fs::copy(actual, &service).map(|_| ())).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "harness = 'copilot'\n[[ant]]\nname = 'dev-a'\nworkdir = '.'\n").unwrap();
+    let run = |command: &str| {
+        let mut cmd = Command::new(&service);
+        cmd.args(["--nats", "nats://127.0.0.1:1", command, "--config"]);
+        cmd.arg(&config);
+        if command == "setup" {
+            cmd.args(["--no-services", "--no-harness", "--no-completions", "--human", "alice"]);
+        } else {
+            cmd.args(["--no-harness", "--json"]);
+        }
+        cmd.env("HOME", &home).env("PATH", &binaries).env_remove("ANTS_COLONY").env_remove("ANTS_CONFIG");
+        cmd.output().unwrap()
+    };
+    let checks = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect::<Vec<_>>()
+    };
+    for command in ["setup", "doctor"] {
+        let out = run(command);
+        assert!(!out.status.success(), "{command}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("install ants-node"), "{command}: {out:?}");
+        assert!(!text.contains("not an ants-server command"), "{command}: {out:?}");
+    }
+    let node = binaries.join("ants-node");
+    let real_node = actual.ancestors().skip(1).map(|dir| dir.join("ants-node")).find(|node| node.is_file());
+    if let Some(real_node) = real_node {
+        std::os::unix::fs::symlink(real_node, &node).unwrap();
+    } else {
+        ants_test_support::executable(
+            &node,
+            "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = subprocess ] || exit 42\nread -r request || exit 43\nprintf '%s\\n' '{\"refused\":{\"error\":\"probe\"}}'\n",
+        );
+    }
+    let doctor = run("doctor");
+    let found = checks(&doctor);
+    let worker = found.iter().find(|check| check["check"] == "trail worker").unwrap();
+    assert_eq!(worker["status"], "ok", "{worker}");
+    assert!(worker["detail"].as_str().unwrap().contains(node.to_str().unwrap()), "{worker}");
+    assert!(!found.iter().any(|check| ["ants", "daemon service", "harness"].iter().any(|n| check["check"] == *n)));
+    let setup = run("setup");
+    let text = String::from_utf8_lossy(&setup.stdout);
+    assert!(setup.status.success(), "{setup:?}");
+    assert!(text.contains(&format!("ok    trail worker: `{} subprocess`", node.display())), "{setup:?}");
+    assert!(!text.contains("not an ants-server command"), "{setup:?}");
+    std::fs::write(&config, "messenger = false\n").unwrap();
+    let doctor = run("doctor");
+    assert!(checks(&doctor).iter().all(|check| check["check"] != "trail worker"), "{doctor:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn channel_serve_accepts_nested_global_options() {
     let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ants-server")).args(args).output().unwrap();

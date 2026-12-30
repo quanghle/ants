@@ -87,7 +87,7 @@ fn a_check_renders_on_one_line_with_its_fixes_indented() {
 }
 
 #[tokio::test]
-async fn service_doctor_never_inspects_node_daemons_harnesses_or_trail_workers() {
+async fn service_doctor_never_inspects_node_daemons_or_harnesses_and_checks_only_configured_workers() {
     let home = ants_test_support::scratch_dir("doctor-service-role").canonicalize().unwrap();
     let setup = Setup {
         nats: "nats://127.0.0.1:1".into(),
@@ -112,6 +112,26 @@ async fn service_doctor_never_inspects_node_daemons_harnesses_or_trail_workers()
             .iter()
             .any(|check| ["ants", "daemon service", "harness", "trail worker"].contains(&check.check.as_str()))
     );
+    std::fs::write(&setup.config, "messenger = false\n").unwrap();
+    let checks = run_service(&setup).await;
+    assert!(named(&checks, "trail worker").is_empty(), "{checks:?}");
+    std::fs::write(&setup.config, "harness = [\n").unwrap();
+    let checks = run_service(&setup).await;
+    assert!(named(&checks, "config").iter().any(|check| check.status == Status::Fail), "{checks:?}");
+    assert!(named(&checks, "trail worker").is_empty(), "{checks:?}");
+    std::fs::write(&setup.config, "harness = 'copilot'\n[[ant]]\nname = 'dev-a'\nworkdir = '.'\n").unwrap();
+    let checks = run_service(&setup).await;
+    let worker = named(&checks, "trail worker");
+    assert_eq!(worker.len(), 1, "{checks:?}");
+    assert_eq!(worker[0].status, Status::Fail, "{checks:?}");
+    assert!(worker[0].detail.contains("missing-worker"), "{checks:?}");
+    assert!(!checks.iter().any(|check| ["ants", "daemon service", "harness"].contains(&check.check.as_str())));
+    let setup = Setup { worker: None, ..setup };
+    let checks = run_service(&setup).await;
+    let worker = named(&checks, "trail worker");
+    assert_eq!(worker.len(), 1, "{checks:?}");
+    assert_eq!(worker[0].status, Status::Fail, "{checks:?}");
+    assert!(worker[0].fix.iter().any(|fix| fix.contains("install ants-node")), "{checks:?}");
     std::fs::remove_dir_all(home).unwrap();
 }
 

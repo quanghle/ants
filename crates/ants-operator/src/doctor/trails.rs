@@ -1,4 +1,4 @@
-//! Trails: whether a daemon here can start its `ants subprocess` worker, the runs of trails stuck: failed on a
+//! Trails: whether a daemon here can start its `ants-node subprocess` worker, the runs of trails stuck: failed on a
 //! limit, stopped, waiting on ants gone from the colony, or past its wall time; whether the trail map reads, with
 //! the human marks left on places no saved trail has; and whether the colony's navigator, when its settings name one,
 //! is an ant a daemon of the colony serves.
@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ants_daemon::config::Loaded;
 use ants_proto::{
     ColonyEntry, Humans, PendingCall, Place, RunId, RunLimit, RunState, TRAIL_MAP_BUCKET, TRAIL_RUNS_BUCKET,
     TrailFunction, TrailLimits, TrailMap, TrailRun, UserId, subject, trail_places,
@@ -16,7 +17,7 @@ use ants_trail::{Limits, Request, Response, Worker};
 use chrono::{DateTime, Utc};
 
 use super::{Check, Connected, NETWORK_TIMEOUT, Setup};
-use crate::service::{Service, Services};
+use crate::service::{Service, Services, node_binary};
 use crate::text::one_line;
 use crate::text::{short, since};
 use crate::trails::runs;
@@ -26,14 +27,49 @@ pub(super) const MAX_LISTED: usize = 10;
 /// How long past its wall time a run its conductor drives fails at most: a pass computing may hold it.
 const OVERDUE_GRACE: Duration = Duration::from_mins(5);
 
-/// The `ants` a daemon here starts as its trail worker: the one the daemon service installed under `home` runs, that of
-/// the `colony` named where the machine serves several ([`Services::colony`]), else this one.
+/// The `ants-node` a daemon here starts as its trail worker: the one the daemon service installed under `home` runs,
+/// that of the `colony` named where the machine serves several ([`Services::colony`]), else this node, or the node
+/// beside this service (or in the other install locations) when no daemon unit is installed.
 pub fn trail_worker(home: Option<PathBuf>, colony: Option<&str>) -> Option<PathBuf> {
-    let unit = Services::under(home).colony(colony).unit(Service::Daemon);
-    unit.and_then(|unit| unit.args.into_iter().next()).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
+    let path = std::env::var_os("PATH");
+    installed_worker(home.as_deref(), colony).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        node_binary(&exe, path.as_deref(), home.as_deref()).ok()
+    })
 }
 
-/// Whether `program` starts as `ants subprocess` with the empty environment a daemon gives it, and answers within
+fn installed_worker(home: Option<&Path>, colony: Option<&str>) -> Option<PathBuf> {
+    let unit = Services::under(home.map(Path::to_owned)).colony(colony).unit(Service::Daemon);
+    unit.and_then(|unit| unit.args.into_iter().next()).map(PathBuf::from)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn worker_for(
+    home: Option<&Path>,
+    colony: Option<&str>,
+    exe: &Path,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    installed_worker(home, colony).or_else(|| node_binary(exe, path, home).ok())
+}
+
+/// A config without ants conducts no runs. With ants, a missing worker fails instead of silently skipping the check.
+pub(super) async fn configured_worker(loaded: Option<&Loaded>, worker: Option<&Path>) -> Check {
+    match (loaded, worker) {
+        (None, _) => Check::skip("trail worker", "no config file read: no daemon here conducts runs"),
+        (Some(loaded), _) if loaded.ants.is_empty() => {
+            Check::skip("trail worker", "no ants served here: no daemon here conducts runs")
+        }
+        (Some(_), None) => Check::fail(
+            "trail worker",
+            "no ants-node executable found to start as the trail worker",
+            vec!["install ants-node beside ants-server, in ~/.ants/bin or on PATH".to_owned()],
+        ),
+        (Some(_), Some(program)) => check_worker(program, ants_trail::GRACE).await,
+    }
+}
+
+/// Whether `program` starts as `ants-node subprocess` with the empty environment a daemon gives it, and answers within
 /// `deadline` (a daemon allows [`ants_trail::GRACE`]) a request it refuses before running anything: a run of no
 /// script under a limit of 0 steps.
 pub(super) async fn check_worker(program: &Path, deadline: Duration) -> Check {
@@ -51,7 +87,7 @@ pub(super) async fn check_worker(program: &Path, deadline: Duration) -> Check {
     let fix = || {
         vec![format!(
             "env -i {shown} subprocess < /dev/null shows the worker's own error (a working worker answers \
-             {{\"refused\": ...}}); install ants again at {shown}"
+             {{\"refused\": ...}}); install ants-node again at {shown}"
         )]
     };
     let started = Instant::now();

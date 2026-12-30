@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::{Context as _, Result};
+
 /// A service of contrib/.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
@@ -165,6 +167,47 @@ pub struct Services {
     /// The colony whose daemon and nats-server these are, where the machine serves several: `ants-daemon@<colony>`
     /// and `ants.daemon.<colony>` in place of `ants-daemon` and `ants.daemon`. None for the machine's one colony.
     colony: Option<String>,
+}
+
+/// The daemon and trail worker are always `ants-node` when `exe` is `ants-server`; a node runs itself. The service
+/// archive puts the node beside the service; an installation may instead put it in `~/.ants/bin` or on `path`.
+pub(crate) fn node_binary(exe: &Path, path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Result<PathBuf> {
+    if exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| name != "ants-server" && name != "ants-server.exe")
+    {
+        return Ok(exe.to_owned());
+    }
+    let name = if cfg!(windows) { "ants-node.exe" } else { "ants-node" };
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_owned());
+    let mut candidates = Vec::new();
+    if let Some(dir) = real.parent() {
+        candidates.push(dir.join(name));
+    }
+    if let Some(home) = home {
+        candidates.push(home.join(".ants").join("bin").join(name));
+    }
+    if let Some(path) = path {
+        candidates.extend(std::env::split_paths(path).map(|dir| dir.join(name)));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file() && executable(path))
+        .with_context(|| format!("install {name} beside ants-server, in ~/.ants/bin or on PATH"))
+}
+
+pub(crate) fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 impl Services {

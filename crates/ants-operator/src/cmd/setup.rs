@@ -339,7 +339,8 @@ impl Steps<'_> {
         };
         let path = std::env::var("PATH").unwrap_or_default();
         let ants = if daemon {
-            daemon_binary(exe, Some(std::ffi::OsStr::new(&path)), &self.paths.home)?
+            service::node_binary(exe, Some(std::ffi::OsStr::new(&path)), Some(&self.paths.home))
+                .with_context(|| "ants-server setup needs ants-node for the daemon")?
         } else {
             exe.to_owned()
         };
@@ -797,7 +798,7 @@ impl Steps<'_> {
             harnesses: false,
             team: auth::default_dir()?,
             webhooks: paths.config.with_file_name("webhooks.toml"),
-            worker: doctor::trail_worker(Some(paths.home.clone()), None),
+            worker: doctor::trail_worker(Some(paths.home.clone()), crate::service::active_colony()),
             home: Some(paths.home.clone()),
         };
         let mut checks = Box::pin(doctor::run(&setup)).await;
@@ -832,7 +833,7 @@ fn cli_binary(exe: &Path, path: Option<&std::ffi::OsStr>, home: &Path) -> Option
     if let Some(path) = path {
         candidates.extend(std::env::split_paths(path).map(|dir| dir.join(name)));
     }
-    candidates.into_iter().find(|path| path.is_file() && executable(path) && independent_cli(path))
+    candidates.into_iter().find(|path| path.is_file() && service::executable(path) && independent_cli(path))
 }
 
 fn independent_cli(path: &Path) -> bool {
@@ -865,45 +866,6 @@ fn run_cli_completions(binary: &Path, shell: Option<Shell>, install: bool) -> Re
         );
     }
     String::from_utf8(output.stdout).context("decoding ants completions output")
-}
-
-/// The daemon is always `ants-node`, even when `ants-server setup` installs it. The service archive puts it beside
-/// the service; an installation may instead put it in `~/.ants/bin` or on PATH.
-fn daemon_binary(exe: &Path, path: Option<&std::ffi::OsStr>, home: &Path) -> Result<PathBuf> {
-    if exe
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_none_or(|name| name != "ants-server" && name != "ants-server.exe")
-    {
-        return Ok(exe.to_owned());
-    }
-    let name = if cfg!(windows) { "ants-node.exe" } else { "ants-node" };
-    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_owned());
-    let mut candidates = Vec::new();
-    if let Some(dir) = real.parent() {
-        candidates.push(dir.join(name));
-    }
-    candidates.push(home.join(".ants").join("bin").join(name));
-    if let Some(path) = path {
-        candidates.extend(std::env::split_paths(path).map(|dir| dir.join(name)));
-    }
-    candidates
-        .into_iter()
-        .find(|path| path.is_file() && executable(path))
-        .with_context(|| format!("ants-server setup needs {name} for the daemon; install ants-node beside ants-server, in ~/.ants/bin or on PATH"))
-}
-
-fn executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        true
-    }
 }
 
 /// Skip the checks of `checks` failing as no server listens on `listen`, one --no-services left to start with
@@ -1093,11 +1055,16 @@ mod tests {
             stderr: String::new(),
         });
         let path = std::ffi::OsStr::new(&on_path);
-        assert!(daemon_binary(&service, Some(path), &home).unwrap_err().to_string().contains("install ants-node"));
+        assert!(
+            service::node_binary(&service, Some(path), Some(&home))
+                .unwrap_err()
+                .to_string()
+                .contains("install ants-node")
+        );
         assert_eq!(steps.values_for(&service, false).unwrap().ants, service);
         let node = binaries.join("ants-node");
         ants_test_support::executable(&node, "#!/bin/sh\nexit 0\n");
-        assert_eq!(daemon_binary(&service, Some(path), &home).unwrap(), node);
+        assert_eq!(service::node_binary(&service, Some(path), Some(&home)).unwrap(), node);
         assert!(steps.daemon_service_with(false, false, &service));
         let colony = nkeys::KeyPair::new_account().public_key();
         std::fs::write(&paths.config, format!("[server]\ncolony = '{colony}'\n")).unwrap();
@@ -1125,12 +1092,12 @@ mod tests {
         let elsewhere = home.join(".ants/bin/ants-node");
         std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
         ants_test_support::executable(&elsewhere, "#!/bin/sh\nexit 0\n");
-        assert_eq!(daemon_binary(&service, Some(path), &home).unwrap(), elsewhere);
+        assert_eq!(service::node_binary(&service, Some(path), Some(&home)).unwrap(), elsewhere);
         std::fs::remove_file(&elsewhere).unwrap();
         let elsewhere = on_path.join("ants-node");
         ants_test_support::executable(&elsewhere, "#!/bin/sh\nexit 0\n");
-        assert_eq!(daemon_binary(&service, Some(path), &home).unwrap(), elsewhere);
-        assert_eq!(daemon_binary(&node, Some(path), &home).unwrap(), node);
+        assert_eq!(service::node_binary(&service, Some(path), Some(&home)).unwrap(), elsewhere);
+        assert_eq!(service::node_binary(&node, Some(path), Some(&home)).unwrap(), node);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1556,10 +1523,11 @@ mod tests {
             check("leaf node", Fail, "nothing listens on 127.0.0.1:4222"),
             check("config", Fail, "unreadable"),
             check("hub", Skip, "JetStream does not answer"),
+            check("trail worker", Fail, "no ants-node executable found"),
         ];
         left_to_start(&mut checks, "127.0.0.1:4222", "ants daemon --config /c.toml");
         let statuses: Vec<_> = checks.iter().map(|c| c.status).collect();
-        assert_eq!(statuses, [Skip, Skip, Fail, Skip]);
+        assert_eq!(statuses, [Skip, Skip, Fail, Skip, Fail]);
         assert_eq!(
             checks[0].detail,
             "no server listens on 127.0.0.1:4222 yet: --no-services leaves it to start (ants daemon --config \
@@ -1567,5 +1535,6 @@ mod tests {
         );
         assert!(checks[0].fix.is_empty() && checks[1].fix.is_empty());
         assert_eq!(checks[2].fix, ["a fix"], "a failure of its own");
+        assert_eq!(checks[4].fix, ["a fix"], "a missing node is not a server left to start");
     }
 }

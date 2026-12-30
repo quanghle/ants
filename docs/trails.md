@@ -1412,7 +1412,7 @@ prints, and a resume's options replacing the run's limits they name as `ants tra
 
 ## Workers
 
-Each start or resume of a script runs in a fresh worker, the `ants` binary started as `ants subprocess` with an empty
+Each start or resume of a script runs in a fresh worker, the `ants-node` binary started as `ants-node subprocess` with an empty
 environment, which computes until the script waits on its steps, ends or raises, and exits: an idle daemon runs no
 worker. `[trails] workers` in the config file caps the workers computing at once across a daemon process's runs
 (default 4, 1 to 16), bounding the memory and CPU trails take beside the harnesses ([config.md](config/trails.md#trails)):
@@ -1427,8 +1427,11 @@ after 1 s and up to 1 min apart; a run whose workers crash 3 times in a row, as 
 fails, its owner told. A worker past its compute or memory limit, one writing a response larger than its request
 takes, or one that exits normally with a response the daemon cannot read, fails the run, as the same request would bring the same again.
 
-`ants doctor` starts the worker of the daemon service's `ants`, else its own, as a daemon does, with a request it
-refuses before running anything. With a human's credentials it lists the runs stuck: those stopped or failed on a limit
+`ants-node doctor` starts the installed daemon service's program, else its own node binary, as a daemon does, with a request it
+refuses before running anything. `ants-server setup` and `ants-server doctor` use the same check when the config lists ants:
+without an installed daemon unit, they look for the companion `ants-node` beside `ants-server`, then in `~/.ants/bin`
+and on `PATH`; a missing node fails the check rather than starting `ants-server subprocess`. Service doctor omits the
+check when no ants are configured. With a human's credentials the full doctor lists the runs stuck: those stopped or failed on a limit
 (steps, turns or wall time, as their records say) that `ants trail resume` may still continue, naming the limits to
 raise; those whose steps went to ants not in the colony, naming `ants trail stop`; those running or waiting over
 5 min past their wall time, which the conductor's daemon does not drive, naming `ants trail stop` or a restart of that

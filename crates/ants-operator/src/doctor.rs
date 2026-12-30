@@ -34,7 +34,7 @@ use self::summaries::check_summary_tokens;
 use self::tasks::{check_task_changes, check_tasks};
 use self::teams::{check_team_changes, check_teams};
 pub use self::trails::trail_worker;
-use self::trails::{check_map, check_navigator, check_runs, check_worker};
+use self::trails::{check_map, check_navigator, check_runs, configured_worker};
 use self::transports::{check_transports, installed_transports, same_address};
 use self::updates::{check_update, latest_release};
 use self::web::check_web_listeners;
@@ -149,8 +149,8 @@ pub struct Setup {
     pub webhooks: PathBuf,
     /// The home directory whose installed services are checked; None for none.
     pub home: Option<PathBuf>,
-    /// The `ants` a daemon here starts as its trail worker, `ants subprocess` ([`trail_worker`]); None leaves it
-    /// unchecked.
+    /// The `ants-node` a daemon here starts as its trail worker, `ants-node subprocess` ([`trail_worker`]); None
+    /// fails when the config lists ants.
     pub worker: Option<PathBuf>,
 }
 
@@ -163,7 +163,8 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
     [teams, tasks].concat()
 }
 
-/// The service's own diagnostics; the node's daemon, harnesses and per-ant files are not service checks.
+/// The service's own diagnostics; the node's daemon, harnesses and per-ant files are not service checks. A configured
+/// ant also needs the shared trail-worker check.
 pub async fn run_service(setup: &Setup) -> Vec<Check> {
     let now = auth::now().unwrap_or_default();
     let mut checks = Vec::new();
@@ -186,6 +187,9 @@ pub async fn run_service(setup: &Setup) -> Vec<Check> {
     let local = check_services(setup, &mut services, managed);
     let transports = installed_transports(&mut services);
     checks.extend(local.into_iter().filter(|check| check.check != "daemon service"));
+    if loaded.as_ref().is_some_and(|loaded| !loaded.ants.is_empty()) {
+        checks.push(configured_worker(loaded.as_ref(), setup.worker.as_deref()).await);
+    }
     checks.extend(check_web_listeners(setup, managed));
     checks.extend(check_webhooks(&setup.webhooks).await);
     checks.extend(check_transports(transports, now).await);
@@ -203,7 +207,6 @@ pub async fn run_service(setup: &Setup) -> Vec<Check> {
 /// no daemon serves), the harnesses of the summary ant served here reporting the tokens `summaries = "ahead"` counts,
 /// and the Dev
 /// Tunnel and HTTPS bridge services installed.
-#[expect(clippy::too_many_lines, reason = "each check of ants doctor in turn")]
 pub async fn run(setup: &Setup) -> Vec<Check> {
     let now = auth::now().unwrap_or_default();
     let mut checks = Vec::new();
@@ -228,16 +231,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     let changes = check_changes(ants, setup);
     let auto_update = loaded.as_ref().map_or_default(|l| l.auto_update);
     let latest = latest_release(auto_update);
-    let worker = async {
-        match (&loaded, &setup.worker) {
-            (None, _) => Check::skip("trail worker", "no config file read: no daemon here conducts runs"),
-            (Some(loaded), _) if loaded.ants.is_empty() => {
-                Check::skip("trail worker", "no ants served here: no daemon here conducts runs")
-            }
-            (Some(_), None) => Check::skip("trail worker", "no ants executable found to start as the worker"),
-            (Some(_), Some(program)) => check_worker(program, ants_trail::GRACE).await,
-        }
-    };
+    let worker = configured_worker(loaded.as_ref(), setup.worker.as_deref());
     let ((reached, connected), ants_checked, resolver, reactions, trail_saves, changes, latest, worker) =
         tokio::join!(reach, ants_checked, resolver, reactions, trail_saves, changes, latest, worker);
     checks.extend(check_update(auto_update, latest, connected.as_ref()).await);

@@ -90,9 +90,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: DoctorArgs) -> Result<()> {
 fn local_role(check: &doctor::Check, service: bool) -> bool {
     let name = check.check.as_str();
     if service {
-        !["ants", "harness", "workdir", "leaf", "outbox", "trail worker", "open files", "mcp"]
-            .iter()
-            .any(|part| name.starts_with(part))
+        !["ants", "harness", "workdir", "leaf", "outbox", "open files", "mcp"].iter().any(|part| name.starts_with(part))
     } else {
         ![
             "hub",
@@ -130,6 +128,8 @@ mod tests {
         };
         assert!(local_role(&worker, false) && !local_role(&worker, true));
         assert!(local_role(&service, true) && !local_role(&service, false));
+        let trail = doctor::Check { check: "trail worker".into(), ..worker };
+        assert!(local_role(&trail, true) && local_role(&trail, false));
         for name in [
             "store account",
             "account keys backup",

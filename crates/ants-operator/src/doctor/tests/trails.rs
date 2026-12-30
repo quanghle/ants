@@ -11,9 +11,9 @@ use ants_test_support::{trail_leg, trail_run};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 
-#[cfg(unix)]
-use super::super::trails::check_worker;
 use super::super::trails::{MAX_LISTED, check_runs, marks, navigator, stuck};
+#[cfg(unix)]
+use super::super::trails::{check_worker, configured_worker};
 use super::*;
 use crate::test_support::colony::entry;
 
@@ -347,6 +347,14 @@ async fn the_worker_check_starts_the_worker_as_a_daemon_does() {
     assert_eq!(check.status, Status::Ok, "{check}");
     let started = format!("`{} subprocess` starts with an empty environment and answers in ", ants.display());
     assert!(check.detail.starts_with(&started), "{check}");
+    let service = dir.join("ants-server");
+    ants_test_support::executable(&service, "#!/bin/sh\nexit 2\n");
+    std::os::unix::fs::symlink(&ants, dir.join("ants-node")).unwrap();
+    let selected = super::super::trails::worker_for(Some(&dir), None, &service, None).unwrap();
+    assert_eq!(selected, dir.join("ants-node"));
+    let check = check_worker(&selected, deadline).await;
+    assert_eq!(check.status, Status::Ok, "{check}");
+    assert!(check.detail.contains("subprocess` starts with an empty environment"), "{check}");
 
     let old = worker("old", "echo \"error: unrecognized subcommand 'subprocess'\" >&2; exit 2");
     let check = check_worker(&old, deadline).await;
@@ -354,7 +362,7 @@ async fn the_worker_check_starts_the_worker_as_a_daemon_does() {
     assert!(check.detail.ends_with("crashed (exit status: 2): error: unrecognized subcommand 'subprocess'"), "{check}");
     let fix = format!(
         "env -i {0} subprocess < /dev/null shows the worker's own error (a working worker answers {{\"refused\": \
-         ...}}); install ants again at {0}",
+         ...}}); install ants-node again at {0}",
         old.display()
     );
     assert_eq!(check.fix, [fix]);
@@ -474,18 +482,147 @@ fn the_colony_s_navigator_warns_when_a_human_or_no_daemon_of_the_colony_serves_i
 #[cfg(unix)]
 #[test]
 fn the_trail_worker_is_the_one_the_active_colonys_daemon_service_runs() {
-    use super::super::trails::trail_worker;
+    use super::super::trails::worker_for;
 
     let home = ants_test_support::scratch_dir("doctor-worker-colony").canonicalize().unwrap();
     let config = home.join("config.toml");
+    let binaries = home.join("binaries");
+    let on_path = home.join("path");
+    std::fs::create_dir_all(&binaries).unwrap();
+    std::fs::create_dir_all(&on_path).unwrap();
+    let service = binaries.join("ants-server");
+    let node = binaries.join("ants-node");
+    ants_test_support::executable(&service, "#!/bin/sh\nexit 99\n");
+    let path = std::ffi::OsStr::new(&on_path);
+    let lookup = |colony| worker_for(Some(&home), colony, &service, Some(path));
     Services::install_for_test(&home, Some("work"), Service::Daemon, "/work/bin/ants", &config);
     Services::install_for_test(&home, None, Service::Daemon, "/machine/bin/ants", &config);
-    assert_eq!(trail_worker(Some(home.clone()), Some("work")), Some(PathBuf::from("/work/bin/ants")));
-    assert_eq!(trail_worker(Some(home.clone()), None), Some(PathBuf::from("/machine/bin/ants")));
+    assert_eq!(lookup(Some("work")), Some(PathBuf::from("/work/bin/ants")));
+    assert_eq!(lookup(None), Some(PathBuf::from("/machine/bin/ants")));
+    assert_eq!(lookup(Some("other")), None, "no unit of that colony: never fall back to ants-server");
+    std::fs::write(&node, "not executable").unwrap();
+    assert_eq!(lookup(Some("other")), None, "a sibling that is not executable is not a worker");
+    ants_test_support::executable(&node, "#!/bin/sh\nexit 0\n");
+    assert_eq!(lookup(Some("other")), Some(node.clone()), "a sibling node precedes other locations");
+    let in_home = home.join(".ants/bin/ants-node");
+    std::fs::create_dir_all(in_home.parent().unwrap()).unwrap();
+    ants_test_support::executable(&in_home, "#!/bin/sh\nexit 0\n");
+    std::fs::remove_file(&node).unwrap();
+    assert_eq!(lookup(Some("other")), Some(in_home.clone()));
+    let in_path = on_path.join("ants-node");
+    ants_test_support::executable(&in_path, "#!/bin/sh\nexit 0\n");
+    std::fs::remove_file(in_home).unwrap();
+    assert_eq!(lookup(Some("other")), Some(in_path));
     assert_eq!(
-        trail_worker(Some(home.clone()), Some("other")),
-        std::env::current_exe().ok(),
-        "no unit of that colony: this binary"
+        worker_for(Some(&home), Some("work"), &node, Some(path)),
+        Some(PathBuf::from("/work/bin/ants")),
+        "an installed unit wins even when called from a node"
     );
+    assert_eq!(worker_for(Some(&home), Some("other"), &node, Some(path)), Some(node.clone()));
+    assert_eq!(worker_for(None, None, &node, Some(path)), Some(node));
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_configured_worker_skips_no_ants_and_fails_missing_or_bad_workers() {
+    let home = ants_test_support::scratch_dir("doctor-worker-config").canonicalize().unwrap();
+    let config = home.join("config.toml");
+    let worker = home.join("ants-node");
+    let bad = home.join("bad");
+    ants_test_support::executable(&bad, "#!/bin/sh\nprintf 'not a worker\\n' >&2\nexit 2\n");
+    let load = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        let mut checks = Vec::new();
+        (check_config(&config, &mut checks), checks)
+    };
+    let empty = "messenger = false\n";
+    let (loaded, checks) = load(empty);
+    assert!(checks.iter().all(|check| check.status == Status::Ok), "{checks:?}");
+    let check = configured_worker(loaded.as_ref(), None).await;
+    assert_eq!(check.status, Status::Skip, "{check}");
+    assert!(check.detail.contains("no ants served here"), "{check}");
+    assert_eq!(configured_worker(loaded.as_ref(), Some(&bad)).await, check);
+    let (loaded, checks) = load("harness = [\n");
+    assert!(loaded.is_none());
+    assert_eq!(checks[0].status, Status::Fail, "{checks:?}");
+    let check = configured_worker(loaded.as_ref(), None).await;
+    assert_eq!(check.status, Status::Skip, "{check}");
+    assert!(check.detail.contains("no config file read"), "{check}");
+    assert_eq!(configured_worker(loaded.as_ref(), Some(&bad)).await, check);
+    let (loaded, checks) = load("harness = 'copilot'\n[[ant]]\nname = 'dev-a'\nworkdir = '.'\n");
+    assert!(checks.iter().all(|check| check.status == Status::Ok), "{checks:?}");
+    let check = configured_worker(loaded.as_ref(), None).await;
+    assert_eq!(check.status, Status::Fail, "{check}");
+    assert!(check.detail.contains("ants-node"), "{check}");
+    assert!(check.fix.iter().any(|fix| fix.contains("ants-node")), "{check}");
+    let check = configured_worker(loaded.as_ref(), Some(&bad)).await;
+    assert_eq!(check.status, Status::Fail, "{check}");
+    assert!(check.detail.contains("not a worker"), "{check}");
+    let check = configured_worker(loaded.as_ref(), Some(&worker)).await;
+    assert_eq!(check.status, Status::Fail, "{check}");
+    assert!(check.detail.contains("cannot start the worker"), "{check}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_setup_uses_the_node_without_a_daemon_unit_and_fails_meaningfully_when_it_is_missing() {
+    use super::super::trails::worker_for;
+
+    let dir = ants_test_support::scratch_dir("doctor-worker-service").canonicalize().unwrap();
+    let home = dir.join("home");
+    let binaries = dir.join("operator-bin");
+    let path = dir.join("path");
+    for dir in [&home, &binaries, &path] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let service = binaries.join("ants-server");
+    ants_test_support::executable(&service, "#!/bin/sh\nexit 2\n");
+    let path = std::ffi::OsStr::new(&path);
+    let node = binaries.join("ants-node");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "messenger = false\nharness = 'copilot'\n[[ant]]\nname = 'dev-a'\nworkdir = '.'\n")
+        .unwrap();
+    let loaded = config::load(&config).unwrap();
+    assert!(loaded.ants.iter().any(|ant| ant.name == p("dev-a")));
+    let no_node = worker_for(Some(&home), None, &service, Some(path));
+    assert_eq!(no_node, None, "never invoke ants-server as the trail worker");
+    let check = configured_worker(Some(&loaded), no_node.as_deref()).await;
+    assert_eq!(check.status, Status::Fail, "{check}");
+    assert!(check.detail.contains("no ants-node executable"), "{check}");
+    assert!(check.fix[0].contains("install ants-node beside ants-server"), "{check}");
+    assert_eq!(configured_worker(None, no_node.as_deref()).await.status, Status::Skip);
+
+    std::fs::write(&node, "").unwrap();
+    assert_eq!(worker_for(Some(&home), None, &service, Some(path)), None, "a nonexecutable node is not installed");
+    ants_test_support::executable(&node, "#!/bin/sh\nexit 2\n");
+    assert_eq!(worker_for(Some(&home), None, &service, Some(path)), Some(node.clone()));
+    assert_eq!(worker_for(Some(&home), None, &node, Some(path)), Some(node.clone()), "a node runs itself");
+    assert_eq!(
+        check_worker(&service, Duration::from_secs(5)).await.status,
+        Status::Fail,
+        "a broken worker remains a failure"
+    );
+    assert_eq!(
+        configured_worker(Some(&loaded), Some(&node)).await.status,
+        Status::Fail,
+        "an installed but broken node remains a failure"
+    );
+
+    Services::install_for_test(&home, None, Service::Daemon, service.to_str().unwrap(), &config);
+    assert_eq!(
+        worker_for(Some(&home), None, &service, Some(path)),
+        Some(service.clone()),
+        "an installed daemon's executable takes precedence, even when wrong"
+    );
+    assert_eq!(configured_worker(Some(&loaded), Some(&service)).await.status, Status::Fail);
+
+    std::fs::write(&config, "messenger = false\n").unwrap();
+    let empty = config::load(&config).unwrap();
+    assert!(empty.ants.is_empty());
+    let check = configured_worker(Some(&empty), no_node.as_deref()).await;
+    assert_eq!(check.status, Status::Skip, "{check}");
+    assert!(check.detail.contains("no ants served here"), "{check}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
