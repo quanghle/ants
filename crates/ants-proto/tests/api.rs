@@ -22,6 +22,36 @@ fn released_protocol() -> u32 {
 }
 
 #[test]
+fn board_questions_and_ranked_tips_are_scoped_public_pages() {
+    let questions = route("GET", "/v1/colonies/A/boards/ants/questions").unwrap();
+    assert_eq!(questions.answer, "BoardQuestionPage");
+    assert_eq!(questions.policy.capability, Some(Capability::TasksRead));
+    assert_eq!(questions.scopes, &["board:<b>", "messages"]);
+    assert_eq!(
+        questions.policy.roles,
+        &[Role::Human, Role::Admin, Role::Web, Role::AssistantOf, Role::Keeper, Role::Server]
+    );
+    assert!(questions.errors.contains(&ErrorCode::InvalidCursor));
+    let tips = route("GET", "/v1/colonies/A/trails/review/tips").unwrap();
+    assert_eq!(tips.answer, "TrailTipPage");
+    assert!(tips.policy.roles.contains(&Role::Ant));
+    let doc = openapi();
+    assert_eq!(
+        doc["paths"]["/v1/colonies/{c}/boards/{b}/questions"]["get"]["x-ants-scopes"],
+        json!(["board:<b>", "messages"])
+    );
+    let tip_op = &doc["paths"]["/v1/colonies/{c}/trails/{name}/tips"]["get"];
+    for name in ["key", "all", "cursor", "limit"] {
+        assert!(tip_op["parameters"].as_array().unwrap().iter().any(|v| v["name"] == name), "{name}");
+    }
+    let row = json!({"trail":"review","id":"tip","writer":"dev-a","text":"check","run":"019a7d2e-0000-7000-8000-000000000007","script":"old","written_at":"2026-01-01T00:00:00Z","status":"voted wrong","live":false,"older_script":true,"score":-2.0,"last_used":"2026-01-01T00:00:00Z","helpful":0,"stale":0,"wrong":2,"votes":[]});
+    assert!(validate("TrailTipPage", &json!({"items":[row]})).is_empty());
+    assert!(!validate("TrailTipPage", &json!({"items":[{"status":"live"}]})).is_empty());
+    let open = json!({"id":"019a7d2e-0000-7000-8000-000000000007","seq":2,"at":"2026-01-01T00:00:00Z","thread":"thread","from":"dev-a","to":"alice","questions":{"questions":[]}});
+    assert!(validate("BoardQuestionPage", &json!({"items":[open]})).is_empty());
+}
+
+#[test]
 fn sse_declares_repeated_following_selectors_on_the_colony_route_only() {
     let document = openapi();
     let colony = &document["paths"]["/v1/colonies/{c}/events"]["get"];

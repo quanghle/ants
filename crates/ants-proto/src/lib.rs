@@ -191,7 +191,7 @@ pub use presence::{
 };
 pub use questions::{
     Answer, Answered, MAX_DESCRIPTION, MAX_HEADER, MAX_OPTION, MAX_OPTIONS, MAX_QUESTION, MAX_QUESTIONS, MAX_TYPED,
-    MIN_OPTIONS, Pick, Question, QuestionOption, Questions,
+    MIN_OPTIONS, OpenQuestion, Pick, Question, QuestionOption, Questions,
 };
 pub use queue::{
     CancelReply, CancelRequest, ConsumerPlace, Hold, MessageMark, QueueReply, QueueRequest, QueuedMessage, Waiting,
@@ -303,9 +303,9 @@ pub use trails::{
 };
 pub use trails::{
     DEFAULT_TIPS_FOUND, MAX_LIVE_TIPS, MAX_TIP_REASON, MAX_TIP_TEXT, MAX_TIPS_BLOCK, MAX_TIPS_CARRIED, MAX_TIPS_FOUND,
-    Ranked, Retirement, Similarity, TIP_HALF_LIFE, TIP_RELEVANCE, TIP_RELEVANT_WORDS, TIP_SIMILARITY, TIP_UNUSED,
-    Tally, TipBoard, TipRetired, TipStatus, TipVerdict, TipVote, TrailTip, check_tip_key, script_sha256, search_words,
-    tip_words,
+    Ranked, RankedTip, Retirement, Similarity, TIP_HALF_LIFE, TIP_RELEVANCE, TIP_RELEVANT_WORDS, TIP_SIMILARITY,
+    TIP_UNUSED, Tally, TipBoard, TipRetired, TipStatus, TipVerdict, TipVote, TrailTip, check_tip_key, script_sha256,
+    search_words, tip_words,
 };
 pub use trails::{
     MAX_MAP_PROPOSALS, MAX_PROPOSAL_PLACES, MAX_PROPOSAL_TEXT, MapProposal, MapProposals, ProposalKind, ProposalState,

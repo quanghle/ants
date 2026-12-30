@@ -374,6 +374,17 @@ children support `cursor` and `limit`; an unknown run is `404`, an invalid run i
 same `TrailsRead` policy as headers, including Web read access.
 `POST …/trails` takes `TrailScriptRequest` (`script` and optional `name`) and checks the script without running it;
 it returns `SavedTrail` for the authenticated human to put under its name using the existing save request.
+`GET …/boards/{b}/questions` returns `BoardQuestionPage`: open questions across the humans of the board's task
+threads, oldest first within 30 days. Human, admin, Web and designated assistant credentials may read it; ordinary
+ants and Forge cannot. The board must exist (`404`); unreadable stores or assistant verification return `503`.
+The page takes `cursor` and `limit` (1–500), fenced to the board and caller; an invalid cursor is `400 invalid_cursor`.
+Read it again on either the `board:<b>` or `messages` SSE scope: task changes can add or remove threads, and messages
+carry questions and answers. A malformed message is skipped; a failed read is not. The `to` is always the human;
+a question still with an assistant is not listed.
+`GET …/trails/{name}/tips` returns `TrailTipPage`: live tips first in rank order, `all=true` including retired ones
+afterward and `key` selecting only an exact tip key. Items flatten `TrailTip` and include `status`, `live`,
+`older_script`, `score`, `last_used`, `helpful`, `stale`, `wrong` and `votes`. The current saved script's hash
+determines `older_script`; an unsaved trail has no current script. The page takes `cursor` and `limit` (1–1000).
 `PUT …/trail-map/edges/{id}` takes `TrailMapMarkRequest` (`mark`: `pinned`, `banned`, null); an unseen edge
 uses `new` and explicit `edge` or `to` plus optional `from` and `outcome`, or `POST …/trail-map/edges`.
 `PUT …/trail-map/places/{place}` takes `TrailMapPlaceRequest` and requires an explicit `retired` boolean.

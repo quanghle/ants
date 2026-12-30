@@ -21,6 +21,39 @@ mod board;
 
 pub use board::{Ranked, Retirement, Similarity, Tally, TipBoard, TipStatus, search_words, tip_words};
 
+/// A ranked tip on the public wire, with the tip's fields flattened and its votes and tallies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RankedTip {
+    #[serde(flatten)]
+    pub tip: TrailTip,
+    pub status: String,
+    pub live: bool,
+    pub older_script: bool,
+    pub score: f64,
+    pub last_used: DateTime<Utc>,
+    pub helpful: u32,
+    pub stale: u32,
+    pub wrong: u32,
+    pub votes: Vec<TipVote>,
+}
+
+impl From<Ranked<'_>> for RankedTip {
+    fn from(ranked: Ranked<'_>) -> Self {
+        Self {
+            tip: ranked.tip.clone(),
+            status: ranked.status.to_string(),
+            live: ranked.status.is_live(),
+            older_script: ranked.older_script,
+            score: ranked.score,
+            last_used: ranked.last_used,
+            helpful: ranked.tally.helpful,
+            stale: ranked.tally.stale,
+            wrong: ranked.tally.wrong,
+            votes: ranked.votes.to_vec(),
+        }
+    }
+}
+
 /// Most characters a tip's text has.
 pub const MAX_TIP_TEXT: usize = 1000;
 /// Most characters a vote's reason has.

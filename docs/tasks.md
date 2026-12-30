@@ -1262,6 +1262,10 @@ one running.
   inbox of the human at the chat only (no answer read to it or being sent), where `ants board show` marks those asked of
   any human of the bus; a question answered in the chat drops its mark at once, as the chat finds the questions on each
   draw rather than keeping them with the board read.
+  The public `GET /v1/colonies/{c}/boards/{b}/questions` returns those questions across the board's humans, oldest
+  first over 30 days, only on its tasks' attempt or listed threads. Human, admin, Web and designated assistant
+  credentials can read it; ordinary ants and Forge cannot. The caller's page cursor is board-scoped; a missing board
+  is `404`, and unreadable inputs or assistant verification are `503`. The `ants-client` HTTP adapter reads every page.
 - **The trail rule:** `ants task create --no-trail` sets a task's flag and `ants task update ID --no-trail` or
   `--trail` sets or clears it; `ants task show` prints `no_trail: …` for a task with the flag and, under its attempt,
   `trail: …`: the rule (`trail required`, or `trail optional (exempt by the kind|task|colony|ant)`), then the runs

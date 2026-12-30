@@ -332,16 +332,7 @@ async fn saved_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Res
             remove(js, js_domain, &trail_name(name.as_deref())?, headers, principal).await
         }
         ("GET", "/v1/colonies/{c}/trails/{name}/tips") => {
-            let name = trail_name(name.as_deref())?;
-            let board = tip_board(js, js_domain, &name).await.map_err(internal)?;
-            let now = Utc::now();
-            let items = board
-                .ranked(now, None)
-                .into_iter()
-                .filter(|tip| tip.status.is_live())
-                .map(|tip| tip.tip.clone())
-                .collect();
-            page(items, path)
+            tips(js, js_domain, &trail_name(name.as_deref())?, path).await
         }
         ("GET", "/v1/colonies/{c}/trails/{name}/ratings") => {
             let name = trail_name(name.as_deref())?;
@@ -374,6 +365,49 @@ async fn saved_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Res
         }
         _ => Err(failure(ErrorCode::NotFound)),
     }
+}
+
+async fn tips(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    name: &TrailName,
+    path: &str,
+) -> ApiResult<Response<Body>> {
+    let board = tip_board(js, domain, name).await.map_err(internal)?;
+    let kv = DirectKv::whole(js, domain, TRAILS_BUCKET).await.map_err(internal)?;
+    let (saved, _) = kv.lookup_last(name.as_str()).await.map_err(internal)?;
+    let script = match saved {
+        Lookup::Value(value) => {
+            let trail = checked::<SavedTrail>(name.as_str(), &value, |trail| trail.check_key(name.as_str()))
+                .ok_or_else(|| failure(ErrorCode::Unavailable))?;
+            Some(ants_proto::script_sha256(&trail.script))
+        }
+        Lookup::NoValue | Lookup::NoBucket => None,
+    };
+    let keys = query(path, "key");
+    let all = query(path, "all");
+    if keys.len() > 1 || all.len() > 1 {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let key = keys.first().map(|value| decode(value));
+    if key.as_deref().is_some_and(|key| ants_proto::check_tip_key(key).is_err()) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let all = match all.first().copied() {
+        Some("true") => true,
+        Some("false") | None => false,
+        _ => return Err(failure(ErrorCode::InvalidRequest)),
+    };
+    let now = Utc::now();
+    let items = board
+        .ranked(now, script.as_deref())
+        .into_iter()
+        .filter(|tip| {
+            (all || tip.status.is_live()) && key.as_deref().is_none_or(|key| tip.tip.tip_key.as_deref() == Some(key))
+        })
+        .map(ants_proto::RankedTip::from)
+        .collect();
+    page(items, path)
 }
 
 async fn ratings(

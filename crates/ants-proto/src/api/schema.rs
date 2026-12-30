@@ -123,6 +123,10 @@ fn route_parameters(route: &super::Route) -> Vec<Value> {
 }
 
 fn trail_parameters(path: &str, params: &mut Vec<Value>) {
+    if path.ends_with("/trails/{name}/tips") {
+        params.push(json!({"name":"key","in":"query","schema":{"type":"string","minLength":1},"description":"Only tips under this exact tip key; trail-wide tips have no key."}));
+        params.push(json!({"name":"all","in":"query","schema":{"type":"boolean","default":false},"description":"Include retired tips after live tips."}));
+    }
     if path.ends_with("/trail-map") {
         if let Some(limit) = params.iter_mut().find(|param| param["name"] == "limit") {
             limit["schema"]["maximum"] = json!(1000);
@@ -527,7 +531,6 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
     if components.contains_key(name) {
         return;
     }
-    macro_rules! wire { ($($name:literal => $ty:ty),* $(,)?) => { match name { $($name => add::<$ty>(components),)* _ => panic!("unregistered wire schema {name}"), } }; }
     macro_rules! page {
         ($item:ty) => {
             add_named::<super::Page<$item>>(name, components)
@@ -553,11 +556,12 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "MessageReactions" => add_named::<super::MessageReactions>(name, components),
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
+        "BoardQuestionPage" => page!(crate::OpenQuestion),
         "QueuePage" => page!(crate::TaskDue),
         "TaskHistoryPage" => add::<super::TaskHistoryPage>(components),
         "TaskHistoryItem" => add::<super::TaskHistoryItem>(components),
         "TrailPage" => page!(crate::SavedTrail),
-        "TrailTipPage" => page!(crate::TrailTip),
+        "TrailTipPage" => page!(crate::RankedTip),
         "TrailRatingPage" => page!(crate::TrailRating),
         "TrailRunPage" => page!(crate::TrailRun),
         "TrailJournalPage" => page!(crate::JournalEntry),
@@ -579,7 +583,13 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             add_named::<crate::accounts::SignedRecord<crate::accounts::ColonyMembership>>(name, components);
         }
         "ServiceCreds" => add_named::<crate::accounts::SignedRecord<crate::accounts::ServiceCreds>>(name, components),
-        _ => wire! {
+        _ => wire(name, components),
+    }
+}
+
+fn wire(name: &str, components: &mut BTreeMap<String, Value>) {
+    macro_rules! wire { ($($name:literal => $ty:ty),* $(,)?) => { match name { $($name => add::<$ty>(components),)* _ => panic!("unregistered wire schema {name}"), } }; }
+    wire! {
             "Message" => super::Message, "WritableMessage" => super::WritableMessage,
             "DeadLetter" => crate::DeadLetter,
             "QueueOperation" => super::QueueOperation, "QueueOperationReply" => super::QueueOperationReply,
@@ -622,7 +632,6 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "WebCredentials" => super::WebCredentials, "Health" => super::Health, "DeviceEntry" => super::DeviceEntry,
             "RegistrationDecision" => super::RegistrationDecision, "Decision" => super::Decision,
             "Lifecycle" => super::Lifecycle,
-        },
     }
 }
 

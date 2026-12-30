@@ -526,6 +526,7 @@ const fn route(
             || same_path(path, "/v1/colonies/{c}/trails/{name}/ratings")
             || same_path(path, "/v1/colonies/{c}/trail-runs/{id}/journal")
             || same_path(path, "/v1/colonies/{c}/trail-runs/{id}/children")
+            || same_path(path, "/v1/colonies/{c}/boards/{b}/questions")
             || same_path(path, "/v1/colonies/{c}/trail-map"))
     {
         TRAIL_PAGE_ERRORS
@@ -903,6 +904,14 @@ pub const ROUTES: &[Route] = &[
         &["boards"],
     ),
     route("GET", "/v1/colonies/{c}/boards/{b}/tasks", None, "TaskPage", tasks(), &["board:<b>"]),
+    route(
+        "GET",
+        "/v1/colonies/{c}/boards/{b}/questions",
+        None,
+        "BoardQuestionPage",
+        policy(Auth::Device, &[Human, Admin, Web, AssistantOf, Keeper, Server], Some(KeeperRow), Some(TasksRead)),
+        &["board:<b>", "messages"],
+    ),
     route("GET", "/v1/colonies/{c}/queue/{holder}", None, "QueuePage", tasks(), &["queue:<holder>"]),
     route("GET", "/v1/colonies/{c}/tasks/{id}/why", None, "TaskReadReply", tasks(), &["task:<id>"]),
     // No scope: the evidence is the keeper's, not a record of the task log, so no event says it changed.

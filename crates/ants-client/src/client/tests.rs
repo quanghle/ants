@@ -113,6 +113,67 @@ fn public_trail_details_keep_typed_paths_pages_and_missing_runs() {
 }
 
 #[test]
+fn public_http_board_questions_and_ranked_tips_follow_all_pages_without_bus() {
+    #[derive(Default)]
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let body = if request.path.contains("cursor=next") {
+                br#"{"items":[]}"#.to_vec()
+            } else if request.path.contains("cursor=repeat") {
+                br#"{"items":[],"next_cursor":"repeat"}"#.to_vec()
+            } else if request.path.contains("cursor=missing") {
+                return Box::pin(async { Ok(HttpAnswer::new(404, br#"{"code":"not_found"}"#.to_vec())) });
+            } else if request.path.contains("missing") {
+                br#"{"items":[],"next_cursor":"missing"}"#.to_vec()
+            } else if request.path.contains("repeat") {
+                br#"{"items":[],"next_cursor":"repeat"}"#.to_vec()
+            } else {
+                br#"{"items":[],"next_cursor":"next"}"#.to_vec()
+            };
+            Box::pin(async move { Ok(HttpAnswer::new(200, body)) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no bus")
+        }
+    }
+    let http = Http::default();
+    let calls = http.0.clone();
+    let client = Client::new(
+        Rc::new(http),
+        Session {
+            human: p("alice"),
+            domain: None,
+            account: Some("A".into()),
+            name: "cli".into(),
+            capabilities: crate::device::Capabilities::all(),
+            web: false,
+        },
+    );
+    assert!(block_on(client.board_questions(&"ants".parse().unwrap())).unwrap().is_empty());
+    assert!(block_on(client.trail_tips(&"review".parse().unwrap(), Some("key & one"), true)).unwrap().is_empty());
+    assert!(block_on(client.trail_tips(&"repeat".parse().unwrap(), None, false)).is_err());
+    assert!(block_on(client.board_questions(&"missing".parse().unwrap())).is_err());
+    assert_eq!(
+        calls.borrow().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/v1/colonies/A/boards/ants/questions",
+            "/v1/colonies/A/boards/ants/questions?cursor=next",
+            "/v1/colonies/A/trails/review/tips?key=key%20%26%20one&all=true",
+            "/v1/colonies/A/trails/review/tips?key=key%20%26%20one&all=true&cursor=next",
+            "/v1/colonies/A/trails/repeat/tips",
+            "/v1/colonies/A/trails/repeat/tips?cursor=repeat",
+            "/v1/colonies/A/boards/missing/questions",
+            "/v1/colonies/A/boards/missing/questions?cursor=missing",
+        ]
+    );
+}
+
+#[test]
 fn public_http_client_routes_task_and_team_reads_without_bus_operations() {
     #[derive(Default)]
     struct Http(Rc<RefCell<Vec<HttpRequest>>>);

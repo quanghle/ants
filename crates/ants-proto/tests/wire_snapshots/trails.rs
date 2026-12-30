@@ -383,6 +383,36 @@ fn public_trail_run_details_and_map_place() {
 
 #[test]
 fn trail_tips() {
+    let tip = TrailTip {
+        trail: "release".parse().unwrap(),
+        id: "k3f7q2ab".parse().unwrap(),
+        writer: user("dev-a"),
+        text: "Run the migrations before the smoke tests.".to_owned(),
+        tip_key: Some("review".to_owned()),
+        run: run(),
+        script: script_sha256("agent('dev-a', 'build it')"),
+        written_at: at(3),
+        retired: None,
+    };
+    let vote = TipVote {
+        voter: user("dev-b"),
+        verdict: TipVerdict::Wrong,
+        reason: Some("changed".into()),
+        text: tip.text_sha256(),
+        script: Some(script_sha256("new script")),
+        at: at(5),
+    };
+    let retirement = TipRetired { by: Some(user("alice")), at: at(9) };
+    let board = TipBoard::new(
+        tip.trail.clone(),
+        [
+            (tip.key(), serde_json::to_vec(&tip).unwrap()),
+            (tip.vote_key(&vote.voter), serde_json::to_vec(&vote).unwrap()),
+            (tip.retired_key(), serde_json::to_vec(&retirement).unwrap()),
+        ],
+    );
+    let ranked = board.ranked(at(10), Some(&script_sha256("new script"))).remove(0);
+    snap("ranked_tip", &RankedTip::from(ranked));
     snap(
         "trail_tip",
         &TrailTip {
@@ -407,6 +437,26 @@ fn trail_tips() {
             text: script_sha256("Run the migrations before the smoke tests."),
             script: Some(script_sha256("agent('dev-a', 'build it')")),
             at: at(5),
+        },
+    );
+}
+
+#[test]
+fn board_question_page() {
+    let question = Question::new("Ship?", &["yes".into(), "no".into()], true).unwrap();
+    snap(
+        "board_question_page",
+        &api::Page {
+            items: vec![OpenQuestion {
+                id: id(7),
+                seq: 42,
+                at: at(3),
+                thread: thread(),
+                from: user("dev-a"),
+                to: user("alice"),
+                questions: question.into(),
+            }],
+            next_cursor: Some("next".into()),
         },
     );
 }

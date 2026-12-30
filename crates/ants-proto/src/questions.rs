@@ -76,6 +76,38 @@ pub struct Answer {
     pub picks: Vec<Pick>,
 }
 
+/// The valid questions asked in one message, not answered when read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OpenQuestion {
+    /// The id of the message asking them, which an answer names.
+    pub id: Uuid,
+    /// The stream sequence of that message.
+    #[schemars(range(min = 1))]
+    pub seq: u64,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub thread: ThreadId,
+    pub from: UserId,
+    /// The human asked, or its assistant, which asks the human only after a while.
+    pub to: UserId,
+    pub questions: Questions,
+}
+
+impl OpenQuestion {
+    /// The header or text of the first question, and how many more follow.
+    pub fn gist(&self) -> String {
+        let Some(first) = self.questions.questions.first() else { return String::new() };
+        let more = self.questions.questions.len() - 1;
+        let more = if more == 0 { String::new() } else { format!(" (+{more} more)") };
+        format!("{}{more}", first.header.as_deref().unwrap_or(&first.text))
+    }
+
+    /// Whether this question was asked on the thread of an attempt or one listed for a task.
+    pub fn on_task(&self, task: &crate::Task) -> bool {
+        task.attempt.as_ref().is_some_and(|attempt| attempt.thread == self.thread)
+            || task.threads.iter().any(|thread| thread.thread == self.thread)
+    }
+}
+
 /// How one question is answered: options by their numbers, from 1, several only where the question takes several, or
 /// a typed text, one line of 1 to [`MAX_TYPED`] characters, where it takes one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

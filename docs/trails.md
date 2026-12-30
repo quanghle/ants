@@ -24,7 +24,10 @@ daemon's part), and every command and setting in [cli.md](cli.md#commands) and [
 The CLI and Web use the same signed colony routes. `GET /v1/colonies/{c}/trails` lists saved trails;
 `GET`, `PUT` and `DELETE /v1/colonies/{c}/trails/{name}` read, save or remove one. Detail returns the
 stored revision as `ETag`; an absent trail is `404`. `GET /v1/colonies/{c}/trails/{name}/tips` lists live
-tips; `POST /v1/colonies/{c}/trails/{name}/tips/{id}/retire` retires one as a human, with optional
+tips by rank; `all=true` includes retired tips after them, and `key` selects an exact tip key. The page supports
+`cursor` and `limit`. Each item flattens the tip record and includes `status`, `live`, `older_script`, `score`,
+`last_used`, `helpful`, `stale`, `wrong` and `votes`. The current saved script determines older-script status;
+an unsaved trail has no current script. `POST /v1/colonies/{c}/trails/{name}/tips/{id}/retire` retires one as a human, with optional
 `writer` when different ants left tips of that id. `GET /v1/colonies/{c}/trails/{name}/ratings` lists
 the conductor ratings, latest first. `GET /v1/colonies/{c}/trail-runs` lists runs;
 `GET /v1/colonies/{c}/trail-runs/{id}` reads one and returns its JetStream revision as `ETag`.

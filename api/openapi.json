@@ -2351,6 +2351,28 @@
         "description": "The prefix of a [`Board`] and of the ids of its tasks, such as `sq`: 1-16 of `a-z` and `0-9`, starting with a\nletter, so it holds no `-` and a task id's first `-` ends it.",
         "type": "string"
       },
+      "BoardQuestionPage": {
+        "description": "An opaque continuation token for a list or a bounded message snapshot.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OpenQuestion"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      },
       "BoardWrite": {
         "description": "A human's board directory write. Creation requires `prefix`, `title` and `team`; on set a supplied `prefix`\nmust match the path. Omitted fields stay unchanged on set; explicit `null` clears description or channel, and\n`reviews: []` or `null` clears the policy.",
         "properties": {
@@ -14256,6 +14278,49 @@
         ],
         "type": "string"
       },
+      "OpenQuestion": {
+        "description": "The valid questions asked in one message, not answered when read.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "from": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "id": {
+            "description": "The id of the message asking them, which an answer names.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "questions": {
+            "$ref": "#/components/schemas/Questions"
+          },
+          "seq": {
+            "description": "The stream sequence of that message.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "to": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The human asked, or its assistant, which asks the human only after a while."
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "at",
+          "thread",
+          "from",
+          "to",
+          "questions"
+        ],
+        "type": "object"
+      },
       "OrderState": {
         "description": "Where an order stands.",
         "oneOf": [
@@ -15767,6 +15832,111 @@
         },
         "required": [
           "from"
+        ],
+        "type": "object"
+      },
+      "RankedTip": {
+        "description": "A ranked tip on the public wire, with the tip's fields flattened and its votes and tallies.",
+        "properties": {
+          "helpful": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "$ref": "#/components/schemas/TipId"
+          },
+          "last_used": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "older_script": {
+            "type": "boolean"
+          },
+          "retired": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TipRetired"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who retired it, as a [`TipBoard`] reads it from [`TrailTip::retired_key`]: what a record says here is\nnever taken, as its writer puts the record."
+          },
+          "run": {
+            "$ref": "#/components/schemas/RunId",
+            "description": "The run of the step it was left on."
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "script": {
+            "description": "The [`script_sha256`] of the script of the step it was left on.",
+            "type": "string"
+          },
+          "stale": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "tip_key": {
+            "description": "The tip key of the step it was left on ([`TrailStep::tip_key`]), whose steps carry it first; none for a tip\non the whole trail.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trail": {
+            "$ref": "#/components/schemas/TrailName"
+          },
+          "votes": {
+            "items": {
+              "$ref": "#/components/schemas/TipVote"
+            },
+            "type": "array"
+          },
+          "writer": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The ant that left it."
+          },
+          "written_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "wrong": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "trail",
+          "id",
+          "writer",
+          "text",
+          "run",
+          "script",
+          "written_at",
+          "status",
+          "live",
+          "older_script",
+          "score",
+          "last_used",
+          "helpful",
+          "stale",
+          "wrong",
+          "votes"
         ],
         "type": "object"
       },
@@ -24894,6 +25064,62 @@
         ],
         "type": "object"
       },
+      "TipVerdict": {
+        "description": "What an ant that used a tip says of it.",
+        "oneOf": [
+          {
+            "enum": [
+              "helpful",
+              "wrong"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "stale",
+            "description": "Right once, no longer.",
+            "type": "string"
+          }
+        ]
+      },
+      "TipVote": {
+        "description": "An ant's vote on a tip in [`TRAIL_TIPS_BUCKET`], under the tip's [`TrailTip::vote_key`] for the voter: voting\nagain replaces it. It counts only for the text it judged ([`TipVote::text`]). Readers should treat unknown fields\nas additions, not errors.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "script": {
+            "description": "The [`script_sha256`] of the script of the step the voter answered, when it voted answering a step of the\ntip's trail: a helpful vote with the current script's shows the tip still holds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The [`TrailTip::text_sha256`] of the tip's text it judged: a tip its writer puts again with other text keeps\nnone of the votes cast on the earlier one.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/TipVerdict"
+          },
+          "voter": {
+            "$ref": "#/components/schemas/UserId"
+          }
+        },
+        "required": [
+          "voter",
+          "verdict",
+          "text",
+          "at"
+        ],
+        "type": "object"
+      },
       "ToolCall": {
         "description": "The tool call a harness asks permission for, as the human gets to see it.",
         "properties": {
@@ -26681,6 +26907,7 @@
           "script",
           "written_at"
         ],
+        "title": "TrailTip",
         "type": "object"
       },
       "TrailTipPage": {
@@ -26688,7 +26915,7 @@
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/TrailTip"
+              "$ref": "#/components/schemas/RankedTip"
             },
             "type": "array"
           },
@@ -31498,6 +31725,200 @@
         },
         "x-ants-scopes": [
           "boards"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/boards/{b}/questions": {
+      "get": {
+        "operationId": "get_colonies_c_boards_b_questions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "b",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardQuestionPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request",
+            "x-ants-codes": [
+              "invalid_request",
+              "invalid_cursor"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "capability_missing"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "tasks_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "keeper",
+            "server"
+          ],
+          "row": "keeper"
+        },
+        "x-ants-scopes": [
+          "board:<b>",
+          "messages"
         ]
       }
     },
@@ -54398,6 +54819,24 @@
             "schema": {
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Only tips under this exact tip key; trail-wide tips have no key.",
+            "in": "query",
+            "name": "key",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Include retired tips after live tips.",
+            "in": "query",
+            "name": "all",
+            "schema": {
+              "default": false,
+              "type": "boolean"
             }
           }
         ],

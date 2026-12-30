@@ -865,13 +865,24 @@ async fn tip_routes(h: &TrailHttpFixture) {
             id: tip_id.clone(),
             writer: writer.parse().unwrap(),
             text: format!("tip by {writer}"),
-            tip_key: None,
+            tip_key: (writer == "dev-b").then(|| "review".to_owned()),
             run: RunId::generate(),
-            script: ants_proto::script_sha256("1"),
+            script: ants_proto::script_sha256(if writer == "dev-b" { "1" } else { "old" }),
             written_at: now,
             retired: None,
         };
         tip_store.put(tip.key(), serde_json::to_vec(&tip).unwrap().into()).await.unwrap();
+        if writer == "dev-b" {
+            let vote = ants_proto::TipVote {
+                voter: "dev-c".parse().unwrap(),
+                verdict: ants_proto::TipVerdict::Helpful,
+                reason: Some("verified".into()),
+                text: tip.text_sha256(),
+                script: Some(tip.script.clone()),
+                at: now,
+            };
+            tip_store.put(tip.vote_key(&vote.voter), serde_json::to_vec(&vote).unwrap().into()).await.unwrap();
+        }
     }
     let tip_path = f.path(&format!("/trails/http-trail/tips/{tip_id}/retire"));
     assert_repeated(address, ("POST", &tip_path), jwt, key, b"", Uuid::new_v4(), (StatusCode::CONFLICT, "conflict"))
@@ -910,9 +921,38 @@ async fn tip_routes(h: &TrailHttpFixture) {
             .unwrap()
             .is_some()
     );
+    tip_filters(h).await;
+}
+
+async fn tip_filters(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
     let tips = f.path("/trails/http-trail/tips");
     let (status, _, value) = call_at(address, signed("GET", &tips, jwt, key, b"")).await;
     assert_eq!((status, value["items"][0]["writer"].as_str()), (StatusCode::OK, Some("dev-b")));
+    assert_eq!(value["items"][0]["status"], "live");
+    assert_eq!(value["items"][0]["older_script"], false);
+    assert_eq!(value["items"][0]["helpful"], 1);
+    assert_eq!(value["items"][0]["votes"][0]["voter"], "dev-c");
+    let all = f.path("/trails/http-trail/tips?all=true&limit=1");
+    let (status, _, value) = call_at(address, signed("GET", &all, jwt, key, b"")).await;
+    assert_eq!((status, value["items"].as_array().unwrap().len()), (StatusCode::OK, 1));
+    let next = format!("{all}&cursor={}", value["next_cursor"].as_str().unwrap());
+    let (status, _, value) = call_at(address, signed("GET", &next, jwt, key, b"")).await;
+    assert_eq!((status, value["items"][0]["status"].as_str()), (StatusCode::OK, Some("retired by alice")));
+    assert_eq!(value["items"][0]["live"], false);
+    assert_eq!(value["items"][0]["older_script"], true);
+    let keyed = f.path("/trails/http-trail/tips?key=review&all=true");
+    let (_, _, value) = call_at(address, signed("GET", &keyed, jwt, key, b"")).await;
+    assert_eq!(value["items"][0]["writer"], "dev-b");
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    let keyed = f.path("/trails/http-trail/tips?key=other&all=true");
+    let (_, _, value) = call_at(address, signed("GET", &keyed, jwt, key, b"")).await;
+    assert_eq!(value["items"], json!([]));
+    let invalid = f.path("/trails/http-trail/tips?all=wrong");
+    assert_eq!(call_at(address, signed("GET", &invalid, jwt, key, b"")).await.0, StatusCode::BAD_REQUEST);
 }
 
 async fn run_routes(h: &TrailHttpFixture) {

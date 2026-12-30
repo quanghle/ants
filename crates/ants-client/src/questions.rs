@@ -5,40 +5,15 @@
 
 use std::collections::HashMap;
 
-use ants_proto::{Envelope, Questions, Task, ThreadId, UserId, Uuid};
+use ants_proto::{Envelope, Task, UserId, Uuid};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 
 /// Questions to a human asked in one message, no answer read to them yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Open {
-    /// The id of the message asking them, which an answer names and `ants answer` takes.
-    pub id: Uuid,
-    /// The stream sequence of that message.
-    pub seq: u64,
-    pub at: DateTime<Utc>,
-    pub thread: ThreadId,
-    /// The ant asking.
-    pub from: UserId,
-    /// The user asked: the human, or its assistant, which asks the human on only after a while.
-    pub to: UserId,
-    pub questions: Questions,
-}
-
-impl Open {
-    /// What the questions ask in a line: the header or text of the first, and how many more follow.
-    pub fn gist(&self) -> String {
-        let Some(first) = self.questions.questions.first() else { return String::new() };
-        let more = self.questions.questions.len() - 1;
-        let more = if more == 0 { String::new() } else { format!(" (+{more} more)") };
-        format!("{}{more}", first.header.as_deref().unwrap_or(&first.text))
-    }
-}
+pub use ants_proto::OpenQuestion as Open;
 
 /// The questions of `open` asked on a thread of `task`: the thread of its attempt, and those it lists.
 pub fn on_task<'a>(open: &'a [Open], task: &Task) -> Vec<&'a Open> {
-    let attempt = task.attempt.as_ref().map(|a| &a.thread);
-    open.iter().filter(|q| attempt == Some(&q.thread) || task.threads.iter().any(|t| t.thread == q.thread)).collect()
+    open.iter().filter(|q| q.on_task(task)).collect()
 }
 
 /// The valid questions and answers read, to tell which questions are open once all were read, in whatever order.
@@ -80,8 +55,10 @@ impl Unanswered {
     /// The questions taken in that no answer taken in answers validly, oldest first.
     pub fn open(mut self) -> Vec<Open> {
         self.asked.sort_by_key(|(open, _)| open.seq);
+        let mut seen = std::collections::BTreeSet::new();
         self.asked
             .into_iter()
+            .filter(|(open, _)| seen.insert(open.id))
             .filter(|(open, question)| {
                 let answers = self.answers.get(&open.id).map_or(&[][..], Vec::as_slice);
                 !answers.iter().any(|(answer, by)| answer.answers_as(question, by).is_some())
@@ -93,7 +70,7 @@ impl Unanswered {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::{Pick, Question};
+    use ants_proto::{Pick, Question, Questions, ThreadId};
 
     use super::*;
     use crate::p;
@@ -133,6 +110,22 @@ mod tests {
         let other = Envelope::answering(&asking(&thread, "impa", "quang", "Tag?"), p("quang"), vec![Pick::option(1)]);
         read.answer(&other.unwrap(), p("quang"));
         assert_eq!(read.open().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_subject_reads_keep_the_first_question_and_its_valid_answer() {
+        let thread = ThreadId::generate();
+        let asked = asking(&thread, "impa", "quang", "Ship?");
+        let mut read = Unanswered::default();
+        read.ask(8, at(8), &asked);
+        read.ask(3, at(3), &asked);
+        let open = read.open();
+        assert_eq!(open.iter().map(|open| open.seq).collect::<Vec<_>>(), [3]);
+        let mut read = Unanswered::default();
+        read.ask(8, at(8), &asked);
+        read.ask(3, at(3), &asked);
+        read.answer(&Envelope::answering(&asked, p("quang"), vec![Pick::option(1)]).unwrap(), p("quang"));
+        assert!(read.open().is_empty());
     }
 
     #[test]

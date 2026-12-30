@@ -145,12 +145,46 @@ impl Client {
         Ok(tasks::board_tasks_of(messages))
     }
 
+    /// The open questions on this board's task threads, oldest first, across its humans.
+    pub async fn board_questions(&self, board: &BoardPrefix) -> Result<Vec<ants_proto::OpenQuestion>, Error> {
+        if self.http() {
+            return self
+                .public_page(
+                    "reading the board's open questions",
+                    &format!("boards/{}/questions", ants_proto::api::encode_query(board.as_str())),
+                )
+                .await;
+        }
+        Err(Error::invalid("reading the board's open questions", "the board questions route requires HTTP"))
+    }
+
     /// The boards, by prefix.
     pub async fn boards(&self) -> Result<Vec<Board>, Error> {
         if self.http() {
             return self.public_page("reading the boards", "boards").await;
         }
         Ok(tasks::boards_of(self.messages("reading the boards", BOARDS_BUCKET, ">").await?))
+    }
+
+    /// The ranked tips of a saved trail; by default only live tips, optionally under an exact key or including retired tips.
+    pub async fn trail_tips(
+        &self,
+        trail: &ants_proto::TrailName,
+        key: Option<&str>,
+        all: bool,
+    ) -> Result<Vec<ants_proto::RankedTip>, Error> {
+        if !self.http() {
+            return Err(Error::invalid("reading the trail's tips", "the ranked tips route requires HTTP"));
+        }
+        let mut tail = format!("trails/{}/tips", ants_proto::api::encode_query(trail.as_str()));
+        if let Some(key) = key {
+            tail.push_str("?key=");
+            tail.push_str(&ants_proto::api::encode_query(key));
+        }
+        if all {
+            tail.push_str(if key.is_some() { "&all=true" } else { "?all=true" });
+        }
+        self.public_page("reading the trail's tips", &tail).await
     }
 
     /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up, then what it holds, an

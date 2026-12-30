@@ -6130,6 +6130,145 @@ async fn task_routes_keep_the_keeper_and_read_bus_snapshots() {
     let _ = running.await;
 }
 
+#[tokio::test]
+async fn board_questions_are_scoped_to_task_threads_and_valid_cross_human_answers() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client.clone());
+    task_stores(&js).await;
+    ants_daemon::bus::ensure_stream(&js).await.unwrap();
+    let (port, running) = task_service(&f, &nats.url).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let tasks = js.get_key_value(ants_proto::TASKS_BUCKET).await.unwrap();
+    let humans = js.get_key_value(ants_proto::HUMANS_BUCKET).await.unwrap();
+    for name in ["alice", "bob"] {
+        let human = HumanEntry::new(name.parse().unwrap());
+        humans.put(name, serde_json::to_vec(&human).unwrap().into()).await.unwrap();
+    }
+    let thread = ThreadId::generate();
+    let task = "demo-a".parse().unwrap();
+    let event = ants_proto::TaskEvent {
+        task,
+        by: "alice".parse().unwrap(),
+        at: Utc::now(),
+        fence: None,
+        request: None,
+        change: ants_proto::TaskChange::Created { draft: ants_proto::TaskDraft::new("first", 2) },
+    };
+    let mut task = ants_proto::Task::apply(None, &event).unwrap();
+    task.threads.push(ants_proto::TaskThread {
+        assignee: ants_proto::Assignee::Ant { ant: "dev-a".parse().unwrap() },
+        thread: thread.clone(),
+        channel: None,
+    });
+    tasks.put("demo.a", serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap().into()).await.unwrap();
+    let question = |thread: &ThreadId, to: &str, text: &str| {
+        let q = ants_proto::Question::new(text, &["yes".into(), "no".into()], true).unwrap();
+        ants_proto::Envelope::asking(thread.clone(), "dev-a".parse().unwrap(), to.parse().unwrap(), q)
+    };
+    let first = question(&thread, "alice", "ship?");
+    let second = question(&thread, "bob", "tag?");
+    let foreign = question(&ThreadId::generate(), "alice", "not a task");
+    for message in [&first, &second, &foreign] {
+        ants_daemon::bus::publish(&js, message).await.unwrap();
+    }
+    let mut invalid =
+        ants_proto::Envelope::answering(&first, "alice".parse().unwrap(), vec![ants_proto::Pick::option(1)]).unwrap();
+    invalid.thread_id = ThreadId::generate();
+    ants_daemon::bus::publish(&js, &invalid).await.unwrap();
+    let path = f.path("/boards/demo/questions?limit=1");
+    let (status, _, value) = task_call(port, &jwt, &key, "GET", &path, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["id"].as_str(), Some(first.id.to_string().as_str()));
+    let cursor = value["next_cursor"].as_str().unwrap();
+    let second_path = format!("{path}&cursor={cursor}");
+    let (status, _, value) = task_call(port, &jwt, &key, "GET", &second_path, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["id"].as_str(), Some(second.id.to_string().as_str()));
+    assert!(value.get("next_cursor").is_none());
+    let bob: UserId = "bob".parse().unwrap();
+    let sender: UserId = "dev-a".parse().unwrap();
+    for subject in [ants_proto::subject::inbox(&bob, &sender), ants_proto::subject::inbox(&sender, &bob)] {
+        js.publish(subject, b"not JSON".to_vec().into()).await.unwrap().await.unwrap();
+        let (status, _, value) = task_call(port, &jwt, &key, "GET", &f.path("/boards/demo/questions"), b"").await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["items"].as_array().unwrap().len(), 2);
+        let (status, _, value) = task_call(port, &jwt, &key, "GET", &f.path("/boards/demo/tasks"), b"").await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let (status, _, value) = task_call(port, &jwt, &key, "GET", &f.path("/boards/missing/questions"), b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
+    let (status, _, value) =
+        task_call(port, &jwt, &key, "GET", &f.path("/boards/demo/questions?cursor=invalid"), b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_cursor")));
+    let answer =
+        ants_proto::Envelope::answering(&first, "alice".parse().unwrap(), vec![ants_proto::Pick::option(1)]).unwrap();
+    ants_daemon::bus::publish(&js, &answer).await.unwrap();
+    let (status, _, value) = task_call(port, &jwt, &key, "GET", &f.path("/boards/demo/questions"), b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(value["items"][0]["id"], second.id.to_string());
+    board_question_assistant(&f, &js, port, (&jwt, &key), &humans, &second, (&bob, &sender)).await;
+    running.abort();
+    let _ = running.await;
+}
+
+async fn board_question_assistant(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    port: u16,
+    reader: (&str, &KeyPair),
+    humans: &async_nats::jetstream::kv::Store,
+    second: &ants_proto::Envelope,
+    people: (&UserId, &UserId),
+) {
+    let (jwt, key) = reader;
+    let (bob, sender) = people;
+    let assistant_key = KeyPair::new_user();
+    let assistant: UserId = "dev-b".parse().unwrap();
+    let assistant_jwt = home_assistant_jwt(f, &assistant_key, &assistant, bob);
+    let bob_key = KeyPair::new_user();
+    let bob_jwt = f.jwt(&bob_key, "bob", "human");
+    let grant = signed_home_grant(bob, Some(assistant.clone()), &bob_jwt, &bob_key);
+    let devices = js.get_key_value(ants_proto::DEVICES_BUCKET).await.unwrap();
+    humans.put(grant.key(), serde_json::to_vec(&grant).unwrap().into()).await.unwrap();
+    devices
+        .put(
+            ants_proto::assistant_record_key(&assistant),
+            serde_json::to_vec(&AssistantRecord { jwt: assistant_jwt }).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    js.publish(ants_proto::subject::inbox(sender, &assistant), b"not JSON".to_vec().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut forged =
+        ants_proto::Envelope::answering(second, assistant.clone(), vec![ants_proto::Pick::option(1)]).unwrap();
+    forged.on_behalf_of = Some("alice".parse().unwrap());
+    ants_daemon::bus::publish(js, &forged).await.unwrap();
+    let (_, _, value) = task_call(port, jwt, key, "GET", &f.path("/boards/demo/questions"), b"").await;
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    let mut valid =
+        ants_proto::Envelope::answering(second, assistant.clone(), vec![ants_proto::Pick::option(1)]).unwrap();
+    valid.on_behalf_of = Some(bob.clone());
+    ants_daemon::bus::publish(js, &valid).await.unwrap();
+    let (_, _, value) = task_call(port, jwt, key, "GET", &f.path("/boards/demo/questions"), b"").await;
+    assert_eq!(value["items"], json!([]));
+    let ant = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant, "dev-a", "ant");
+    assert_eq!(
+        task_call(port, &ant_jwt, &ant, "GET", &f.path("/boards/demo/questions"), b"").await.0,
+        StatusCode::FORBIDDEN
+    );
+    devices.put(ants_proto::assistant_record_key(&assistant), b"bad".to_vec().into()).await.unwrap();
+    let (status, _, value) = task_call(port, jwt, key, "GET", &f.path("/boards/demo/questions"), b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
+}
+
 async fn task_history_records(f: &Fixture, port: u16, jwt: &str, key: &KeyPair) -> ants_proto::TaskId {
     use ants_proto::{Requester, TaskChange, TaskDraft, TaskOp, TaskRequest};
     let request = TaskRequest::new(

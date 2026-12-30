@@ -34,6 +34,7 @@ pub(crate) fn is_route(route: &ants_proto::api::Route) -> bool {
             | "/v1/colonies/{c}/boards/{b}/pause"
             | "/v1/colonies/{c}/boards/{b}/resume"
             | "/v1/colonies/{c}/boards/{b}/tasks"
+            | "/v1/colonies/{c}/boards/{b}/questions"
             | "/v1/colonies/{c}/queue/{holder}"
             | "/v1/colonies/{c}/tasks/{id}/why"
             | "/v1/colonies/{c}/review-blockers"
@@ -319,6 +320,9 @@ pub(crate) async fn route(
         ("GET", "/v1/colonies/{c}/boards/{b}/tasks") => {
             board_tasks(service, principal, colony, stores, path, parts[1]).await
         }
+        ("GET", "/v1/colonies/{c}/boards/{b}/questions") => {
+            board_questions(service, principal, colony, stores, path, parts[1]).await
+        }
         ("GET", "/v1/colonies/{c}/queue/{holder}") => {
             let holder: UserId = parts[1].parse().map_err(|_| invalid())?;
             let due = stores.due(&holder).await.map_err(unavailable)?;
@@ -347,6 +351,42 @@ pub(crate) async fn route(
         }
         _ => Err(not_found()),
     }
+}
+
+async fn board_questions(
+    service: &Service,
+    principal: &Principal,
+    colony: &Colony,
+    stores: &ants_daemon::tasks::Stores,
+    path: &str,
+    board: &str,
+) -> ApiResult<Response<Body>> {
+    let board = board_id(board)?;
+    let (value, _) = stores.boards.lookup_last(board.as_str()).await.map_err(unavailable)?;
+    if matches!(value, Lookup::NoBucket) {
+        return Err(failure(ErrorCode::Unavailable));
+    }
+    if matches!(value, Lookup::NoValue) {
+        return Err(not_found());
+    }
+    if let Lookup::Value(value) = value {
+        let stored = serde_json::from_slice::<ants_proto::Board>(&value).map_err(unavailable)?;
+        stored.check(board.as_str()).map_err(unavailable)?;
+    }
+    let tasks = stores.board_tasks(&board).await.map_err(unavailable)?;
+    if tasks
+        .unreadable
+        .iter()
+        .any(|refusal| !matches!(refusal, ants_proto::TaskRefusal::Unreadable { why, .. } if why == "deleted"))
+    {
+        return Err(unavailable(anyhow::anyhow!("unreadable board task records: {:?}", tasks.unreadable)));
+    }
+    let (js, domain) = {
+        let bus = service.state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?;
+        (bus.connect().await.map_err(unavailable)?, bus.js_domain.as_ref())
+    };
+    let items = crate::messaging::board_questions(js, domain, colony, principal, &tasks.tasks).await?;
+    page(service, principal, colony, &format!("board:{board}-questions"), path, items)
 }
 
 async fn board_tasks(

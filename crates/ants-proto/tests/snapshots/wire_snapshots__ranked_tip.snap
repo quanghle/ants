@@ -1,0 +1,36 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "trail": "release",
+  "id": "k3f7q2ab",
+  "writer": "dev-a",
+  "text": "Run the migrations before the smoke tests.",
+  "tip_key": "review",
+  "run": "019a7d2f-0000-7000-8000-000000000001",
+  "script": "58f93952fac8f1b84a37b9a5181994a5fe0bc91ebdcbd35083e7715c7ca54a3e",
+  "written_at": "2025-01-01T12:03:00Z",
+  "retired": {
+    "by": "alice",
+    "at": "2025-01-01T12:09:00Z"
+  },
+  "status": "retired by alice",
+  "live": false,
+  "older_script": true,
+  "score": -2.0002246436459843,
+  "last_used": "2025-01-01T12:03:00Z",
+  "helpful": 0,
+  "stale": 0,
+  "wrong": 1,
+  "votes": [
+    {
+      "voter": "dev-b",
+      "verdict": "wrong",
+      "reason": "changed",
+      "text": "6b74d20fc913ca06e2ec8d65ad2624f687b2740fcb6e7bc2095853bf0f15ed10",
+      "script": "0a86d79eb88a6a95b54c7f0597c9c41291777e70ef0b6b86ceacb6d54db41f0b",
+      "at": "2025-01-01T12:05:00Z"
+    }
+  ]
+}

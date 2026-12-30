@@ -1015,6 +1015,109 @@ fn unavailable(error: impl std::fmt::Display) -> Box<api::Problem> {
     failure(ErrorCode::Unavailable)
 }
 
+pub(crate) async fn board_questions(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    colony: &crate::state::Colony,
+    principal: &Principal,
+    tasks: &[ants_client::tasks::StoredTask],
+) -> ApiResult<Vec<ants_proto::OpenQuestion>> {
+    use ants_client::questions::Unanswered;
+    let kv = DirectKv::whole(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+    let mut humans = std::collections::BTreeSet::new();
+    for entry in kv.lasts("*").await.map_err(unavailable)?.messages {
+        let Some(value) = entry.value else { continue };
+        let human: HumanEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+        if human.check_key(&entry.key).is_ok() {
+            humans.insert(human.human);
+        }
+    }
+    if matches!(principal.role, api::Role::Human | api::Role::Admin | api::Role::Web) {
+        humans.insert(principal.user.id.clone());
+    } else if let Some(human) = &principal.assistant_of {
+        humans.insert(human.clone());
+    }
+    let now = Utc::now();
+    let window = std::time::SystemTime::now()
+        .checked_sub(Duration::from_hours(30 * 24))
+        .ok_or_else(|| failure(ErrorCode::Unavailable))?;
+    let mut unanswered = Unanswered::default();
+    let mut asked = Vec::new();
+    let mut sent = Vec::new();
+    for human in humans {
+        let (basis, evidence, _) = authority(js, domain, colony, &human, now).await?;
+        if let api::AssistantBasis::Unavailable = basis {
+            return Err(failure(ErrorCode::Unavailable));
+        }
+        if let api::Lookup::Present { value, .. } = evidence.grant {
+            let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
+            serde_json::from_slice::<AssistantGrant>(&bytes).map_err(unavailable)?;
+        }
+        let assistant = match basis {
+            api::AssistantBasis::Included { ant, .. } => Some(ant.parse::<UserId>().map_err(unavailable)?),
+            _ => None,
+        };
+        let filter = subject::inbox_of(&human);
+        reading::read_back(
+            js,
+            "",
+            Reading::Gets,
+            &filter,
+            DeliverPolicy::ByStartTime { start_time: window.into() },
+            |seq, at, subject, payload| {
+                match ants_client::inbox::parse(subject, payload) {
+                    Ok(envelope) if envelope.to == human => asked.push((seq, DateTime::<Utc>::from(at), envelope)),
+                    Ok(_) | Err(ants_client::inbox::ParseError::Forged(_)) => {}
+                    Err(ants_client::inbox::ParseError::Malformed(error)) => {
+                        tracing::warn!(%subject, seq, %error, "skipping malformed board question message");
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        for who in std::iter::once(human.clone()).chain(assistant) {
+            let filter = subject::inbox_from(&who);
+            reading::read_back(
+                js,
+                "",
+                Reading::Gets,
+                &filter,
+                DeliverPolicy::ByStartTime { start_time: window.into() },
+                |seq, _, subject, payload| {
+                    match ants_client::inbox::parse(subject, payload) {
+                        Ok(envelope) if envelope.answer.is_some() => sent.push((human.clone(), envelope)),
+                        Ok(_) | Err(ants_client::inbox::ParseError::Forged(_)) => {}
+                        Err(ants_client::inbox::ParseError::Malformed(error)) => {
+                            tracing::warn!(%subject, seq, %error, "skipping malformed board question message");
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .await
+            .map_err(unavailable)?;
+        }
+    }
+    asked.sort_by_key(|(seq, _, _)| *seq);
+    for (seq, at, envelope) in asked {
+        unanswered.ask(seq, at, &envelope);
+    }
+    for (human, envelope) in sent {
+        let by = if envelope.from != human && envelope.on_behalf_of.as_ref() == Some(&human) {
+            human
+        } else {
+            envelope.from.clone()
+        };
+        unanswered.answer(&envelope, by);
+    }
+    let mut open = unanswered.open();
+    open.retain(|question| tasks.iter().any(|stored| question.on_task(&stored.task)));
+    open.sort_by_key(|question| (question.at, question.seq));
+    Ok(open)
+}
+
 async fn stored<T: serde::Serialize>(js: &jetstream::Context, subject: &str, value: &T, id: &str) -> ApiResult<()> {
     match bus::store_in_hub(js, subject.to_owned(), value, id).await.map_err(unavailable)? {
         Some(_) => Ok(()),

@@ -365,13 +365,14 @@ fn rank<'a>(tip: &'a TrailTip, votes: &'a [TipVote], now: DateTime<Utc>, script:
     Ranked { tip, votes, tally, last_used, score, status, older_script }
 }
 
-/// Rank order: score, then last used, then written, latest first, then id.
+/// Rank order: score, then last used, then written, latest first, then id and writer for a shared id.
 fn rank_order(a: &Ranked<'_>, b: &Ranked<'_>) -> Ordering {
     b.score
         .total_cmp(&a.score)
         .then(b.last_used.cmp(&a.last_used))
         .then(b.tip.written_at.cmp(&a.tip.written_at))
         .then_with(|| a.tip.id.cmp(&b.tip.id))
+        .then_with(|| a.tip.writer.cmp(&b.tip.writer))
 }
 
 #[cfg(test)]

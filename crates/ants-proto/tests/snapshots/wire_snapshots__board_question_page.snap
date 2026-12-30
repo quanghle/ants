@@ -1,0 +1,34 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "items": [
+    {
+      "id": "019a7d2e-0000-7000-8000-000000000007",
+      "seq": 42,
+      "at": "2025-01-01T12:03:00Z",
+      "thread": "019a7d2c-0000-7000-8000-000000000001",
+      "from": "dev-a",
+      "to": "alice",
+      "questions": {
+        "questions": [
+          {
+            "text": "Ship?",
+            "options": [
+              {
+                "label": "yes"
+              },
+              {
+                "label": "no"
+              }
+            ],
+            "multi_select": false,
+            "free_text": true
+          }
+        ]
+      }
+    }
+  ],
+  "next_cursor": "next"
+}
