@@ -551,6 +551,7 @@ async fn queued_answers_to_repeated_stall_reports_settle_each_level_before_the_r
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
+        let mut last_answer = None;
         for n in 1..=2 {
             let report = next_envelope(&mut to_lead).await;
             assert!(report.text.contains("The prompt shows no progress"), "{}", report.text);
@@ -565,7 +566,7 @@ async fn queued_answers_to_repeated_stall_reports_settle_each_level_before_the_r
                 .unwrap()
                 .with_escalation(Some(carried.clone()));
             let id = answer.id;
-            bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+            last_answer = Some(bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap());
             eventually_every(
                 Duration::from_millis(10),
                 WAIT,
@@ -586,6 +587,10 @@ async fn queued_answers_to_repeated_stall_reports_settle_each_level_before_the_r
                 gate.add_permits(1);
             }
         }
+        // The queued answers still take their own turns after the original prompt ends. Wait for their acks before
+        // stopping the inbox: a stop hands any answer still waiting back, leaving it unacked.
+        bus.until_acked(last_answer.unwrap()).await;
+        assert_eq!(log.locked().answered, ["hold tools 1 hold-again", "answer 1", "answer 2"]);
         assert!(timeout(QUIET, to_boss.next()).await.is_err());
         assert!(timeout(QUIET, to_human.next()).await.is_err());
         ctrl_c.add_permits(1);
