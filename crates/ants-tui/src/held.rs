@@ -122,27 +122,10 @@ impl Item {
 pub fn items(data: &Data) -> Vec<Item> {
     let me = data.me();
     let mut items: Vec<Item> = data.held.orders.iter().map(|order| Item::Order(Box::new(order.clone()))).collect();
-    items.extend(data.held.decisions.iter().filter_map(|decision| {
-        let Act::Decision { verdict, .. } = decision.act else { return None };
-        Some(Item::Decision(Box::new(Decision {
-            request: decision.request.clone(),
-            act: HeldAct {
-                human: me.clone(),
-                assistant: decision.assistant.clone(),
-                verdict,
-                sent_at: decision.sent_at,
-            },
-        })))
-    }));
     for request in &data.live.approvals {
         let acts = data.live.held.get(&(request.ant.clone(), request.id)).into_iter().flatten();
         let more = acts
-            .filter(|act| {
-                act.human == *me
-                    && !items
-                        .iter()
-                        .any(|item| matches!(item, Item::Decision(d) if d.request.id == request.id && &d.act == *act))
-            })
+            .filter(|act| act.human == *me)
             .map(|act| Item::Decision(Box::new(Decision { request: request.clone(), act: act.clone() })))
             .collect::<Vec<_>>();
         items.extend(more);
@@ -151,26 +134,9 @@ pub fn items(data: &Data) -> Vec<Item> {
     items
 }
 
-/// What assistants decided on `request`: live updates plus the service's snapshot for the human.
+/// What assistants decided on `request`: the held updates on the pending tool requests.
 pub fn acts(data: &Data, request: &ApprovalRequest) -> Vec<HeldAct> {
-    let mut acts = data.live.held.get(&(request.ant.clone(), request.id)).cloned().unwrap_or_default();
-    for decision in &data.held.decisions {
-        if decision.request.ant == request.ant
-            && decision.request.id == request.id
-            && let Act::Decision { verdict, .. } = decision.act
-        {
-            let act = HeldAct {
-                human: data.me().clone(),
-                assistant: decision.assistant.clone(),
-                verdict,
-                sent_at: decision.sent_at,
-            };
-            if !acts.contains(&act) {
-                acts.push(act);
-            }
-        }
-    }
-    acts
+    data.live.held.get(&(request.ant.clone(), request.id)).cloned().unwrap_or_default()
 }
 
 /// What waits for an answer, as home's line counts it; None when nothing does.
@@ -228,8 +194,6 @@ fn left(expires: DateTime<Utc>, now: DateTime<Utc>) -> String {
 pub struct Held {
     /// Oldest first.
     pub orders: Vec<AdminOrder>,
-    /// The service's latest snapshot of held decisions, separate from live approval updates.
-    decisions: Vec<ants_proto::api::AssistantDecision>,
     /// When the orders were last gathered, or why that failed.
     pub read: Option<Result<DateTime<Utc>, String>>,
     /// The answer being recorded.
@@ -252,11 +216,6 @@ impl Held {
 
     pub fn take(&mut self, event: Event, now: DateTime<Utc>) -> Option<Result<String, String>> {
         match event {
-            Event::Gathered(Ok(held)) => {
-                self.decisions = held.decisions;
-                self.take(Event::Read(Ok(held.orders)), now)
-            }
-            Event::Gathered(Err(error)) => self.take(Event::Read(Err(error)), now),
             Event::Read(Ok(orders)) => {
                 self.answered.retain(|a| match &a.held {
                     Item::Order(order) => orders.iter().any(|o| o.id == order.id),
@@ -393,7 +352,6 @@ impl Page {
 /// What a gathering or an answer brought.
 pub enum Event {
     Read(Result<Vec<AdminOrder>, String>),
-    Gathered(Result<ants_proto::api::AssistantHeld, String>),
     /// What recording the answer did, or why it failed.
     Done(Box<Answer>, Result<String, String>),
 }

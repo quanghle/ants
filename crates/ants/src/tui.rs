@@ -76,16 +76,23 @@ pub(crate) async fn run(
         model.load_history(
             state.as_ref().map(|path| path.with_file_name(catchup::scoped(command::HISTORY_FILE, active.as_deref()))),
         )?;
+        let chat_state = state.clone().context("no chat config directory")?;
         let host = host::HttpHost::new(api.clone(), device.account.clone(), device.human.clone())
             .with_device(device.clone())
-            .with_forge(model.data.forge.clone())
-            .with_images(model.ui.inline_images.then(ants_tui::images::picker));
+            .with_forge(model.data.forge.clone());
+        let (mut screen, interaction, picker) = terminal_setup(
+            mouse,
+            model.ui.inline_images,
+            terminal::screen,
+            terminal::Session::open,
+            ants_tui::images::picker,
+        );
         let chat = Chat {
-            host,
+            host: host.with_images(picker),
             model,
             editor: edit,
             pager: page,
-            state: state.clone().context("no chat config directory"),
+            state: Ok(chat_state),
             handover: None,
             attention: terminal::Attention::new(notify),
             home: home::Queue::default(),
@@ -94,8 +101,6 @@ pub(crate) async fn run(
             hyperlinks: hyperlinks::supported(),
             switching: None,
         };
-        let mut screen = terminal::screen();
-        let interaction = terminal::Session::open(mouse);
         let ran = Box::pin(chat.run(&mut screen, Vec::new())).await;
         drop(interaction);
         terminal::restore();
@@ -122,6 +127,18 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+fn terminal_setup<S, I>(
+    mouse: bool,
+    inline_images: bool,
+    screen: impl FnOnce() -> S,
+    session: impl FnOnce(bool) -> I,
+    picker: impl FnOnce() -> ants_tui::images::Picker,
+) -> (S, I, Option<ants_tui::images::Picker>) {
+    let screen = screen();
+    let session = session(mouse);
+    (screen, session, inline_images.then(picker))
 }
 
 fn forge(config: &toml::Table, active: Option<&str>) -> Option<String> {
@@ -175,6 +192,50 @@ fn page(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_image_support_is_queried_only_after_the_screen_and_session_open() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (screen, session, picker) = terminal_setup(
+            true,
+            true,
+            || {
+                calls.borrow_mut().push("screen");
+                1
+            },
+            |mouse| {
+                assert!(mouse);
+                calls.borrow_mut().push("session");
+                2
+            },
+            || {
+                calls.borrow_mut().push("picker");
+                ants_tui::images::Picker::halfblocks()
+            },
+        );
+        assert_eq!((screen, session), (1, 2));
+        assert!(picker.is_some());
+        assert_eq!(*calls.borrow(), ["screen", "session", "picker"]);
+
+        calls.borrow_mut().clear();
+        let (screen, session, picker) = terminal_setup(
+            false,
+            false,
+            || {
+                calls.borrow_mut().push("screen");
+                3
+            },
+            |mouse| {
+                assert!(!mouse);
+                calls.borrow_mut().push("session");
+                4
+            },
+            || panic!("disabled inline images must not query the terminal"),
+        );
+        assert_eq!((screen, session), (3, 4));
+        assert!(picker.is_none());
+        assert_eq!(*calls.borrow(), ["screen", "session"]);
+    }
 
     #[test]
     fn forge_uses_the_selected_colony_then_the_cli_default() {

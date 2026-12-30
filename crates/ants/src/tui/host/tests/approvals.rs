@@ -2,6 +2,10 @@
 
 use super::*;
 use ants_tui::tools::{HeldAct, Update as ToolUpdate};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 fn request(title: &str, ago: i64, ttl: i64) -> ants_proto::ApprovalRequest {
     let mut request = ants_proto::ApprovalRequest::new(
@@ -118,10 +122,14 @@ async fn probe633_pending_a_request_first_known_from_the_held_read_ends_when_dec
         sent_at: Utc::now(),
     };
     let updates = vec![ToolUpdate::Pending(request.clone()), ToolUpdate::Held(request.clone(), vec![act])];
-    let held = serde_json::from_value(serde_json::json!({"orders":[],"decisions":[]})).unwrap();
-    let _ = host.completed(viewed(Part::Views, Opening(2), ants_tui::watched::ViewEvent::HeldBatch(updates, Ok(held))));
+    let update = host.completed(viewed(
+        Part::Views,
+        Opening(2),
+        ants_tui::watched::ViewEvent::HeldBatch(updates, Ok(Vec::new())),
+    ));
     let mut model =
         ants_tui::model::Model::new(live::State::new("alice".parse().unwrap(), Duration::from_secs(60)), "real".into());
+    take(&mut model, update);
     while let Some(update) = host.ready.pop_front() {
         take(&mut model, update);
     }
@@ -138,6 +146,223 @@ async fn probe633_pending_a_request_first_known_from_the_held_read_ends_when_dec
         take(&mut model, update);
     }
     assert!(model.data.live.approvals.is_empty());
+}
+
+#[tokio::test]
+async fn held_snapshots_update_tool_cards_once_and_clear_them_when_the_decision_drops() {
+    let request = request("held", 1, 3600);
+    let decision = ants_proto::api::AssistantDecision {
+        assistant: "pa".parse().unwrap(),
+        act: ants_proto::Act::Decision {
+            ant: request.ant.clone(),
+            request_id: request.id,
+            verdict: ants_proto::Verdict::AllowOnce,
+        },
+        request: request.clone(),
+        sent_at: Utc::now(),
+    };
+    let order = ants_proto::AdminOrder::new(
+        "pa".parse().unwrap(),
+        "m1".parse().unwrap(),
+        "dev-a".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        "test",
+    );
+    let read = Arc::new(AtomicBool::new(true));
+    let has_decision = read.clone();
+    let (url, _, server) = recording(move |line, _| {
+        if !line.contains("/assistant/held") {
+            return None;
+        }
+        Some(serde_json::json!({
+            "orders": [order],
+            "decisions": if has_decision.load(Ordering::Relaxed) { vec![decision.clone()] } else { Vec::new() },
+        }))
+    })
+    .await;
+    let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.opening.insert(Part::Feed, Opening(1));
+    host.opening.insert(Part::Views, Opening(2));
+    let mut model =
+        ants_tui::model::Model::new(live::State::new("alice".parse().unwrap(), Duration::from_secs(60)), "real".into());
+    for (expected, acts) in [(vec!["pending", "held"], 1), (Vec::new(), 1), (vec!["held"], 0)] {
+        if acts == 0 {
+            read.store(false, Ordering::Relaxed);
+        }
+        host.held(Opening(2));
+        let raw = host.jobs.next().await.unwrap();
+        let update = host.completed(raw);
+        let mut kinds = Vec::new();
+        let mut read_orders = false;
+        for update in std::iter::once(update).chain(std::mem::take(&mut host.ready)) {
+            if let Update::Read { value: Read::Value(HostEvent::Feed(event)), .. } = &update
+                && let live::Event::Approval(update) = event.as_ref()
+            {
+                kinds.push(match update {
+                    ToolUpdate::Pending(_) => "pending",
+                    ToolUpdate::Held(_, _) => "held",
+                    ToolUpdate::Resolved(_, _) => "resolved",
+                });
+            }
+            if let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update {
+                assert!(
+                    matches!(event.as_ref(), ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Read(Ok(orders))) if orders.len() == 1)
+                );
+                model.view_event(*event, Utc::now());
+                read_orders = true;
+            } else {
+                take(&mut model, update);
+            }
+        }
+        assert_eq!(kinds, expected);
+        assert!(read_orders);
+        assert_eq!(ants_tui::held::acts(&model.data, &request).len(), acts);
+        assert_eq!(ants_tui::held::items(&model.data).len(), acts + 1);
+    }
+    server.abort();
+}
+
+struct HeldRead {
+    host: HttpHost,
+    model: ants_tui::model::Model,
+    shown: Arc<AtomicBool>,
+    request: ants_proto::ApprovalRequest,
+    act: HeldAct,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl HeldRead {
+    async fn new() -> Self {
+        let request = request("held", 1, 3600);
+        let act = HeldAct {
+            human: "alice".parse().unwrap(),
+            assistant: "pa".parse().unwrap(),
+            verdict: ants_proto::Verdict::AllowOnce,
+            sent_at: Utc::now(),
+        };
+        let decision = ants_proto::api::AssistantDecision {
+            assistant: act.assistant.clone(),
+            act: act.act(&request),
+            request: request.clone(),
+            sent_at: act.sent_at,
+        };
+        let shown = Arc::new(AtomicBool::new(true));
+        let read = shown.clone();
+        let (url, _, server) = recording(move |line, _| {
+            line.contains("/assistant/held").then(|| {
+                let decisions = if read.load(Ordering::Relaxed) { vec![decision.clone()] } else { Vec::new() };
+                serde_json::json!({"orders": [], "decisions": decisions})
+            })
+        })
+        .await;
+        let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+        host.opening.insert(Part::Feed, Opening(1));
+        host.opening.insert(Part::Views, Opening(2));
+        let model = ants_tui::model::Model::new(
+            live::State::new("alice".parse().unwrap(), Duration::from_secs(60)),
+            "real".into(),
+        );
+        Self { host, model, shown, request, act, server }
+    }
+
+    async fn poll(&mut self) -> Vec<String> {
+        self.host.held(Opening(2));
+        let raw = self.host.jobs.next().await.unwrap();
+        let update = self.host.completed(raw);
+        let mut kinds = Vec::new();
+        for update in std::iter::once(update).chain(std::mem::take(&mut self.host.ready)) {
+            if let Update::Read { value: Read::Value(HostEvent::Feed(event)), .. } = &update
+                && let live::Event::Approval(update) = event.as_ref()
+            {
+                kinds.push(match update {
+                    ToolUpdate::Pending(_) => "pending".into(),
+                    ToolUpdate::Held(_, acts) => format!("held:{}", acts.len()),
+                    ToolUpdate::Resolved(_, _) => "resolved".into(),
+                });
+            }
+            if let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update {
+                assert!(matches!(
+                    event.as_ref(),
+                    ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Read(Ok(_)))
+                ));
+                self.model.view_event(*event, Utc::now());
+            } else {
+                take(&mut self.model, update);
+            }
+        }
+        kinds
+    }
+
+    fn items(&self) -> Vec<ants_tui::held::Item> {
+        ants_tui::held::items(&self.model.data)
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_held_decision_returns_to_chat_when_the_service_offers_it_again() {
+    let mut read = HeldRead::new().await;
+    assert_eq!(read.poll().await, ["pending", "held:1"]);
+    assert!(
+        matches!(&read.items()[..], [ants_tui::held::Item::Decision(decision)] if decision.request == read.request && decision.act == read.act)
+    );
+    assert_eq!(read.poll().await, Vec::<String>::new());
+    read.shown.store(false, Ordering::Relaxed);
+    assert_eq!(read.poll().await, ["held:0"]);
+    assert!(read.items().is_empty());
+    assert_eq!(read.model.data.live.approvals.len(), 1);
+    assert_eq!(read.host.approvals.assistants().len(), 1);
+    read.shown.store(true, Ordering::Relaxed);
+    assert_eq!(read.poll().await, ["held:1"]);
+    assert!(
+        matches!(&read.items()[..], [ants_tui::held::Item::Decision(decision)] if decision.request == read.request && decision.act == read.act)
+    );
+    assert_eq!(read.poll().await, Vec::<String>::new());
+    read.server.abort();
+}
+
+#[tokio::test]
+async fn a_held_decision_returns_to_chat_after_a_standing_mismatch() {
+    let mut read = HeldRead::new().await;
+    assert_eq!(read.poll().await, ["pending", "held:1"]);
+    let key = (read.request.ant.clone(), read.request.id);
+    let standing = "other".parse().unwrap();
+    let updates = read.host.approvals.consent(&key, &read.act, Some(&standing), None, None);
+    assert!(matches!(&updates[..], [ToolUpdate::Held(_, acts)] if acts.is_empty()));
+    read.host.approval_updates(updates);
+    assert_eq!(read.poll().await, ["held:0", "held:1"]);
+    assert!(
+        matches!(&read.items()[..], [ants_tui::held::Item::Decision(decision)] if decision.request == read.request && decision.act == read.act)
+    );
+    assert_eq!(read.model.data.live.approvals.len(), 1);
+    read.server.abort();
+}
+
+#[tokio::test]
+async fn an_explicit_deny_keeps_a_held_decision_out_of_chat_on_later_polls() {
+    let mut read = HeldRead::new().await;
+    assert_eq!(read.poll().await, ["pending", "held:1"]);
+    let key = (read.request.ant.clone(), read.request.id);
+    let confirmations = ants_proto::Confirmations::new(
+        "alice".parse().unwrap(),
+        vec![ants_proto::ConfirmedAct {
+            assistant: read.act.assistant.clone(),
+            act: read.act.act(&read.request),
+            answer: ants_proto::ActAnswer::Deny,
+            until: read.request.expires_at,
+        }],
+        Utc::now(),
+        "jwt",
+    );
+    let updates = read.host.approvals.consent(&key, &read.act, Some(&read.act.assistant), Some(&confirmations), None);
+    assert!(matches!(&updates[..], [ToolUpdate::Held(_, acts)] if acts.is_empty()));
+    read.host.approval_updates(updates);
+    read.shown.store(false, Ordering::Relaxed);
+    assert_eq!(read.poll().await, ["held:0", "held:0"]);
+    read.shown.store(true, Ordering::Relaxed);
+    assert!(read.poll().await.is_empty());
+    assert!(read.items().is_empty());
+    assert_eq!(read.model.data.live.approvals.len(), 1);
+    read.server.abort();
 }
 
 #[tokio::test]

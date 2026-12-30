@@ -29,7 +29,8 @@ pub enum ViewEvent {
     Settings(settings::Event),
     Credentials(credentials::Event),
     Held(held::Event),
-    HeldBatch(Vec<crate::tools::Update>, Result<ants_proto::api::AssistantHeld, String>),
+    /// Tool decisions are updates; the separate read carries only orders.
+    HeldBatch(Vec<crate::tools::Update>, Result<Vec<ants_proto::AdminOrder>, String>),
     Looks(Identities),
     Milestones(milestones::io::Event),
     MilestoneBatch(Vec<milestones::io::Event>),
@@ -64,7 +65,7 @@ impl Model {
                 for update in updates {
                     self.take(crate::live::Event::Approval(update), now);
                 }
-                self.held_event(held::Event::Gathered(held), now);
+                self.held_event(held::Event::Read(held), now);
             }
             ViewEvent::Looks(identities) => self.data.looks.set(identities),
             ViewEvent::Milestones(read) => self.milestones_event(read),

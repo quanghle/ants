@@ -173,6 +173,13 @@ impl Approvals {
         vec![Update::Held(request.clone(), acts.clone())]
     }
 
+    /// The decisions held on an open request, told again when the service offers them again.
+    pub fn offered(&self, key: &Key) -> Option<Update> {
+        let request = self.open.get(key)?;
+        let acts = self.assistants.get(key).filter(|acts| !acts.is_empty())?;
+        Some(Update::Held(request.clone(), acts.clone()))
+    }
+
     pub fn assistants(&self) -> Vec<(Key, HeldAct)> {
         self.open
             .keys()
@@ -202,7 +209,9 @@ impl Approvals {
             if let Some(acts) = self.assistants.get_mut(key) {
                 acts.retain(|held| held != act);
             }
-            self.denied.insert((key.clone(), act.assistant.clone(), act.sent_at));
+            if confirmed == Some(ants_proto::ActAnswer::Deny) {
+                self.denied.insert((key.clone(), act.assistant.clone(), act.sent_at));
+            }
             let remaining = self.assistants.get(key).cloned().unwrap_or_default();
             if remaining.is_empty() {
                 self.assistants.remove(key);

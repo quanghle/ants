@@ -52,7 +52,10 @@ also lists or answers them. Inline images draw when `[cli] inline_images = true`
 The credentials view lists device registrations; `a` approves, `r` refuses, and `f`
 supplies distinct fresh credentials when an administrator is challenged. The same device cannot prove a fresh grant.
 Home counts held assistant acts; `o` opens them, and `a` or `r` followed by `y` confirms or denies the selected act.
+If the service stops listing a pending decision and later offers it again, chat shows it again; an explicit denial
+keeps that act out.
 The delegation tree reads links and spend over HTTP, and inline images use the same attachment reads as `/save`.
+When enabled, chat queries image support after opening the terminal and falls back to half-blocks when unsupported.
 Human messages use the device's encryption key and refuse when they cannot be sealed; the host also opens sealed
 messages, titles and quotes. `--compact` uses the two-line pane; `--since` sets the initial catch-up window.
 `/pr` and `/queue` read the configured forge directly with the device's signed-in credentials; `/schedules --machine

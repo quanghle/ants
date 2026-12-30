@@ -5808,34 +5808,34 @@ async fn held_orders_and_decisions_are_read_and_answers_are_signed() {
     .await;
     let api = HttpApi::new(&url).unwrap().with_device(token, device.key.clone());
     let mut host = HttpHost::new(api, "colony".into(), device.human.clone()).with_device(device.clone());
-    host.watch(&[Wanted { part: Part::Views, opening: Opening(8), views: Some(Default::default()) }]);
+    host.watch(&[Wanted::new(Part::Feed, Opening(7))]);
+    host.opening.insert(Part::Views, Opening(8));
     host.connected = true;
     host.events = Some(Box::new(Quiet));
+    host.held(Opening(8));
+    let mut model =
+        ants_tui::model::Model::new(live::State::new(device.human.clone(), Duration::from_secs(60)), "real".into());
     let update = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let update = host.next().await;
-            if matches!(&update, Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Gathered(Ok(_))))) {
+            if matches!(&update, Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } if matches!(event.as_ref(), ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Read(Ok(_))))) {
                 break update;
+            }
+            if let Update::Read { value: Read::Value(HostEvent::Feed(event)), .. } = update {
+                model.take(*event, Utc::now());
             }
         }
     })
     .await
     .unwrap();
     let Update::Read { value: Read::Value(HostEvent::Viewed(event)), .. } = update else { panic!("{update:?}") };
-    let ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Gathered(Ok(held))) = *event else {
+    let ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Read(Ok(orders))) = *event else {
         panic!("wrong held event")
     };
-    assert_eq!(held.orders.as_slice(), std::slice::from_ref(&order));
-    assert_eq!(held.decisions.as_slice(), std::slice::from_ref(&decision));
-    let mut model =
-        ants_tui::model::Model::new(live::State::new(device.human.clone(), Duration::from_secs(60)), "real".into());
-    model.held_event(ants_tui::held::Event::Gathered(Ok(held)), Utc::now());
-    assert_eq!(ants_tui::held::items(&model.data).len(), 2);
+    assert_eq!(orders.as_slice(), std::slice::from_ref(&order));
+    assert_eq!(ants_tui::held::items(&model.data).len(), 1);
     let acts = ants_tui::held::acts(&model.data, &decision.request);
     assert_eq!(acts.len(), 1);
-    assert_eq!(acts[0].assistant, decision.assistant);
-    model.data.live.approval(&ants_tui::tools::Update::Held(decision.request.clone(), acts));
-    assert_eq!(ants_tui::held::acts(&model.data, &decision.request).len(), 1);
     let item = ants_tui::held::Item::Order(Box::new(order.clone()));
     host.start(Request {
         id: Uuid::now_v7(),
@@ -5846,7 +5846,7 @@ async fn held_orders_and_decisions_are_read_and_answers_are_signed() {
     });
     let update = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let update = host.jobs.next().await.unwrap();
+            let update = host.next().await;
             if matches!(&update, Update::Outcome { .. }) {
                 break update;
             }
@@ -6194,7 +6194,7 @@ async fn probe_settings_drive(host: &mut HttpHost, seconds: u64) -> Vec<String> 
 }
 
 #[tokio::test]
-async fn probe633_an_applied_setting_is_read_again() {
+async fn applied_settings_are_reread_without_reopening_the_pane() {
     use ants_tui::settings::Ask;
     let account = nkeys::KeyPair::new_account();
     let key = nkeys::KeyPair::new_user();
@@ -6285,7 +6285,7 @@ async fn probe633_an_applied_setting_is_read_again() {
 }
 
 #[tokio::test]
-async fn probe633_assistant_allow_reads_as_text_without_the_credential() {
+async fn assistant_allow_reads_rules_as_text_without_exposing_the_device_credential() {
     let account = nkeys::KeyPair::new_account();
     let key = nkeys::KeyPair::new_user();
     let token = jwt(&account, &key, "alice", false);
@@ -6348,7 +6348,7 @@ fn exec_done(update: Update) -> exec::Done {
 }
 
 #[tokio::test]
-async fn probe633_the_host_feeds_the_held_tree_and_image_views() {
+async fn host_feeds_held_tree_and_image_views() {
     use ants_tui::watched::ViewEvent;
     let account = nkeys::KeyPair::new_account();
     let key = nkeys::KeyPair::new_user();
@@ -6572,7 +6572,7 @@ async fn held_decisions_tree_links_and_spend_reach_the_model_and_answers_refresh
     server.abort();
 }
 
-fn probe633_take(model: &mut ants_tui::model::Model, update: Update) {
+fn apply_host_outcome_to_model(model: &mut ants_tui::model::Model, update: Update) {
     let Update::Outcome { detail, .. } = update else { panic!("{update:?}") };
     match detail {
         Some(Read::Value(HostEvent::Viewed(event))) => drop(model.view_event(*event, Utc::now())),
@@ -6583,7 +6583,7 @@ fn probe633_take(model: &mut ants_tui::model::Model, update: Update) {
 }
 
 #[tokio::test]
-async fn probe633_a_second_request_can_be_answered_after_the_first() {
+async fn a_second_tool_request_can_be_answered_after_the_first() {
     let (device, _) = review_device();
     let (url, mut received, server) =
         recording(move |line, _| line.contains("/decision").then(|| serde_json::json!({}))).await;
@@ -6616,7 +6616,7 @@ async fn probe633_a_second_request_can_be_answered_after_the_first() {
     .unwrap();
     assert!(matches!(&update, Update::Outcome { result: Ok(_), .. }), "{update:?}");
     assert!(received.try_recv().unwrap().0.contains("/decision"));
-    probe633_take(&mut model, update);
+    apply_host_outcome_to_model(&mut model, update);
     model.take(live::Event::Approval(ants_tui::tools::Update::Resolved(first, ants_tui::tools::State::Expired)), now);
     server.abort();
     model.take(live::Event::Approval(ants_tui::tools::Update::Pending(second)), now);
@@ -6629,7 +6629,7 @@ async fn probe633_a_second_request_can_be_answered_after_the_first() {
 }
 
 #[tokio::test]
-async fn probe633_a_disconnected_refusal_ends_every_pending_state() {
+async fn disconnected_refusals_end_all_pending_actions() {
     let order = ants_proto::AdminOrder::new(
         "pa".parse().unwrap(),
         "m1".parse().unwrap(),
@@ -6718,7 +6718,7 @@ async fn decision_failures_and_batch_outcomes_always_reach_the_model() {
         panic!("{failed:?}");
     };
     assert!(matches!(**event, live::Event::Decided(Err(_))));
-    probe633_take(&mut model, failed);
+    apply_host_outcome_to_model(&mut model, failed);
     assert!(model.asking().is_none());
     model.take(live::Event::Approval(ants_tui::tools::Update::Pending(second.clone())), now);
     model.key(ants_tui::model::Key::Down, now);

@@ -623,7 +623,7 @@ impl HttpHost {
                             updates.push(ants_tui::tools::Update::Held(request, Vec::new()));
                         }
                     }
-                    Ok(held)
+                    Ok(held.orders)
                 }
                 Err(error) => Err(format!("{error:#}")),
             };
@@ -1877,35 +1877,7 @@ impl HttpHost {
         if let Update::Read { part, opening, value: Read::Value(HostEvent::Viewed(event)) } = &update
             && let ants_tui::watched::ViewEvent::HeldBatch(updates, held) = event.as_ref()
         {
-            self.held_in_flight = false;
-            if held.is_ok() {
-                self.held_decisions.clear();
-                for update in updates {
-                    if let ants_tui::tools::Update::Held(request, acts) = update
-                        && !acts.is_empty()
-                    {
-                        self.held_decisions.insert((request.ant.clone(), request.id), request.clone());
-                    }
-                }
-            }
-            for update in updates {
-                let updates = match update {
-                    ants_tui::tools::Update::Pending(request) => {
-                        self.approvals.request(request.clone(), &self.human, Utc::now())
-                    }
-                    ants_tui::tools::Update::Held(request, acts) if !acts.is_empty() => {
-                        self.approvals.held(request.clone(), acts.clone(), &self.human, Utc::now())
-                    }
-                    _ => vec![update.clone()],
-                };
-                self.approval_updates(updates);
-            }
-            self.check_consents();
-            return viewed(
-                part.clone(),
-                *opening,
-                ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Gathered(held.clone())),
-            );
+            return self.held_completed(part.clone(), *opening, updates, held);
         }
         if let Update::Outcome { detail: Some(Read::Value(HostEvent::Viewed(event))), .. } = &update {
             match event.as_ref() {
@@ -1953,6 +1925,52 @@ impl HttpHost {
             });
         }
         update
+    }
+
+    fn held_completed(
+        &mut self,
+        part: Part,
+        opening: Opening,
+        updates: &[ants_tui::tools::Update],
+        held: &Result<Vec<ants_proto::AdminOrder>, String>,
+    ) -> Update {
+        self.held_in_flight = false;
+        let before = if held.is_ok() { std::mem::take(&mut self.held_decisions) } else { HashMap::new() };
+        if held.is_ok() {
+            for update in updates {
+                if let ants_tui::tools::Update::Held(request, acts) = update
+                    && !acts.is_empty()
+                {
+                    self.held_decisions.insert((request.ant.clone(), request.id), request.clone());
+                }
+            }
+        }
+        for update in updates {
+            let updates = match update {
+                ants_tui::tools::Update::Pending(request) => {
+                    self.approvals.request(request.clone(), &self.human, Utc::now())
+                }
+                ants_tui::tools::Update::Held(request, acts) if !acts.is_empty() => {
+                    let mut updates = self.approvals.held(request.clone(), acts.clone(), &self.human, Utc::now());
+                    let key = (request.ant.clone(), request.id);
+                    if !before.contains_key(&key)
+                        && !updates.iter().any(|update| matches!(update, ants_tui::tools::Update::Held(..)))
+                    {
+                        updates.extend(self.approvals.offered(&key));
+                    }
+                    updates
+                }
+                _ => vec![update.clone()],
+            };
+            self.approval_updates(updates);
+        }
+        self.check_consents();
+        let held = viewed(part, opening, ants_tui::watched::ViewEvent::Held(ants_tui::held::Event::Read(held.clone())));
+        if let Some(update) = self.ready.pop_front() {
+            self.ready.push_back(held);
+            return update;
+        }
+        held
     }
 }
 
