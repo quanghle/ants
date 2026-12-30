@@ -262,9 +262,6 @@ pub(super) async fn wake_evidence(
         if review.verdict != ForgeReviewVerdict::Changes {
             continue;
         }
-        if ants_proto::ReviewOf::exact_head(&review.sha) && review.sha.eq_ignore_ascii_case(head) {
-            continue;
-        }
         let mut member = review.reviewer.clone();
         if let Ok(resolved) = ForgeMember::new(state.resolve_account(member.account()), member.member().clone()) {
             member = resolved;
@@ -295,16 +292,22 @@ pub(super) async fn wake_evidence(
                         && of.pull_request.as_deref().is_some_and(|old| ants_proto::same_review_pull(old, url))
                 })
         });
-        let why = if let Some(ants_proto::ReviewGap::Reviewer { reason, .. }) = wait.gaps.iter().find(
+        let board_only = "approved on the board only: post the verdict on the pull request";
+        let board_approved = child.is_some_and(|child| {
+            child.state == ants_proto::TaskState::Done && child.verdict == Some(ants_proto::ReviewVerdict::Approve)
+        });
+        let why = if review.sha.eq_ignore_ascii_case(head) {
+            if board_approved {
+                board_only.to_owned()
+            } else {
+                "asked for changes at this head: answer them and push a new head".to_owned()
+            }
+        } else if let Some(ants_proto::ReviewGap::Reviewer { reason, .. }) = wait.gaps.iter().find(
             |gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member && !moved),
         ) {
             format!("not asked: {reason}")
         } else if let Some(child) = child {
-            if child.state == ants_proto::TaskState::Done && child.verdict == Some(ants_proto::ReviewVerdict::Approve) {
-                "approved on the board only: post the verdict on the pull request".to_owned()
-            } else {
-                format!("asked: {} {}", child.id, child.state.as_str())
-            }
+            if board_approved { board_only.to_owned() } else { format!("asked: {} {}", child.id, child.state.as_str()) }
         } else if !moved && wait.standing.contains(&member) {
             "asked; a verdict on the board alone does not clear the forge request".to_owned()
         } else {

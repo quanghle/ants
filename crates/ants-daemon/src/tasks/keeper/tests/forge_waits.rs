@@ -220,6 +220,114 @@ async fn standing_wake_names_policy_approval_unknowns_and_coverage() {
     assert!(output.contains("forge record covers"), "{output}");
 }
 
+async fn standing_same_head_wake(during: bool, replaced: bool) {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-d")]).await;
+    let (task, fence) = colony.task("Changes at the head").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    let requests = if during { &[][..] } else { &[("quang/dev-c", "changes", H2), ("quang/boss", "changes", H2)][..] };
+    probe_pull(&colony, requests, "open").await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    if during {
+        probe_pull(&colony, &[("quang/dev-c", "changes", H2)], "open").await;
+        colony.judged().await;
+    }
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 2, "a request at the head asks no re-review");
+    assert!(children.iter().all(|child| child.review.as_ref().unwrap().standing.is_none()));
+    assert!(colony.task_now(&task).await.wait.unwrap().standing.is_empty());
+    let assignees = children.iter().map(|child| child.assignee.as_ref().unwrap().clone()).collect::<Vec<_>>();
+    assert!(assignees.contains(&Assignee::Ant { ant: p("dev-a") }));
+    assert!(assignees.contains(&Assignee::Ant { ant: p("dev-d") }));
+    for child in &children {
+        let Assignee::Ant { ant } = child.assignee.as_ref().unwrap() else { panic!("unassigned policy review") };
+        let close = TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve));
+        applied(Some(colony.keeper.answer(&change(&Requester::Ant(ant.clone()), &child.id, close)).await.unwrap()));
+    }
+    let board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    let children = colony.stores.descendants(&task).await.unwrap();
+    let verdict = crate::tasks::reviews::verdict_for(&colony.task_now(&task).await, &children, &board.reviews).unwrap();
+    if replaced {
+        probe_pull(&colony, &[("quang/dev-c", "approve", H2)], "open").await;
+        colony.judged().await;
+    }
+    let mut wait = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(verdict), answered_by: None },
+    );
+    wait.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&wait).await.unwrap()));
+    let output = colony.fired(&task).await.1;
+    assert!(output.contains("dev-a: approve"), "{output}");
+    assert!(output.contains("dev-d: approve"), "{output}");
+    assert!(output.contains("forge record covers"), "{output}");
+    if replaced {
+        assert!(!output.contains("quang/dev-c"), "{output}");
+    } else {
+        assert!(
+            output.contains("quang/dev-c: asked for changes at this head: answer them and push a new head"),
+            "{output}"
+        );
+        assert!(!output.contains("quang/dev-c: not asked"), "{output}");
+        if !during {
+            assert!(
+                output.contains("reviewer quang/boss: asked for changes at this head: answer them and push a new head"),
+                "{output}"
+            );
+        }
+    }
+    assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 2, "a re-review was created");
+}
+
+#[tokio::test]
+async fn standing_wake_names_an_outside_request_at_the_head_before_the_wait() {
+    standing_same_head_wake(false, false).await;
+}
+
+#[tokio::test]
+async fn standing_wake_names_an_outside_request_at_the_head_during_the_wait() {
+    standing_same_head_wake(true, false).await;
+}
+
+#[tokio::test]
+async fn standing_wake_omits_an_outside_request_at_the_head_replaced_by_an_approval() {
+    standing_same_head_wake(true, true).await;
+}
+
+#[tokio::test]
+async fn standing_wake_names_a_policy_board_approval_for_a_request_at_the_head() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Policy reviewer asked for changes at the head").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    probe_pull(&colony, &[("quang/dev-a", "changes", H2)], "open").await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 1);
+    let close = TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve));
+    applied(Some(colony.keeper.answer(&change(&ant("dev-a"), &children[0].id, close)).await.unwrap()));
+    let mut wait = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+    );
+    wait.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&wait).await.unwrap()));
+    let output = colony.fired(&task).await.1;
+    assert!(
+        output.contains("quang/dev-a: approved on the board only: post the verdict on the pull request"),
+        "{output}"
+    );
+    assert!(!output.contains("asked for changes at this head"), "{output}");
+}
+
 #[tokio::test]
 async fn standing_wake_reports_missing_forge_evidence_without_a_listed_reviewer() {
     let Some(server) = NatsServer::start() else { return };
