@@ -120,7 +120,7 @@ jobs:
   # Windows: the CLI, API contracts, recorded transcripts, and the MCP named pipe; no service runs here.
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - name: Enable Windows checkout conversion
         run: git config --global core.autocrlf true
