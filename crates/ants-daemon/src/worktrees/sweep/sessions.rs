@@ -232,30 +232,55 @@ fn session_of<'a>(root: &Path, cwd: &'a Path) -> Option<&'a OsStr> {
 
 #[cfg(target_os = "linux")]
 fn directories() -> io::Result<Vec<PathBuf>> {
-    use std::os::unix::fs::MetadataExt as _;
-    let uid = rustix::process::getuid().as_raw();
+    directories_in(Path::new("/proc"), rustix::process::getuid().as_raw())
+}
+
+#[cfg(target_os = "linux")]
+fn directories_in(root: &Path, uid: u32) -> io::Result<Vec<PathBuf>> {
     let mut directories = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
+    for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         if entry.file_name().to_str().and_then(|pid| pid.parse::<u32>().ok()).is_none() {
             continue;
         }
         let path = entry.path();
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if meta.uid() != uid {
-            continue;
-        }
-        match std::fs::read_link(path.join("cwd")) {
-            Ok(cwd) => directories.push(cwd),
-            Err(e) if e.kind() == io::ErrorKind::NotFound || !path.exists() => continue,
-            Err(e) => return Err(e),
+        if let Some(cwd) =
+            process_directory(&path, uid, |path| std::fs::metadata(path), |path| std::fs::read_link(path.join("cwd")))?
+        {
+            directories.push(cwd);
         }
     }
     Ok(directories)
+}
+
+#[cfg(target_os = "linux")]
+fn process_directory(
+    path: &Path,
+    uid: u32,
+    metadata: impl FnOnce(&Path) -> io::Result<std::fs::Metadata>,
+    cwd: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = match metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.uid() != uid {
+        return Ok(None);
+    }
+    match cwd(path) {
+        Ok(cwd) => Ok(Some(cwd)),
+        Err(e) if gone(&e) => Ok(None),
+        // procfs hides cwd for same-user non-dumpable processes (for example ssh-agent).
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
 #[cfg(target_os = "macos")]

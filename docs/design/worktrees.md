@@ -541,6 +541,9 @@ for nothing; one that cannot be judged keeps the session's targets. The names ar
 (seen on macmini64, 2026-12-22). Take the PID from the name of `.lock` or `.hold` without opening either file or
 trying its lock. PID existence includes permission errors; only `ESRCH` is dead, so a reused PID keeps targets until it
 exits. An unparsable `inuse.*` name or a session directory that cannot be listed keeps just that session's targets.
+Linux skips a process whose working directory it cannot read once procfs has identified it as owned by the daemon's
+user (for example, non-dumpable `ssh-agent`); an unreadable process ownership or another process-table error still keeps
+all external targets.
 Read the process table before candidates and again immediately before a deletion; a failed reread stops external
 reclamation. The existing target walk, held Cargo lock check and tag-last deletion apply, rechecking the target and its
 tag immediately before deletion. The sweep's single-flight lock serializes its own external deletions; no ant worktree

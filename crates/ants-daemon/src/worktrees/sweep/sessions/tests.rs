@@ -136,3 +136,139 @@ fn a_process_using_any_directory_of_a_session_keeps_it() {
     assert!(!using(&root).unwrap().contains(&OsString::from("session")));
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_process_inspection_skips_only_known_same_user_denied_cwds_and_gone_processes() {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let root = ants_test_support::scratch_dir("sweep-session-process-errors");
+    let process = root.join("1");
+    fs::create_dir(&process).unwrap();
+    let uid = fs::metadata(&process).unwrap().uid();
+    let checkout = root.join("session/files/checkout");
+    symlink(&checkout, process.join("cwd")).unwrap();
+    assert_eq!(directories_in(&root, uid).unwrap(), [checkout]);
+    assert!(directories_in(&root, uid.wrapping_add(1)).unwrap().is_empty());
+    assert_eq!(directories_in(&root.join("missing"), uid).unwrap_err().kind(), io::ErrorKind::NotFound);
+
+    let denied = |code| io::Error::from_raw_os_error(code);
+    for code in [libc::EACCES, libc::EPERM] {
+        assert!(
+            process_directory(&process, uid, |path| fs::metadata(path), |_| Err(denied(code))).unwrap().is_none(),
+            "a known same-user process can hide its cwd"
+        );
+        assert_eq!(
+            process_directory(&process, uid, |_| Err(denied(code)), |_| panic!("cwd after unreadable metadata"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+            "an unidentifiable process cannot prove idle"
+        );
+    }
+    assert!(
+        process_directory(&process, uid, |_| Err(denied(libc::ENOENT)), |_| panic!("cwd after missing process"))
+            .unwrap()
+            .is_none()
+    );
+    for code in [libc::ENOENT, libc::ESRCH] {
+        assert!(process_directory(&process, uid, |path| fs::metadata(path), |_| Err(denied(code))).unwrap().is_none());
+    }
+    assert_eq!(
+        process_directory(&process, uid, |path| fs::metadata(path), |_| Err(denied(libc::EIO)))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EIO),
+        "other sweep errors still fail closed"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_same_user_non_dumpable_process_is_skipped_and_a_readable_process_keeps_its_session() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::process::{Command, Stdio};
+
+    struct Child(std::process::Child);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                if let Some(mut stdin) = self.0.stdin.take() {
+                    let _ = writeln!(stdin, "done");
+                }
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    const CHILD: &str = "ANTS_TEST_COPILOT_SESSION_NON_DUMPABLE";
+    if std::env::var_os(CHILD).is_some() {
+        // SAFETY: PR_SET_DUMPABLE takes one integer argument, after exec so it does not reset.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        println!("\nready");
+        std::io::stdout().flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(std::io::stdin()).read_line(&mut line).unwrap();
+        assert_eq!(line, "done\n");
+        return;
+    }
+
+    let root = ants_test_support::scratch_dir("sweep-session-non-dumpable");
+    let hidden = root.join("hidden/files/checkout");
+    let visible = root.join("visible/files/checkout");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::create_dir_all(&visible).unwrap();
+    let mut child = Child(Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "worktrees::sweep::sessions::tests::a_same_user_non_dumpable_process_is_skipped_and_a_readable_process_keeps_its_session",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .current_dir(&hidden)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap());
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0, "the non-dumpable child exited without being ready");
+        if line == "ready\n" {
+            break;
+        }
+    }
+    let pid = child.0.id();
+    let proc = Path::new("/proc").join(pid.to_string());
+    assert_eq!(fs::metadata(&proc).unwrap().uid(), rustix::process::getuid().as_raw());
+    let cwd = fs::read_link(proc.join("cwd"));
+    if rustix::process::getuid().as_raw() != 0 || cwd.is_err() {
+        assert_eq!(cwd.as_ref().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+    let mut ordinary = Child(
+        Command::new("sh")
+            .args(["-c", "printf 'ready\\n'; read line"])
+            .current_dir(&visible)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ordinary_output = BufReader::new(ordinary.0.stdout.take().unwrap());
+    line.clear();
+    ordinary_output.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    let used = using(&root).unwrap();
+    assert_eq!(used.contains(&OsString::from("hidden")), cwd.is_ok(), "only an accessible cwd protects a session");
+    assert!(used.contains(&OsString::from("visible")));
+    writeln!(ordinary.0.stdin.take().unwrap(), "done").unwrap();
+    assert!(ordinary.0.wait().unwrap().success());
+    writeln!(child.0.stdin.take().unwrap(), "done").unwrap();
+    assert!(child.0.wait().unwrap().success());
+    assert!(!using(&root).unwrap().contains(&OsString::from("visible")));
+    fs::remove_dir_all(&root).unwrap();
+}

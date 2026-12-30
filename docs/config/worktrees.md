@@ -75,7 +75,8 @@ The checkout must have a `.git` file or directory; links are not followed. The t
 ignore it and track nothing in it, and it must have no recent write or held Cargo lock. A process of the daemon's user
 working anywhere in the session or a live PID in an `inuse.<pid>.*` entry keeps its targets, even when Copilot works
 elsewhere. Only dead PIDs are stale; an entry that cannot be judged keeps that session's targets, and an unreadable
-process table keeps them all. The session history,
+process table keeps them all. Linux skips same-user processes that hide their working directory (for example,
+non-dumpable `ssh-agent`); their ownership must still be readable. The session history,
 other files, checkout source and `.git` stay. Other platforms leave these external targets alone because the process
 check is unavailable. Each deletion is logged; it is not recorded as an ant's worktree.
 
