@@ -212,7 +212,13 @@ async fn mapped(ctx: &Ctx, args: &MapArgs) -> Result<Done> {
     let now = Utc::now();
     let shown = cli_map::show(&ctx.js, args, now).await?;
     let line = shown.summary();
-    if shown.edges.is_empty() && shown.retired.is_empty() && shown.proposals.is_empty() {
+    let selected = args.place.as_ref().and_then(ants_client::trails::map::Leaving::place);
+    if shown.edges.is_empty()
+        && shown.retired.is_empty()
+        && shown.proposals.is_empty()
+        && shown.tips.is_empty()
+        && !selected.is_some_and(|place| shown.places.iter().any(|(known, _)| known == place))
+    {
         return Ok(Done { line, ..Done::default() });
     }
     let line = format!("{line}: the pager lists them");

@@ -318,6 +318,11 @@ async fn humans_see_the_proposals_of_the_ants_dreams_touching_the_places_shown()
     let merge =
         "finding 2.1: Make triage@report go on to fix by goto().\n    of removed trails: fix\n  pave: summary of 4.1\n";
     assert!(text.contains(merge), "{text}");
+    let selected = map::show(&js, &MapArgs { place: Some("fix".parse().unwrap()), outcome: None }, now).await.unwrap();
+    let text = map::render(&selected, now);
+    assert!(text.contains("summary of 2.1"), "{text}");
+    assert!(text.contains("of removed trails: fix"), "{text}");
+    assert!(!text.contains("place fix:"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -5,10 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use ants_proto::{
-    MAX_RATING_TASK, MAX_RATING_WHY, RatingOutcome, RatingSummary, RunId, TRAIL_RATINGS_BUCKET, TrailName, TrailRating,
-    UserId, subject,
-};
+use ants_proto::{RatingOutcome, RatingSummary, RunId, TRAIL_RATINGS_BUCKET, TrailName, TrailRating, UserId, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -117,23 +114,6 @@ pub(super) fn section(summary: &RatingSummary, now: DateTime<Utc>) -> String {
             short(since(rating.at, now)),
             one_line(&rating.task, 80),
             one_line(&rating.why, 120)
-        );
-    }
-    out
-}
-
-/// The lines `ants trail show RUN` shows of the run's ratings, a line per trail.
-pub(super) fn of_run_section(ratings: &[TrailRating], now: DateTime<Utc>) -> String {
-    let mut out = String::from("\nratings:\n");
-    for rating in ratings {
-        let _ = writeln!(
-            out,
-            "  {} {} {} ago  task: {}  why: {}",
-            rating.trail,
-            rating.outcome,
-            short(since(rating.at, now)),
-            one_line(&rating.task, MAX_RATING_TASK),
-            one_line(&rating.why, MAX_RATING_WHY)
         );
     }
     out

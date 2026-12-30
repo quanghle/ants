@@ -369,6 +369,8 @@ async fn the_trail_jobs_list_the_map_mark_its_edges_retire_its_places_and_credit
 
     let empty = mapped(&ctx, &MapArgs::default()).await.unwrap();
     assert_eq!((empty.line.as_str(), empty.page), ("no edges on the trail map", None));
+    let selected = mapped(&ctx, &MapArgs { place: Some(name.as_str().parse().unwrap()), outcome: None }).await.unwrap();
+    assert!(selected.page.as_deref().is_some_and(|page| page.contains("place chat-test-map: Reviews")), "{selected:?}");
 
     // The proposals of an ant's dreams show in the pager, until the ant puts none.
     let creds = server.creds_as(&lead, ants_proto::Role::Ant);
@@ -395,6 +397,15 @@ async fn the_trail_jobs_list_the_map_mark_its_edges_retire_its_places_and_credit
     let page = proposed.page.unwrap();
     assert!(page.contains("\n  unused_places: prune trail chat-test-map: no run entered"), "{page}");
     assert!(page.contains("\n    open with lead 0s ago, finding 1.1"), "{page}");
+    let trails = ctx.js.get_key_value(TRAILS_BUCKET).await.unwrap();
+    trails.delete(name.as_str()).await.unwrap();
+    let removed = mapped(&ctx, &MapArgs { place: Some(name.as_str().parse().unwrap()), outcome: None }).await.unwrap();
+    let page = removed.page.as_deref().unwrap();
+    assert!(page.contains("prune trail chat-test-map"), "{page}");
+    assert!(page.contains("of removed trails: chat-test-map"), "{page}");
+    assert!(!page.contains("place chat-test-map: Reviews"), "{page}");
+    assert!(removed.warnings.is_empty(), "{removed:?}");
+    save(&ctx, &name).await;
     propose(Vec::new()).await;
     assert_eq!(mapped(&ctx, &MapArgs::default()).await.unwrap().line, "no edges on the trail map");
 

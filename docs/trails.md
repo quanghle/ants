@@ -37,9 +37,16 @@ conductor may rate its ended or stopped run. Ratings replace earlier ones, and a
 credit never replaces a stronger human or task credit.
 Chat reads each distinct trail's ratings once, across all cursor pages, for `/trail runs`; the `RATED` column
 shows each run's outcome. Saved trail detail shows its ratings; run detail shows its conductor's ratings when public
-trail ratings are available. Public routes exist for the run journal, pending calls and children, and for map place
-descriptions, fork tips and proposals; `ants-jbg.18.9` tracks reading them in chat. Chat reads ranked tip votes and retired
-tips from their public route.
+trail ratings are available. Chat reads the public run journal, pending and queued calls and children. `/trail map PLACE`
+reads a saved place's description and live fork tips; its proposals come from the whole-map route, including when
+the place's trail was removed. Removed or unknown places have no place detail and do not hide retained edges or
+proposals. The saved trails list supplies descriptions of the places shown, and only the selected place needs a place
+read for fork tips. Bare `/trail map` reads all proposals, including places without edges; `/trail map --outcome OUTCOME`
+reads proposals touching matching edges. Failed evidence reads warn explicitly rather than appearing empty. Chat also
+reads ranked tip votes
+and retired tips from their public route; if a fork tip's votes are missing from that ranked response, it warns.
+Run detail does not expose thread spend or held route-change details over HTTP: the latter warns when a run is
+waiting on a requested route change, and the bus host can still show both.
 
 `GET /v1/colonies/{c}/trail-runs/{id}/journal` returns the answered calls in call order, also after a run
 finishes; `/pending` returns calls waiting for answers and those queued for room, empty after completion; and
@@ -77,9 +84,12 @@ must agree with the action. Human/admin credentials
 may mark edges, retire places or tips; Web reads but cannot mutate them. Mutations carry a UUID as `Idempotency-Key`; an
 identical repeat returns the stored answer, and different bytes under that key are refused.
 The HTTP chat reads ranked tips, including votes and retired tips when `--all` is given; the default lists live tips
-only and reports no live tips when none are returned. It warns that run journal, pending calls and children and map
-place descriptions, fork tips and pending proposals are not yet read by chat, even though public routes exist.
-The chat currently reads a run's public header and the map's edges and retirements; `ants-jbg.18.9` tracks the remaining wiring.
+only and reports no live tips when none are returned. A run's pager shows its header, journal, pending and queued calls,
+children and ratings. A selected map place's pager shows its description, live fork tips and matching dream proposals
+when available; an empty result omits those sections. A failed read warns explicitly, and a removed or unknown place
+does not hide the edges still on the map. Bare `/trail map` reads all proposals, including places without edges;
+`/trail map --outcome OUTCOME` reads proposals touching the places of matching edges. Failed proposal reads warn
+explicitly rather than appearing empty.
 
 `GET /v1/colonies/{c}/events?stream=ID&scope=trail-runs&scope=trail-run%3AID` is a signed SSE
 stream. The first scope covers run records and progress; the second filters to one run. A fresh open
@@ -783,10 +793,12 @@ then by a draw from the credits of the start edge into each, pinned first, banne
 `ants trail map [PLACE] [--outcome OUTCOME] [--json]` lists the edges with their runs, credits, last
 use and marks, grouped by the place they leave and the outcome, pinned first, banned last, the rest by the mean of
 their credits' Beta, so a listing does not change between reads; with `PLACE`, only the edges leaving it, with their
-latest reasons, the places they enter and the tips left at that fork. An edge into a retired place is marked `retired
+latest reasons, the places they enter and the tips left at that fork. A saved selected place also prints
+`place PLACE: description`, even without edges. An edge into a retired place is marked `retired
 place`, and one leaving or entering a place of a removed trail `removed trail`. Then the retired places, and the
 proposals of the ants' dreams touching the places shown ([Paving and pruning](#paving-and-pruning)), each naming the
-places it touches of removed trails. `/trail map` in `ants chat` shows the same, and `/trail credit` credits a run as
+places it touches of removed trails. A waypoint a saved trail no longer declares is shown as `no longer saved` when an
+edge enters it, not as a failed read or a removed trail. `/trail map` in `ants chat` shows the same, and `/trail credit` credits a run as
 `ants trail credit` does.
 
 ### Paving and pruning

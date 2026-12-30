@@ -22,14 +22,12 @@ use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 
 use crate::buckets::latest_in;
-use crate::text::{ago, columns, one_line};
+use crate::text::{ago, one_line};
 
 /// Most of the tips left at a fork `ants trail map PLACE` shows.
 const FORK_TIPS: usize = 5;
 /// Most characters of a tip's text, a reason or a description `ants trail map` shows.
 const EXCERPT: usize = 100;
-/// Most characters of a proposal's summary or reason `ants trail map` shows.
-const PROPOSAL_EXCERPT: usize = 300;
 /// How often `ants trail credit` reads the human's credit of a run again while other credits of it are stored.
 const CREDIT_TRIES: usize = 8;
 
@@ -135,123 +133,26 @@ pub(crate) async fn show(js: &jetstream::Context, args: &MapArgs, now: DateTime<
 }
 
 impl Shown {
-    /// Where the edges shown leave from and after which outcome: `leaving triage@classify after outcome bug`.
-    fn scope(&self) -> String {
-        let mut scope = self.args.place.as_ref().map_or_default(|from| format!(" leaving {from}"));
-        if let Some(outcome) = &self.args.outcome {
-            let _ = write!(scope, " after outcome {outcome}");
-        }
-        scope
+    /// The same line both hosts show for a map.
+    pub(crate) fn summary(&self) -> String {
+        self.shared().summary()
     }
 
-    /// The line `/trail map` tells it in: how many edges, marked or of removed trails, how many places retired, and the
-    /// proposals of the ants' dreams.
-    pub(crate) fn summary(&self) -> String {
-        let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-        let proposed = if self.proposals.is_empty() {
-            String::new()
-        } else {
-            format!("; {}", count(self.proposals.len(), "proposal", "proposals"))
-        };
-        if self.edges.is_empty() {
-            return format!("no edges on the trail map{}{proposed}", self.scope());
+    fn shared(&self) -> ants_tui::trails::map::Shown<'_> {
+        ants_tui::trails::map::Shown {
+            args: &self.args,
+            edges: &self.edges,
+            retired: &self.retired,
+            places: &self.places,
+            tips: &self.tips,
+            proposals: &self.proposals,
         }
-        let mut line = format!("{}{}", count(self.edges.len(), "edge", "edges"), self.scope());
-        let pinned = self.edges.iter().filter(|e| e.summary.pinned).count();
-        let banned = self.edges.iter().filter(|e| e.summary.banned).count();
-        let removed = self.edges.iter().filter(|e| e.summary.removed).count();
-        for (n, what) in [(pinned, "pinned"), (banned, "banned"), (removed, "of removed trails")] {
-            if n > 0 {
-                let _ = write!(line, ", {n} {what}");
-            }
-        }
-        if !self.retired.is_empty() {
-            let _ = write!(line, "; {} retired", count(self.retired.len(), "place", "places"));
-        }
-        line.push_str(&proposed);
-        line
     }
 }
 
-/// What `ants trail map` prints of `shown` at `now`: how many edges, a row per edge, and given a place, the latest
-/// reasons, the places entered and the tips left at the fork; then the places retired, and the proposals of the ants'
-/// dreams touching the places shown.
+/// The shared map detail, with descriptions and tip votes supplied by either host.
 pub(crate) fn render(shown: &Shown, now: DateTime<Utc>) -> String {
-    let mut out = shown.summary();
-    if !shown.edges.is_empty() {
-        let header = ["EDGE", "ID", "RUNS", "CREDITED", "W/P/F", "WORKED", "LAST", "MARKS"].map(str::to_owned);
-        let rows: Vec<[String; 8]> = std::iter::once(header)
-            .chain(
-                shown
-                    .edges
-                    .iter()
-                    .map(|listed| ants_tui::trails::map::row(&listed.summary, &listed.id, listed.rate, now)),
-            )
-            .collect();
-        out.push('\n');
-        out.push_str(&columns(&rows));
-    }
-    if shown.args.place.is_some() {
-        let reasons: Vec<String> = shown
-            .edges
-            .iter()
-            .flat_map(|listed| listed.summary.reasons.iter().map(move |reason| (&listed.summary.edge, reason)))
-            .map(|(edge, reason)| {
-                let why = one_line(&reason.reason, EXCERPT);
-                format!("  {edge}: {} {}: {why}", listing::reason(reason), ago(reason.at, now))
-            })
-            .collect();
-        if !reasons.is_empty() {
-            out.push_str("\n\nlatest reasons:\n");
-            out.push_str(&reasons.join("\n"));
-        }
-        let mut entered: Vec<&Place> = shown.edges.iter().map(|listed| &listed.summary.edge.to).collect();
-        entered.dedup();
-        if !entered.is_empty() {
-            out.push_str("\n\nplaces entered:");
-            for place in entered {
-                let described = shown.places.iter().find(|(known, _)| known == place);
-                let described = described.map_or_else(|| "no longer saved".to_owned(), |(_, d)| one_line(d, EXCERPT));
-                let _ = write!(out, "\n  {place}: {described}");
-            }
-        }
-    }
-    if let Some(Leaving::Place(place)) = &shown.args.place
-        && !shown.tips.is_empty()
-    {
-        let key = fork_tip_key(place);
-        let _ = write!(out, "\n\ntips left at this fork, which `ants trail tips {} --key {key}` lists:\n", place.trail);
-        out.push_str(&columns(&shown.tips).lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n"));
-    }
-    if !shown.retired.is_empty() {
-        out.push_str("\n\nretired places, which searches and navigators no longer offer:");
-        for retired in &shown.retired {
-            let why = retired.why.as_deref().map_or_default(|why| format!(": {}", one_line(why, EXCERPT)));
-            let _ = write!(out, "\n  {}, by {} {}{why}", retired.place, retired.by, ago(retired.at, now));
-        }
-    }
-    if !shown.proposals.is_empty() {
-        out.push_str("\n\npaving and pruning proposals of the ants' dreams:");
-        for proposed in &shown.proposals {
-            let proposal = &proposed.proposal;
-            let _ = write!(out, "\n  {}: {}", proposal.kind, one_line(&proposal.summary, PROPOSAL_EXCERPT));
-            let why = proposal.reason.as_deref().map_or_default(|why| format!(": {}", one_line(why, PROPOSAL_EXCERPT)));
-            let (standing, since) = (proposals::standing(proposed), ago(proposal.since, now));
-            let _ = write!(out, "\n    {standing} {since}, finding {}{why}", proposal.finding);
-            let saved = |place: &Place| shown.places.iter().any(|(known, _)| known.trail == place.trail);
-            let removed: Vec<String> =
-                proposal.places.iter().filter(|place| !saved(place)).map(ToString::to_string).collect();
-            if !removed.is_empty() {
-                let _ = write!(out, "\n    of removed trails: {}", removed.join(", "));
-            }
-        }
-        out.push_str(
-            "\nonly the ant answers its finding (sense_dream); a human carries out a proposal with `ants trail save \
-             FILE`, `ants trail rm NAME`, `ants trail place retire PLACE` or `ants trail map pin EDGE`",
-        );
-    }
-    out.push('\n');
-    out
+    ants_tui::trails::map::render(&shown.shared(), now)
 }
 
 /// A human's mark as `ants trail map pin|ban|unpin` stored or lifted it: the edge, its mark now (none once lifted),

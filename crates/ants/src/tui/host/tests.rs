@@ -18,6 +18,28 @@ async fn recording_headers(
     tokio::sync::mpsc::UnboundedReceiver<String>,
     tokio::task::JoinHandle<()>,
 ) {
+    recording_status(response).await
+}
+
+async fn recording_status(
+    response: impl Fn(&str, &[u8]) -> Option<serde_json::Value> + Send + 'static,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    recording_statuses(move |line, body| response(line, body).map(|value| (200, value))).await
+}
+
+async fn recording_statuses(
+    response: impl Fn(&str, &[u8]) -> Option<(u16, serde_json::Value)> + Send + 'static,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -42,8 +64,18 @@ async fn recording_headers(
             stream.read_exact(&mut body).await.unwrap();
             let _ = send.send((line.clone(), body.clone()));
             let _ = send_headers.send(header);
-            let (status, body) =
-                response(&line, &body).map_or(("404 Not Found", String::new()), |value| ("200 OK", value.to_string()));
+            let result = response(&line, &body).or_else(|| {
+                (line == "GET /v1/colonies/colony/trails HTTP/1.1")
+                    .then_some((200, serde_json::json!({"items": [], "next_cursor": null})))
+            });
+            let (status, body) = result.map_or(("404 Not Found".to_owned(), String::new()), |(status, value)| {
+                let reason = match status {
+                    200 => "OK",
+                    503 => "Service Unavailable",
+                    _ => "Bad Request",
+                };
+                (format!("{status} {reason}"), value.to_string())
+            });
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -2430,6 +2462,7 @@ async fn work_trail_effects(
     let run = work_run(9);
     let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
     runs.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+    Box::pin(work_trail_evidence(js, api, base, human, place, &run)).await;
     work_job(
         api,
         base,
@@ -2503,6 +2536,281 @@ async fn work_trail_effects(
     assert!(resumed.line.contains("resumed"), "{resumed:?}");
     assert!(resumed.line.contains("75 steps"), "{resumed:?}");
     tokio::time::timeout(Duration::from_secs(5), responder).await.unwrap().unwrap();
+}
+
+async fn work_trail_evidence(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    place: &ants_proto::Place,
+    run: &ants_proto::TrailRun,
+) {
+    use ants_tui::trail::Job;
+    let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let entry = ants_proto::JournalEntry {
+        call: 1,
+        function: ants_proto::TrailFunction::Agent,
+        args: serde_json::json!({"prompt": "stored journal prompt"}),
+        answer: ants_proto::CallAnswer::Ok(serde_json::json!("stored journal answer")),
+    };
+    runs.put(
+        ants_proto::trail_call_key(&run.conductor, &run.run, entry.call),
+        serde_json::to_vec(&entry).unwrap().into(),
+    )
+    .await
+    .unwrap();
+    let session = ants_proto::TrailSession {
+        session: "opaque state".into(),
+        dump: None,
+        pending: vec![ants_proto::PendingCall {
+            call: 2,
+            function: ants_proto::TrailFunction::Agent,
+            args: serde_json::json!({"prompt": "stored pending prompt"}),
+            to: "dev".parse().unwrap(),
+            thread: ThreadId::generate(),
+            message: Uuid::new_v4(),
+            sent_at: Utc::now(),
+            sent: true,
+            turn_budget: 3,
+            retries: 0,
+            asked: true,
+            phase: None,
+        }],
+        queued: vec![ants_proto::QueuedCall {
+            call: 3,
+            function: ants_proto::TrailFunction::Agent,
+            args: serde_json::json!({"prompt": "stored queued prompt"}),
+            phase: None,
+        }],
+        anew: vec![],
+        changes: vec![],
+    };
+    runs.put(ants_proto::trail_session_key(&run.conductor, &run.run), serde_json::to_vec(&session).unwrap().into())
+        .await
+        .unwrap();
+    let mut child = work_run(10);
+    child.parent = Some(ants_proto::TrailParent { run: run.run.clone(), call: 4, origin_thread: run.thread.clone() });
+    runs.put(child.key(), serde_json::to_vec(&child).unwrap().into()).await.unwrap();
+    let rating = ants_proto::TrailRating {
+        trail: place.trail.clone(),
+        conductor: run.conductor.clone(),
+        run: run.run.clone(),
+        outcome: ants_proto::RatingOutcome::Worked,
+        task: "stored task".into(),
+        why: "stored rating".into(),
+        script: ants_proto::script_sha256("meta = {}"),
+        untrusted: false,
+        at: Utc::now(),
+    };
+    let ratings = js.get_key_value(ants_proto::TRAIL_RATINGS_BUCKET).await.unwrap();
+    ratings.put(rating.key(), serde_json::to_vec(&rating).unwrap().into()).await.unwrap();
+    let shown = work_job(api, base, human, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(run.run.clone()))))
+        .await
+        .unwrap();
+    let page = shown.page.as_deref().unwrap();
+    for evidence in [
+        "stored journal prompt",
+        "stored journal answer",
+        "stored pending prompt",
+        "waiting on a human it asked",
+        "stored queued prompt",
+        "child runs:",
+        "call 4",
+        "stored rating",
+    ] {
+        assert!(page.contains(evidence), "{page}");
+    }
+    assert!(!page.contains("opaque state"), "{page}");
+    assert!(shown.warnings.is_empty(), "{shown:?}");
+    Box::pin(work_trail_map_evidence(js, api, base, human, place, run)).await;
+}
+
+async fn work_trail_map_evidence(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    place: &ants_proto::Place,
+    run: &ants_proto::TrailRun,
+) {
+    use ants_tui::trail::Job;
+    let map = js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let taken = ants_proto::MapMove::of(run, 0).unwrap();
+    map.put(taken.key(), serde_json::to_vec(&taken).unwrap().into()).await.unwrap();
+    let tip = ants_proto::TrailTip {
+        trail: place.trail.clone(),
+        id: ants_proto::TipId::generate(),
+        writer: "dev".parse().unwrap(),
+        text: "stored fork hint".into(),
+        tip_key: Some(ants_proto::fork_tip_key(place)),
+        run: run.run.clone(),
+        script: ants_proto::script_sha256("meta = {}"),
+        written_at: Utc::now(),
+        retired: None,
+    };
+    let tips = js.get_key_value(ants_proto::TRAIL_TIPS_BUCKET).await.unwrap();
+    tips.put(tip.key(), serde_json::to_vec(&tip).unwrap().into()).await.unwrap();
+    let proposals = ants_proto::MapProposals {
+        ant: "dev".parse().unwrap(),
+        dream: 1,
+        at: Utc::now(),
+        proposals: vec![
+            ants_proto::MapProposal {
+                finding: "1.1".into(),
+                kind: ants_proto::ProposalKind::Pave,
+                places: vec![place.clone()],
+                summary: "stored paving idea".into(),
+                state: ants_proto::ProposalState::Open,
+                reason: None,
+                since: Utc::now(),
+                humans: false,
+            },
+            ants_proto::MapProposal {
+                finding: "1.2".into(),
+                kind: ants_proto::ProposalKind::Pave,
+                places: vec!["edgeless".parse().unwrap()],
+                summary: "stored edgeless idea".into(),
+                state: ants_proto::ProposalState::Open,
+                reason: None,
+                since: Utc::now(),
+                humans: false,
+            },
+        ],
+    };
+    map.put(proposals.key(), serde_json::to_vec(&proposals).unwrap().into()).await.unwrap();
+    let shown = work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs {
+            place: Some(ants_client::trails::map::Leaving::Place(place.clone())),
+            outcome: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let page = shown.page.as_deref().unwrap();
+    for evidence in ["work trail", "stored fork hint", "+0 ~0 !0", "stored paving idea", "open with dev"] {
+        assert!(page.contains(evidence), "{page}");
+    }
+    assert!(shown.warnings.is_empty(), "{shown:?}");
+    let whole = work_job(api, base, human, exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs::default())))
+        .await
+        .unwrap();
+    assert!(whole.page.as_deref().is_some_and(|page| page.contains("work-trail")), "{whole:?}");
+    assert!(whole.page.as_deref().is_some_and(|page| page.contains("stored edgeless idea")), "{whole:?}");
+    assert!(whole.page.as_deref().is_some_and(|page| page.contains("of removed trails: edgeless")), "{whole:?}");
+    assert!(whole.warnings.is_empty(), "{whole:?}");
+    Box::pin(work_trail_map_old(js, api, base, human, place, run, &proposals)).await;
+    let scoped = work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs { place: None, outcome: Some("fixed".into()) })),
+    )
+    .await
+    .unwrap();
+    assert!(scoped.page.as_deref().is_some_and(|page| page.contains("stored paving idea")), "{scoped:?}");
+    assert!(!scoped.page.as_deref().is_some_and(|page| page.contains("stored edgeless idea")), "{scoped:?}");
+    assert!(scoped.warnings.is_empty(), "{scoped:?}");
+    Box::pin(work_trail_map_removed(js, api, base, human, place)).await;
+}
+
+async fn work_trail_map_old(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    place: &ants_proto::Place,
+    run: &ants_proto::TrailRun,
+    proposals: &ants_proto::MapProposals,
+) {
+    use ants_tui::trail::Job;
+    let old: ants_proto::Place = "work-trail@old_step".parse().unwrap();
+    let map = js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let taken = ants_proto::MapMove::of(run, 0).unwrap();
+    let mut fixed = taken.clone();
+    fixed.run = work_run(12).run;
+    fixed.edge = ants_proto::MapEdge { from: Some(place.clone()), outcome: Some("fixed".into()), to: place.clone() };
+    map.put(fixed.key(), serde_json::to_vec(&fixed).unwrap().into()).await.unwrap();
+    let mut to_old = taken;
+    to_old.run = work_run(11).run;
+    to_old.edge = ants_proto::MapEdge { from: Some(place.clone()), outcome: None, to: old.clone() };
+    map.put(to_old.key(), serde_json::to_vec(&to_old).unwrap().into()).await.unwrap();
+    let mut proposals = proposals.clone();
+    for (finding, places, summary) in [
+        ("1.3", vec![old.clone()], "old-only proposal"),
+        ("1.4", vec![place.clone(), old.clone()], "selected and old proposal"),
+    ] {
+        proposals.proposals.push(ants_proto::MapProposal {
+            finding: finding.into(),
+            kind: ants_proto::ProposalKind::Pave,
+            places,
+            summary: summary.into(),
+            state: ants_proto::ProposalState::Open,
+            reason: None,
+            since: Utc::now(),
+            humans: false,
+        });
+    }
+    map.put(proposals.key(), serde_json::to_vec(&proposals).unwrap().into()).await.unwrap();
+    let invalid =
+        get::<ants_proto::api::TrailMapPlace>(api, base, "trail-map/places/work-trail%40old_step").await.unwrap_err();
+    assert!(invalid.to_string().contains("400"), "{invalid:#}");
+    let shown = work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs {
+            place: Some(ants_client::trails::map::Leaving::Place(place.clone())),
+            outcome: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let page = shown.page.as_deref().unwrap();
+    assert!(page.contains("work-trail@old_step: no longer saved"), "{page}");
+    assert!(page.contains("selected and old proposal"), "{page}");
+    assert!(!page.contains("of removed trails: work-trail@old_step"), "{page}");
+    assert!(!page.contains("unavailable"), "{page}");
+    assert!(shown.warnings.is_empty(), "{shown:?}");
+    let whole = work_job(api, base, human, exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs::default())))
+        .await
+        .unwrap();
+    let page = whole.page.as_deref().unwrap();
+    assert!(page.contains("old-only proposal"), "{page}");
+    assert!(!page.contains("of removed trails: work-trail@old_step"), "{page}");
+    assert!(whole.warnings.is_empty(), "{whole:?}");
+}
+
+async fn work_trail_map_removed(
+    js: &async_nats::jetstream::Context,
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    place: &ants_proto::Place,
+) {
+    use ants_tui::trail::Job;
+    let trails = js.get_key_value(ants_proto::TRAILS_BUCKET).await.unwrap();
+    trails.delete(place.trail.as_str()).await.unwrap();
+    let removed = work_job(
+        api,
+        base,
+        human,
+        exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs {
+            place: Some(ants_client::trails::map::Leaving::Place(place.clone())),
+            outcome: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let page = removed.page.as_deref().unwrap();
+    assert!(page.contains("stored paving idea"), "{page}");
+    assert!(page.contains("of removed trails: work-trail"), "{page}");
+    assert!(!page.contains("work trail"), "{page}");
+    assert!(removed.warnings.is_empty(), "{removed:?}");
+    work_save_trail(js, human).await;
 }
 
 async fn work_trail_tip(
@@ -3676,6 +3984,7 @@ async fn fixture(
         ants_proto::TRAIL_RUNS_BUCKET,
         ants_proto::TRAILS_BUCKET,
         ants_proto::TRAIL_TIPS_BUCKET,
+        ants_proto::TRAIL_RATINGS_BUCKET,
         ants_proto::TRAIL_MAP_BUCKET,
         ants_proto::CHANNELS_BUCKET,
         ants_proto::ATTEMPTS_BUCKET,
@@ -4078,11 +4387,31 @@ async fn work_reads_public_board_questions_and_ranked_tips() {
 }
 
 #[tokio::test]
-async fn work_reports_open_trail_wiring_and_live_only_empty_tips() {
+async fn work_reads_trail_evidence_and_live_only_empty_tips() {
     use ants_tui::{trail::Job, trails::TipsArgs};
-    let (url, _, server) = recording(|line, _| {
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/journal") {
+            return Some(serde_json::json!({"items": [{"call": 1, "function": "agent", "args": {"prompt": "journal prompt"}, "answer": {"ok": "journal answer"}}], "next_cursor": null}));
+        }
+        if line.contains("/pending") {
+            return Some(serde_json::json!({"pending": [], "queued": [{"call": 2, "function": "agent", "args": {"prompt": "queued prompt"}}]}));
+        }
+        if line.contains("/children") {
+            let mut child = work_run(2);
+            child.parent = Some(ants_proto::TrailParent { run: work_run(1).run, call: 3, origin_thread: ThreadId::generate() });
+            return Some(serde_json::json!({"items": [child], "next_cursor": null}));
+        }
+        if line.contains("/ratings") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
         if line.contains("/trail-runs/") {
             return Some(serde_json::to_value(work_run(1)).unwrap());
+        }
+        if line.contains("/trail-map/places/") {
+            return Some(serde_json::json!({"place": {"trail": "work-trail"}, "description": "selected place", "tips": [], "proposals": []}));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
         }
         if line.contains("/trail-map") {
             return Some(serde_json::json!({"items": [], "edges": [], "retired": []}));
@@ -4125,12 +4454,545 @@ async fn work_reports_open_trail_wiring_and_live_only_empty_tips() {
     );
     let done =
         work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
-    assert!(done.warnings.iter().any(|w| w.contains("ants-jbg.18.9") && w.contains("chat does not read")), "{done:?}");
+    let page = done.page.as_deref().unwrap();
+    for evidence in
+        ["journal:", "journal prompt", "journal answer", "queued calls:", "queued prompt", "child runs:", "call 3"]
+    {
+        assert!(page.contains(evidence), "{page}");
+    }
+    assert!(done.warnings.is_empty(), "{done:?}");
     let done =
         work_done(&api, exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs { place: None, outcome: None })))
             .await
             .unwrap();
-    assert!(done.warnings.iter().any(|w| w.contains("ants-jbg.18.9") && w.contains("chat does not read")), "{done:?}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(ants_tui::trails::map::MapArgs {
+            place: Some("work-trail".parse().unwrap()),
+            outcome: None,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(done.page.as_deref().unwrap().contains("selected place"), "{done:?}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    for tail in ["/journal", "/pending", "/children", "/trail-map/places/work-trail"] {
+        assert!(calls.iter().any(|(line, _)| line.contains(tail)), "{calls:?}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_trail_detail_warns_on_failed_reads_but_a_missing_map_place_is_optional() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, _, server) = recording(|line, _| {
+        if line.contains("/trail-runs/") {
+            return Some(serde_json::to_value(work_run(1)).unwrap());
+        }
+        if line == "GET /v1/colonies/colony/trail-map?from=work-trail HTTP/1.1" {
+            return Some(serde_json::json!({"items": [], "edges": [], "retired": []}));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    assert!(done.page.is_some(), "{done:?}");
+    for evidence in ["journal", "pending calls", "children"] {
+        assert!(
+            done.warnings.iter().any(|warning| warning.contains(evidence) && warning.contains("unavailable")),
+            "{done:?}"
+        );
+    }
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    assert!(done.warnings.is_empty(), "{done:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_trail_detail_does_not_hide_non_404_map_failures() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, _, _, server) = recording_statuses(|line, _| {
+        if line.contains("/trail-map/places/") {
+            return Some((503, serde_json::json!({"code": "unavailable", "detail": "map store unavailable"})));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some((503, serde_json::json!({"code": "unavailable", "detail": "proposals store unavailable"})));
+        }
+        if line.contains("/trail-map?") {
+            return Some((200, serde_json::json!({"items": [], "edges": [], "retired": []})));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        done.warnings
+            .iter()
+            .any(|warning| warning.contains("map place work-trail unavailable") && warning.contains("503")),
+        "{done:?}"
+    );
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("no edges")), "{done:?}");
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("unavailable")), "{done:?}");
+    assert!(done.warnings.iter().any(|warning| warning.contains("trail map proposals unavailable")), "{done:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_reads_all_edge_pages_and_keeps_their_retirements() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        if line.contains("/trail-map") {
+            let (to, cursor) = if line.contains("cursor=next") { ("later", None) } else { ("earlier", Some("next")) };
+            let edge = ants_proto::EdgeSummary {
+                edge: ants_proto::MapEdge { from: None, outcome: None, to: to.parse().unwrap() },
+                runs: 1,
+                credited: 0,
+                credits: Default::default(),
+                last_used: None,
+                pinned: false,
+                banned: false,
+                retired: false,
+                removed: false,
+                reasons: vec![],
+            };
+            let edge = ants_proto::api::TrailMapEdge { id: edge.edge.id(), summary: edge, rate: None };
+            let retired = ants_proto::PlaceRetired {
+                place: "gone".parse().unwrap(),
+                by: "alice".parse().unwrap(),
+                why: Some("held".into()),
+                at: Utc::now(),
+            };
+            return Some(serde_json::json!({
+                "items": [edge], "edges": [edge], "retired": [retired], "next_cursor": cursor
+            }));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Trail(Job::Map(MapArgs::default()))).await.unwrap();
+    let page = done.page.as_deref().unwrap();
+    for evidence in ["2 edges", "earlier", "later", "retired places", "gone", "held"] {
+        assert!(page.contains(evidence), "{page}");
+    }
+    assert_eq!(page.matches("by alice").count(), 1, "{page}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("cursor=next")), "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("/trail-map/proposals")), "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("/trails ")), "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_refuses_repeated_cursors() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, server) = recording(|line, _| {
+        line.contains("/trail-map").then_some(serde_json::json!({
+            "items": [], "edges": [], "retired": [], "next_cursor": "again"
+        }))
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let error = work_done(&api, exec::Job::Trail(Job::Map(MapArgs::default()))).await.unwrap_err();
+    assert!(error.to_string().contains("trail map repeated a cursor"), "{error:#}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[1].0.contains("cursor=again"), "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_proposals_page_and_fail_without_hiding_edges() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, _, server) = recording_statuses(|line, _| {
+        if line.contains("/trail-map/proposals") {
+            if line.contains("cursor=next") {
+                return Some((503, serde_json::json!({"code": "unavailable", "detail": "proposal page failed"})));
+            }
+            return Some((
+                200,
+                serde_json::json!({"items": [{
+                "ant": "dev", "dream": 1, "finding": "1.1", "kind": "pave",
+                "places": [], "summary": "first proposal",
+                "state": "open", "since": "2026-01-01T00:00:00Z", "humans": false
+            }], "next_cursor": "next"}),
+            ));
+        }
+        if line.contains("/trail-map") {
+            return Some((200, serde_json::json!({"items": [], "edges": [], "retired": []})));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Trail(Job::Map(MapArgs::default()))).await.unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("no edges")), "{done:?}");
+    assert!(!done.page.as_deref().is_some_and(|page| page.contains("first proposal")), "{done:?}");
+    assert!(
+        done.warnings
+            .iter()
+            .any(|warning| warning.contains("trail map proposals unavailable") && warning.contains("503")),
+        "{done:?}"
+    );
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert!(calls.iter().any(|(line, _)| line.contains("/trail-map/proposals?cursor=next")), "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_warns_when_ranked_fork_tip_votes_are_missing() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let tip = ants_proto::TrailTip {
+        trail: "work-trail".parse().unwrap(),
+        id: "abcdefgh".parse().unwrap(),
+        writer: "dev".parse().unwrap(),
+        text: "fork hint".into(),
+        tip_key: Some("fork:work-trail".into()),
+        run: work_run(1).run,
+        script: "a".repeat(64),
+        written_at: Utc::now(),
+        retired: None,
+    };
+    let (url, mut received, server) = recording(move |line, _| {
+        if line.contains("/trail-map/places/") {
+            return Some(serde_json::json!({
+                "place": {"trail": "work-trail"}, "description": "selected place",
+                "tips": [tip], "proposals": []
+            }));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        if line.contains("/trail-map") {
+            return Some(serde_json::json!({"items": [], "edges": [], "retired": []}));
+        }
+        if line.contains("/trails/work-trail/tips") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("fork hint")), "{done:?}");
+    assert!(
+        done.warnings.iter().any(
+            |warning| warning.contains("fork tip votes for work-trail unavailable") && warning.contains("abcdefgh")
+        ),
+        "{done:?}"
+    );
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert!(calls.iter().any(|(line, _)| line.contains("/trails/work-trail/tips?key=fork%3Awork-trail")), "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_navigation_warns_for_held_route_change_details() {
+    use ants_tui::trail::Job;
+    let mut run = work_run(1);
+    run.navigation = Some(ants_proto::Navigation {
+        kind: ants_proto::NavigationKind::Request,
+        navigator: "dev".parse().unwrap(),
+        leg: 0,
+        call: Some(2),
+        since: Utc::now(),
+        woken: true,
+        detour: None,
+    });
+    let (url, _, server) = recording(move |line, _| {
+        if line.contains("/journal") || line.contains("/children") || line.contains("/ratings") {
+            return Some(serde_json::json!({"items": [], "next_cursor": null}));
+        }
+        if line.contains("/pending") {
+            return Some(serde_json::json!({"pending": [], "queued": []}));
+        }
+        if line.contains("/trail-runs/") {
+            return Some(serde_json::to_value(&run).unwrap());
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done =
+        work_done(&api, exec::Job::Trail(Job::Show(ants_tui::trails::Shown::Run(work_run(1).run)))).await.unwrap();
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("to take or refuse a route change")), "{done:?}");
+    assert!(
+        done.warnings
+            .iter()
+            .any(|warning| warning.contains("route change details unavailable") && warning.contains("HTTP")),
+        "{done:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_marks_proposal_places_not_on_edges_from_saved_trails() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/trails ") {
+            return Some(serde_json::json!({"items": [{
+                "name": "elsewhere", "description": "saved off-edge place", "script": "meta = {}",
+                "saved_by": {"kind": "human", "user": "alice"}, "saved_at": "2026-01-01T00:00:00Z"
+            }], "next_cursor": null}));
+        }
+        if line.contains("/trail-map/places/work-trail") {
+            return Some(serde_json::json!({
+                "place": {"trail": "work-trail"}, "description": "selected place", "tips": [], "proposals": [{
+                    "ant": "dev", "dream": 1, "finding": "1.1", "kind": "pave",
+                    "places": [{"trail": "work-trail"}, {"trail": "elsewhere"}, {"trail": "gone"}],
+                    "summary": "proposal with off-edge places",
+                    "state": "open", "since": "2026-01-01T00:00:00Z", "humans": false
+                }]
+            }));
+        }
+        if line.contains("/trail-map/places/elsewhere") {
+            return Some(serde_json::json!({
+                "place": {"trail": "elsewhere"}, "description": "saved off-edge place", "tips": [], "proposals": []
+            }));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [{
+                "ant": "dev", "dream": 1, "finding": "1.1", "kind": "pave",
+                "places": [{"trail": "work-trail"}, {"trail": "elsewhere"}, {"trail": "gone"}],
+                "summary": "proposal with off-edge places",
+                "state": "open", "since": "2026-01-01T00:00:00Z", "humans": false
+            }], "next_cursor": null}));
+        }
+        if line.contains("/trail-map?") {
+            return Some(serde_json::json!({"items": [], "edges": [], "retired": []}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("proposal with off-edge places"), "{page}");
+    assert!(page.contains("of removed trails: gone"), "{page}");
+    assert!(!page.contains("of removed trails: elsewhere"), "{page}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(calls.iter().filter(|(line, _)| line.contains("/trail-map/places/work-trail")).count(), 1, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|(line, _)| line.contains("/trail-map/places/elsewhere") || line.contains("/trail-map/places/gone")),
+        "{calls:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_reads_saved_places_once_and_only_queries_the_selected_place_for_tips() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/trail-map/places/work-trail") {
+            return Some(serde_json::json!({
+                "place": {"trail": "work-trail"}, "description": "selected detail", "tips": [], "proposals": []
+            }));
+        }
+        if line.contains("/trail-map/places/") {
+            return Some(serde_json::json!({
+                "place": {"trail": "elsewhere"}, "description": "wrong per-place read", "tips": [], "proposals": []
+            }));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [{
+                "ant": "dev", "dream": 1, "finding": "1.1", "kind": "pave",
+                "places": [{"trail": "work-trail"}, {"trail": "elsewhere"}, {"trail": "gone"}],
+                "summary": "saved and removed proposal",
+                "state": "open", "since": "2026-01-01T00:00:00Z", "humans": false
+            }], "next_cursor": null}));
+        }
+        if line.contains("/trail-map") {
+            let edge = ants_proto::EdgeSummary {
+                edge: ants_proto::MapEdge {
+                    from: Some("work-trail".parse().unwrap()),
+                    outcome: None,
+                    to: "elsewhere".parse().unwrap(),
+                },
+                runs: 1,
+                credited: 0,
+                credits: Default::default(),
+                last_used: None,
+                pinned: false,
+                banned: false,
+                retired: false,
+                removed: false,
+                reasons: vec![],
+            };
+            let edge = ants_proto::api::TrailMapEdge { id: edge.edge.id(), summary: edge, rate: None };
+            return Some(serde_json::json!({"items": [edge], "edges": [edge], "retired": []}));
+        }
+        if line.contains("/trails") {
+            let mut trail = ants_proto::SavedTrail {
+                name: "elsewhere".parse().unwrap(),
+                description: "saved from list".into(),
+                phases: Vec::new(),
+                places: Vec::new(),
+                script: "meta = {}".into(),
+                saved_by: ants_proto::Saver::Human { user: "alice".parse().unwrap() },
+                saved_from: None,
+                saved_at: Utc::now(),
+            };
+            if line.contains("cursor=next") {
+                trail.name = "work-trail".parse().unwrap();
+                trail.description = "selected from list".into();
+                return Some(serde_json::json!({"items": [trail], "next_cursor": null}));
+            }
+            return Some(serde_json::json!({"items": [trail], "next_cursor": "next"}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("saved from list"), "{page}");
+    assert!(page.contains("selected from list"), "{page}");
+    assert!(page.contains("of removed trails: gone"), "{page}");
+    assert!(!page.contains("of removed trails: elsewhere"), "{page}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(calls.iter().filter(|(line, _)| line.contains("/trails ")).count(), 1, "{calls:?}");
+    assert_eq!(calls.iter().filter(|(line, _)| line.contains("/trails?cursor=next")).count(), 1, "{calls:?}");
+    assert_eq!(calls.iter().filter(|(line, _)| line.contains("/trail-map/places/")).count(), 1, "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_failed_saved_trails_warn_without_marking_proposals_removed() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, _, server) = recording_statuses(|line, _| {
+        if line.contains("/trail-map/proposals") {
+            return Some((
+                200,
+                serde_json::json!({"items": [{
+                "ant": "dev", "dream": 1, "finding": "1.1", "kind": "pave",
+                "places": [{"trail": "unknown"}], "summary": "keep proposal",
+                "state": "open", "since": "2026-01-01T00:00:00Z", "humans": false
+            }], "next_cursor": null}),
+            ));
+        }
+        if line.contains("/trail-map") {
+            return Some((200, serde_json::json!({"items": [], "edges": [], "retired": []})));
+        }
+        if line.contains("/trails ") {
+            return Some((503, serde_json::json!({"code": "unavailable", "detail": "saved storage unavailable"})));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Trail(Job::Map(MapArgs::default()))).await.unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("keep proposal"), "{page}");
+    assert!(!page.contains("of removed trails"), "{page}");
+    assert!(
+        done.warnings
+            .iter()
+            .any(|warning| warning.contains("saved trail places unavailable") && warning.contains("503")),
+        "{done:?}"
+    );
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert!(!calls.iter().any(|(line, _)| line.contains("/trail-map/places/")), "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_outcome_reads_scoped_proposals_and_keeps_matching_edge_evidence() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, server) = recording(|line, _| {
+        if line.contains("/trail-map/places/") {
+            let place = if line.contains("from") { "from" } else { "to" };
+            return Some(serde_json::json!({
+                "place": {"trail": place}, "description": format!("{place} description"), "tips": [],
+                "proposals": []
+            }));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some(serde_json::json!({"items": [{
+                "ant": "dev", "dream": 1, "finding": "1.1", "kind": "pave",
+                "places": [{"trail": "from"}, {"trail": "to"}], "summary": "scoped proposal",
+                "state": "open", "since": "2026-01-01T00:00:00Z", "humans": false
+            }], "next_cursor": null}));
+        }
+        if line.contains("/trail-map") {
+            let edge = ants_proto::EdgeSummary {
+                edge: ants_proto::MapEdge {
+                    from: Some("from".parse().unwrap()),
+                    outcome: Some("fixed".into()),
+                    to: "to".parse().unwrap(),
+                },
+                runs: 1,
+                credited: 0,
+                credits: Default::default(),
+                last_used: None,
+                pinned: false,
+                banned: false,
+                retired: false,
+                removed: false,
+                reasons: vec![],
+            };
+            let edge = ants_proto::api::TrailMapEdge { id: edge.edge.id(), summary: edge, rate: None };
+            return Some(serde_json::json!({"items": [edge], "edges": [edge], "retired": []}));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(&api, exec::Job::Trail(Job::Map(MapArgs { place: None, outcome: Some("fixed".into()) })))
+        .await
+        .unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("after outcome fixed") && page.contains("scoped proposal"), "{done:?}");
+    assert_eq!(page.matches("scoped proposal").count(), 1, "{done:?}");
+    assert!(page.contains("1 proposal"), "{done:?}");
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("/trail-map?outcome=fixed")), "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("/trail-map/proposals?outcome=fixed")), "{calls:?}");
+    assert!(calls.iter().any(|(line, _)| line.contains("/trails ")), "{calls:?}");
+    assert!(!calls.iter().any(|(line, _)| line.contains("/trail-map/places/")), "{calls:?}");
     server.abort();
 }
 

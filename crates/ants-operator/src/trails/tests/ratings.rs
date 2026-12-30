@@ -41,7 +41,9 @@ fn every_listing_shows_a_rating_s_text_on_one_line_without_control_characters() 
     let summary = ratings::summaries(vec![rating.clone()]).remove(&rating.trail).unwrap();
     let [_, latest] = ratings::cells(Some(&summary));
     assert_eq!(latest, "it broke - worked, 1m ago: [31mfine real…");
-    for shown in [ratings::section(&summary, now), ratings::of_run_section(std::slice::from_ref(&rating), now)] {
+    for shown in
+        [ratings::section(&summary, now), ants_tui::trails::ratings::of_run_section(std::slice::from_ref(&rating), now)]
+    {
         let line = shown.lines().find(|line| line.contains("task: ")).unwrap_or_else(|| panic!("{shown}"));
         assert!(line.ends_with(&format!("task: {task}  why: {why}")), "{shown:?}");
         assert!(!shown.contains(|c: char| c.is_control() && c != '\n') && !shown.contains('\u{202e}'), "{shown:?}");

@@ -932,7 +932,7 @@ pub(super) async fn trail_command(
                 ..exec::Done::default()
             })
         }
-        J::Show(what) => trail_show(api, base, what).await,
+        J::Show(what) => trail_show(api, base, human, what).await,
         J::Tips(args) => {
             if let Some(tip) = args.retire {
                 let body = ants_proto::api::TipRetireRequest { writer: args.writer };
@@ -979,7 +979,7 @@ pub(super) async fn trail_command(
     }
 }
 
-async fn trail_show(api: &HttpApi, base: &str, what: ants_tui::trails::Shown) -> Result<exec::Done> {
+async fn trail_show(api: &HttpApi, base: &str, human: &UserId, what: ants_tui::trails::Shown) -> Result<exec::Done> {
     let encoded = ants_proto::api::encode_query;
     let (tail, line) = match what {
         ants_tui::trails::Shown::Trail(name) => (format!("trails/{}", encoded(name.as_str())), name.to_string()),
@@ -1009,11 +1009,40 @@ async fn trail_show(api: &HttpApi, base: &str, what: ants_tui::trails::Shown) ->
         page
     } else {
         let run: ants_proto::TrailRun = serde_json::from_value(value)?;
-        warnings.push(
-            "run journal, pending calls and children unavailable (ants-jbg.18.9): chat does not read the public routes yet"
-                .into(),
-        );
-        let mut page = ants_tui::trails::runs::render(&run);
+        let client = client(api, base, human);
+        let journal = match client.trail_journal(&run.run).await {
+            Ok(Some(journal)) => journal,
+            Ok(None) => {
+                warnings.push("run journal unavailable: service route not found".into());
+                Vec::new()
+            }
+            Err(error) => {
+                warnings.push(format!("run journal unavailable: {error}"));
+                Vec::new()
+            }
+        };
+        let pending = match client.trail_pending(&run.run).await {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                warnings.push("pending calls unavailable: service route not found".into());
+                ants_proto::api::TrailRunPending::default()
+            }
+            Err(error) => {
+                warnings.push(format!("pending calls unavailable: {error}"));
+                ants_proto::api::TrailRunPending::default()
+            }
+        };
+        let children = match client.trail_children(&run.run).await {
+            Ok(Some(children)) => children,
+            Ok(None) => {
+                warnings.push("run children unavailable: service route not found".into());
+                Vec::new()
+            }
+            Err(error) => {
+                warnings.push(format!("run children unavailable: {error}"));
+                Vec::new()
+            }
+        };
         let mut ratings = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (trail, _) in ants_proto::route_trails(&run) {
@@ -1030,12 +1059,33 @@ async fn trail_show(api: &HttpApi, base: &str, what: ants_tui::trails::Shown) ->
             }
         }
         ratings.sort_by(|a, b| a.trail.cmp(&b.trail));
-        if !ratings.is_empty() {
-            page.push_str(&ants_tui::trails::ratings::of_run_section(&ratings, Utc::now()));
-        }
-        page
+        let navigation = trail_navigation(&run, &mut warnings);
+        ants_tui::trails::runs::render(
+            ants_tui::trails::runs::Detail {
+                run: &run,
+                pending: &pending.pending,
+                queued: &pending.queued,
+                journal: &journal,
+                children: &children,
+                ratings: &ratings,
+                navigation: navigation.as_ref(),
+                spend: None,
+            },
+            Utc::now(),
+        )
     };
     Ok(exec::Done { line, page: Some(page), warnings, ..exec::Done::default() })
+}
+
+fn trail_navigation(run: &ants_proto::TrailRun, warnings: &mut Vec<String>) -> Option<ants_proto::NavigationWait> {
+    let navigation = ants_proto::NavigationWait::of(run, &[]).filter(|_| !run.finished());
+    if navigation
+        .as_ref()
+        .is_some_and(|wait| wait.navigation.kind == ants_proto::NavigationKind::Request && wait.change.is_none())
+    {
+        warnings.push("route change details unavailable: HTTP does not expose held route changes".into());
+    }
+    navigation
 }
 
 async fn trail_runs(api: &HttpApi, base: &str, runs: Vec<ants_proto::TrailRun>) -> Result<exec::Done> {
@@ -1202,21 +1252,7 @@ async fn trail_map(
     use ants_tui::trail::Job as J;
     let encoded = ants_proto::api::encode_query;
     match job {
-        J::Map(args) => {
-            let mut tail = "trail-map".to_owned();
-            if let Some(place) = args.place {
-                tail = format!("{tail}?from={}", encoded(&place.to_string()));
-                if let Some(outcome) = args.outcome {
-                    tail = format!("{tail}&outcome={}", encoded(&outcome));
-                }
-            }
-            let map: ants_proto::api::TrailMapPage = get(api, base, &tail).await?;
-            Ok(page(
-                format!("{} edges", map.edges.len()),
-                vec![ants_tui::trails::map::render(&map, Utc::now())],
-                vec!["place descriptions, fork tips and pending proposals unavailable (ants-jbg.18.9): chat does not read the public route yet".into()],
-            ))
-        }
+        J::Map(args) => trail_map_read(api, base, human, args).await,
         J::Mark(command) => trail_mark(api, base, id, command).await,
         J::Place(command) => {
             use ants_tui::trails::map::PlaceCommand;
@@ -1265,6 +1301,193 @@ async fn trail_map(
         }
         _ => bail!("not a trail map command"),
     }
+}
+
+async fn trail_map_read(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    args: ants_tui::trails::map::MapArgs,
+) -> Result<exec::Done> {
+    let map = trail_map_page(api, base, &args).await?;
+    // A saved trail can drop a waypoint while its map edges remain; only the selected place needs a place read.
+    let saved = all::<ants_proto::SavedTrail>(api, base, "trails").await;
+    let evidence = trail_map_evidence(&client(api, base, human), &args, &map.edges, saved).await;
+    let edges = map
+        .edges
+        .into_iter()
+        .map(|edge| ants_client::trails::map::Listed { summary: edge.summary, id: edge.id, rate: edge.rate })
+        .collect::<Vec<_>>();
+    let shown = ants_tui::trails::map::Shown {
+        args: &args,
+        edges: &edges,
+        retired: &map.retired,
+        places: &evidence.places,
+        tips: &evidence.tips,
+        proposals: &evidence.proposals,
+    };
+    Ok(page(shown.summary(), vec![ants_tui::trails::map::render(&shown, Utc::now())], evidence.warnings))
+}
+
+#[derive(Default)]
+struct TrailMapEvidence {
+    places: Vec<(ants_proto::Place, String)>,
+    tips: Vec<[String; 4]>,
+    proposals: Vec<ants_client::trails::map::proposals::Proposed>,
+    warnings: Vec<String>,
+}
+
+async fn trail_map_evidence(
+    client: &ants_client::client::Client,
+    args: &ants_tui::trails::map::MapArgs,
+    edges: &[ants_proto::api::TrailMapEdge],
+    saved: Result<Vec<ants_proto::SavedTrail>>,
+) -> TrailMapEvidence {
+    let mut evidence = TrailMapEvidence::default();
+    let saved_available = saved.is_ok();
+    match saved {
+        Ok(saved) => {
+            evidence.places = saved
+                .iter()
+                .flat_map(|trail| ants_proto::trail_places(&trail.name, &trail.description, &trail.places))
+                .collect();
+        }
+        Err(error) => {
+            evidence.warnings.push(format!("saved trail places unavailable: {error:#}"));
+            let places = edges
+                .iter()
+                .flat_map(|edge| edge.summary.edge.from.iter().chain([&edge.summary.edge.to]))
+                .chain(args.place.as_ref().and_then(ants_client::trails::map::Leaving::place));
+            for place in places {
+                evidence.places.push((place.clone(), "unavailable".into()));
+            }
+        }
+    }
+    match client.trail_map_proposals(args.place.as_ref(), args.outcome.as_deref()).await {
+        Ok(proposals) => {
+            evidence.proposals = proposals
+                .into_iter()
+                .map(|item| ants_client::trails::map::proposals::Proposed {
+                    ant: item.ant,
+                    dream: item.dream,
+                    proposal: item.proposal,
+                })
+                .collect();
+        }
+        Err(error) => evidence.warnings.push(format!("trail map proposals unavailable: {error}")),
+    }
+    if let Some(place) = args.place.as_ref().and_then(ants_client::trails::map::Leaving::place) {
+        match client.trail_map_place(place, args.outcome.as_deref()).await {
+            Ok(Some(detail)) => {
+                if let Some((_, description)) = evidence.places.iter_mut().find(|(known, _)| known == place) {
+                    if !saved_available {
+                        *description = detail.description;
+                    }
+                } else {
+                    evidence.places.push((place.clone(), detail.description));
+                }
+                evidence.tips = trail_map_fork_tips(client, place, detail.tips, &mut evidence.warnings).await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                evidence.warnings.push(format!("map place {place} unavailable: {error}"));
+                if !evidence.places.iter().any(|(known, _)| known == place) {
+                    evidence.places.push((place.clone(), "unavailable".into()));
+                }
+            }
+        }
+    }
+    if !saved_available {
+        for place in evidence.proposals.iter().flat_map(|proposed| &proposed.proposal.places) {
+            if !evidence.places.iter().any(|(known, _)| known.trail == place.trail) {
+                evidence.places.push((place.clone(), "unavailable".into()));
+            }
+        }
+    }
+    evidence
+}
+
+async fn trail_map_fork_tips(
+    client: &ants_client::client::Client,
+    place: &ants_proto::Place,
+    tips: Vec<ants_proto::TrailTip>,
+    warnings: &mut Vec<String>,
+) -> Vec<[String; 4]> {
+    if tips.is_empty() {
+        return Vec::new();
+    }
+    let key = ants_proto::fork_tip_key(place);
+    let ranked = match client.trail_tips(&place.trail, Some(&key), false).await {
+        Ok(ranked) => Some(ranked),
+        Err(error) => {
+            warnings.push(format!("fork tip votes for {place} unavailable: {error}"));
+            None
+        }
+    };
+    tips.into_iter()
+        .map(|tip| {
+            let votes = match &ranked {
+                Some(ranked) => {
+                    match ranked.iter().find(|ranked| ranked.tip.id == tip.id && ranked.tip.writer == tip.writer) {
+                        Some(ranked) => format!("+{} ~{} !{}", ranked.helpful, ranked.stale, ranked.wrong),
+                        None => {
+                            warnings.push(format!(
+                                "fork tip votes for {place} unavailable: tip {} by {} missing from ranked tips",
+                                tip.id, tip.writer
+                            ));
+                            "-".into()
+                        }
+                    }
+                }
+                None => "-".into(),
+            };
+            [tip.id.to_string(), tip.writer.to_string(), votes, ants_proto::one_line(&tip.text, 100)]
+        })
+        .collect()
+}
+
+async fn trail_map_page(
+    api: &HttpApi,
+    base: &str,
+    args: &ants_tui::trails::map::MapArgs,
+) -> Result<ants_proto::api::TrailMapPage> {
+    let encoded = ants_proto::api::encode_query;
+    let mut tail = "trail-map".to_owned();
+    if let Some(place) = &args.place {
+        tail = format!("{tail}?from={}", encoded(&place.to_string()));
+    }
+    if let Some(outcome) = &args.outcome {
+        let separator = if args.place.is_some() { '&' } else { '?' };
+        tail = format!("{tail}{separator}outcome={}", encoded(outcome));
+    }
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut edges = Vec::new();
+    let mut retired = Vec::new();
+    loop {
+        let path = match &cursor {
+            Some(cursor) => {
+                let separator = if tail.contains('?') { '&' } else { '?' };
+                format!("{tail}{separator}cursor={}", ants_proto::api::encode_query(cursor))
+            }
+            None => tail.to_owned(),
+        };
+        let page: ants_proto::api::TrailMapPage = get(api, base, &path).await?;
+        edges.extend(page.edges);
+        for place in page.retired {
+            if !retired.iter().any(|known: &ants_proto::PlaceRetired| known.place == place.place) {
+                retired.push(place);
+            }
+        }
+        if page.next_cursor.as_ref().is_some_and(|next| !seen.insert(next.clone())) {
+            bail!("trail map repeated a cursor");
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(ants_proto::api::TrailMapPage { items: edges.clone(), edges, retired, next_cursor: None })
 }
 
 async fn trail_mark(
