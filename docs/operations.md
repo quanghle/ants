@@ -259,16 +259,27 @@ The version the bus runs is the one `ants signer` records running in `ants_machi
 ## Rehearsing a final release
 
 Run the GitHub mirror’s Release workflow manually on the candidate branch and verify the run SHA against the
-approved commit. Set the expected previous final tag and full commit SHA. For v0.17.0 the defaults pin v0.16.0.
+approved commit. Set the expected previous final tag and full commit SHA. The defaults pin v0.17.0.
 For a local rehearsal, use a full mirror clone with current tags and authenticate `gh` with read access to
 the GitHub mirror. Set `candidate` to the exact mirrored commit SHA and run
 
 ```sh
-scripts/release-notes.sh --check v0.16.0 62f5b5e3ad3113b4fc0c0dd6ec8c367a3fd731a5 "$candidate"
+scripts/release-notes.sh --check v0.17.0 53df6994fbbe7566f53a319a3d890453b8fed667 "$candidate"
 ```
 
 The check requires the expected baseline, a higher untagged final workspace version (no prerelease suffix), a nonempty range and identical
-notes from two runs. Each Changes entry must include an ants task ID or PR number. Crate names such as
+notes from two runs. To rehearse an unbumped candidate, select `allow_unbumped` in the manual workflow (default `false`),
+or add `--allow-unbumped` after `--check` locally. This skips only the version-bump and local tag-exists checks;
+the final workspace version format, published baseline tag and SHA, nonempty range, determinism and commit subjects still
+apply. The option is not available for tag pushes. After `version`, manual runs invoke the reusable CI workflow
+(`ci.yml`, including `cargo test`, which runs the `ants-node` e2e integration suite) unless that exact commit already
+passed CI on `main`. The four-target `build` also waits on `version` and runs in parallel with CI, while the separate
+service e2e workflow (`e2e.yml`) runs unconditionally alongside them. The standalone CI workflow is disabled for manual
+runs on GitHub; Release is the manual entry point. Publishing remains gated on tag pushes only.
+
+The notes follow first-parent history: a merged PR is represented by its merge subject, not its intermediate branch
+commits. A merge whose parents are all in the baseline does not count as a nonempty range. Each Changes entry must
+include an ants task ID or PR number. Crate names such as
 `ants-daemon` and `ants-sense` do not count. Use a reference such as `(ants-abc.2)` or `(#123)` in the commit
 subject. Spec-only entries are exempt.
 The rehearsal and the tagged release both query GitHub for the most recently published eligible release in the

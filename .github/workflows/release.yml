@@ -6,7 +6,8 @@ name: Release
 # rerun here unless CI already passed on the same commit pushed to main. A tag with a pre-release suffix (v0.2.0-rc.1)
 # makes a pre-release. The notes come from scripts/release-notes.sh: the commits landed since the previous release, and
 # those that changed docs/spec. Run by hand (workflow_dispatch), it checks and builds only, keeping the archives and
-# notes as workflow artifacts and showing the notes in the run summary.
+# notes as workflow artifacts and showing the notes in the run summary. Opt into allow_unbumped to rehearse an
+# unbumped candidate without skipping the baseline, range or commit-subject checks; publishing is only for tag pushes.
 on:
   push:
     tags: ["v*"]
@@ -15,11 +16,15 @@ on:
       baseline:
         description: Expected previous final tag
         required: true
-        default: v0.16.0
+        default: v0.17.0
       baseline_sha:
         description: Full commit SHA of the expected tag
         required: true
-        default: '62f5b5e3ad3113b4fc0c0dd6ec8c367a3fd731a5'
+        default: '53df6994fbbe7566f53a319a3d890453b8fed667'
+      allow_unbumped:
+        description: Allow an unbumped version or existing local tag on a manual dry run only
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -81,11 +86,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_TAG: ${{ inputs.baseline }}
           BASE_SHA: ${{ inputs.baseline_sha }}
+          ALLOW_UNBUMPED: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_unbumped == true }}
           REV: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
           mkdir notes
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            scripts/release-notes.sh --check "$BASE_TAG" "$BASE_SHA" "$GITHUB_SHA" > notes/body.md
+            set --
+            if [ "$ALLOW_UNBUMPED" = true ]; then
+              set -- --allow-unbumped
+            fi
+            scripts/release-notes.sh --check "$@" "$BASE_TAG" "$BASE_SHA" "$GITHUB_SHA" > notes/body.md
           else
             scripts/release-notes.sh "$REV" > notes/body.md
           fi
