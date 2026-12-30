@@ -1023,7 +1023,9 @@ the policy's reviews; a reviewer the policy already picks gets one review. The a
 and names any reviewer who cannot be asked, such as a retired or disabled reviewer or the head's last pusher. The
 other reviews go ahead. A request made at the current head is the author's to answer: push a new head, then wait on
 review at that new head. A push alone asks nobody; never create the re-review task by hand. The current-head request
-gets no re-review and is still named in the wait's wake.
+gets no re-review and is still named in the wait's wake. If a reviewer already reported as unaskable asks for changes
+at the current head during the wait, the wake asks the author to answer those changes instead of repeating the old
+gap; a request still at an older head keeps the gap and its remedy.
 An open re-review closes as no longer needed when its pull request is closed or landed, or its request is dismissed
 or answered at that head.
 On the colony forge, a verified missing first approval also requests missing aspects automatically, even while CI

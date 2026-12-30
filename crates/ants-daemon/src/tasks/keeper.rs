@@ -797,6 +797,11 @@ impl Keeper {
             .as_deref()
             .zip(target.as_deref())
             .is_some_and(|(old, new)| !ants_proto::same_review_pull(old, new));
+        let evidence = if let (Some(url), Some(head)) = (target.as_deref(), wait.on.as_deref()) {
+            forge::wake_evidence(&self.stores.tasks, task, &children, url, head, moved).await?
+        } else {
+            Vec::new()
+        };
         for gap in &wait.gaps {
             match gap {
                 ants_proto::ReviewGap::Aspect { aspect, reason } => {
@@ -804,19 +809,24 @@ impl Keeper {
                 }
                 ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
                     if !moved {
-                        lines.push(format!("reviewer {reviewer}: {reason}"));
+                        let prefix = format!("reviewer {reviewer}:");
+                        lines.push(
+                            evidence
+                                .iter()
+                                .find(|line| line.starts_with(&prefix))
+                                .cloned()
+                                .unwrap_or_else(|| format!("{prefix} {reason}")),
+                        );
                     }
                 }
             }
         }
-        if let (Some(url), Some(head)) = (target.as_deref(), wait.on.as_deref()) {
-            for line in forge::wake_evidence(&self.stores.tasks, task, &children, url, head, moved).await? {
-                if !lines
-                    .iter()
-                    .any(|old| line.split_once(':').is_some_and(|(prefix, _)| old.starts_with(&format!("{prefix}:"))))
-                {
-                    lines.push(line);
-                }
+        for line in evidence {
+            if !lines
+                .iter()
+                .any(|old| line.split_once(':').is_some_and(|(prefix, _)| old.starts_with(&format!("{prefix}:"))))
+            {
+                lines.push(line);
             }
         }
         if !lines.is_empty() {

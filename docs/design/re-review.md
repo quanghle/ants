@@ -182,7 +182,9 @@ cut output keeps them:
   as `approved on the board only: post the verdict on the pull request`;
 - each reviewer whose request was made at H itself, in the round or not: `asked for changes at this head: answer them
   and push a new head`, or the board-only line above if the board holds their approval of H. No re-review is made for
-  them. Without this line, a round of approvals would read as ready to merge while an outsider's request blocks it;
+  them. This replaces any stored gap for that reviewer, including a foreign reviewer or the head's last pusher who
+  could not be asked before. A request still at an older head retains its gap and remedy. Without the current-head
+  line, a round of approvals would read as ready to merge while an outsider's request blocks it;
 - each reviewer whose evidence is unknown, or all of them when the record is gone, at another head or its announcement
   is stale;
 - each aspect in `Wait.gaps`, with its remedy.

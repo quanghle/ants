@@ -166,6 +166,69 @@ async fn standing_reviewer_unavailable_is_reported_without_stopping_policy() {
 }
 
 #[tokio::test]
+async fn standing_reviewer_gaps_keep_old_requests_and_replace_current_requests_in_the_wake() {
+    for (current, older) in [("foreign/dev-c", "quang/other"), ("quang/other", "foreign/dev-c")] {
+        let Some(server) = NatsServer::start() else { return };
+        let colony = Colony::start(&server).await;
+        policy(&colony.stores, &[("code", "dev-a")]).await;
+        let (task, fence) = colony.task("Gap then current changes").await;
+        colony.link(&task, fence, &pull_url(443)).await;
+        announce(&colony.js, "s1", Utc::now()).await;
+        probe_pull(&colony, &[(current, "changes", H1), (older, "changes", H1)], "open").await;
+        colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+        let wait = colony.task_now(&task).await.wait.unwrap();
+        assert!(wait.standing.is_empty());
+        assert_eq!(wait.gaps.len(), 2);
+        let gap = |who: &str| {
+            wait.gaps
+                .iter()
+                .find_map(|gap| match gap {
+                    ants_proto::ReviewGap::Reviewer { reviewer, reason } if reviewer.to_string() == who => {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let current_gap = gap(current);
+        let older_gap = gap(older);
+        if current == "foreign/dev-c" {
+            assert!(current_gap.contains("foreign reviewer"), "{current_gap}");
+        } else {
+            assert!(current_gap.contains("last pusher"), "{current_gap}");
+        }
+        assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+
+        probe_pull(&colony, &[(current, "changes", H2), (older, "changes", H1)], "open").await;
+        colony.judged().await;
+        let mut wait = change(
+            &ant("dev-b"),
+            &task,
+            TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+        );
+        wait.fence = Some(fence);
+        applied(Some(colony.keeper.answer(&wait).await.unwrap()));
+        let output = colony.fired(&task).await.1;
+        let current_line =
+            format!("reviewer {current}: asked for changes at this head: answer them and push a new head");
+        let older_line = format!("reviewer {older}: {older_gap}");
+        assert!(output.lines().any(|line| line == current_line), "{output}");
+        assert!(output.lines().any(|line| line == older_line), "{output}");
+        for who in [current, older] {
+            assert_eq!(
+                output.lines().filter(|line| line.starts_with(&format!("reviewer {who}:"))).count(),
+                1,
+                "{output}"
+            );
+        }
+        assert!(!output.contains(&current_gap), "{output}");
+        assert!(output.contains("forge record covers"), "{output}");
+        assert!(output.ends_with("\ndone"), "{output}");
+        assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn standing_policy_reviewer_gets_one_child() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;
@@ -326,6 +389,86 @@ async fn standing_wake_names_a_policy_board_approval_for_a_request_at_the_head()
         "{output}"
     );
     assert!(!output.contains("asked for changes at this head"), "{output}");
+}
+
+async fn standing_unaskable_wake(current: bool) {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("An unaskable reviewer answers").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    let reviewers = ["foreign/dev-c", "quang/boss"];
+    let mut pull = standing_pull(443, H2, &[(reviewers[0], H1), (reviewers[1], H1), ("foreign/dev-d", H1)]);
+    pull["last_pusher"] = json!("quang/boss");
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    let gaps = colony.task_now(&task).await.wait.unwrap().gaps;
+    assert_eq!(gaps.len(), 3, "{gaps:?}");
+    for reviewer in reviewers {
+        assert!(gaps.iter().any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer: member, .. } if member.to_string() == reviewer)), "{gaps:?}");
+    }
+    assert!(gaps.iter().any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, reason } if reviewer.to_string() == "foreign/dev-c" && reason.contains("foreign reviewer"))), "{gaps:?}");
+    assert!(gaps.iter().any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, reason } if reviewer.to_string() == "quang/boss" && reason.contains("last pusher"))), "{gaps:?}");
+    if current {
+        let mut pull = standing_pull(443, H2, &[(reviewers[0], H2), (reviewers[1], H2), ("foreign/dev-d", H1)]);
+        pull["last_pusher"] = json!("quang/boss");
+        put(&colony.js, "pull.quang.ants.443", &pull).await;
+        colony.judged().await;
+    }
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 1, "an unaskable reviewer gets no re-review");
+    assert!(children[0].review.as_ref().unwrap().standing.is_none());
+    assert!(colony.task_now(&task).await.wait.unwrap().standing.is_empty());
+    let close = TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve));
+    applied(Some(colony.keeper.answer(&change(&ant("dev-a"), &children[0].id, close)).await.unwrap()));
+    let mut wait = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+    );
+    wait.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&wait).await.unwrap()));
+    let output = colony.fired(&task).await.1;
+    let lines = output.lines().collect::<Vec<_>>();
+    let gap_order = gaps.iter().filter_map(|gap| match gap {
+        ants_proto::ReviewGap::Reviewer { reviewer, .. } => Some(reviewer.to_string()),
+        ants_proto::ReviewGap::Aspect { .. } => None,
+    });
+    let output_order = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("reviewer ")?.split_once(':').map(|(reviewer, _)| reviewer))
+        .collect::<Vec<_>>();
+    assert_eq!(output_order, gap_order.collect::<Vec<_>>(), "{output}");
+    for reviewer in reviewers {
+        let prefix = format!("reviewer {reviewer}:");
+        assert_eq!(lines.iter().filter(|line| line.starts_with(&prefix)).count(), 1, "{output}");
+        if current {
+            assert!(
+                output.contains(&format!("{prefix} asked for changes at this head: answer them and push a new head")),
+                "{output}"
+            );
+            assert!(!output.contains("foreign reviewer: ask foreign/dev-c"), "{output}");
+            assert!(!output.contains("last pusher boss"), "{output}");
+        } else {
+            assert!(output.contains("foreign reviewer: ask foreign/dev-c"), "{output}");
+            assert!(output.contains("last pusher boss"), "{output}");
+        }
+    }
+    assert!(output.contains("reviewer foreign/dev-d: foreign reviewer"), "{output}");
+    assert_eq!(lines.iter().filter(|line| line.starts_with("forge record covers")).count(), 1, "{output}");
+    assert!(lines.iter().position(|line| line.starts_with("forge record covers")).unwrap() > 2, "{output}");
+    assert!(!output.contains("ready to merge"), "{output}");
+}
+
+#[tokio::test]
+async fn standing_wake_replaces_gaps_for_unaskable_reviewers_asking_at_the_head_during_the_wait() {
+    standing_unaskable_wake(true).await;
+}
+
+#[tokio::test]
+async fn standing_wake_keeps_gaps_for_unaskable_reviewers_whose_requests_remain_at_an_older_head() {
+    standing_unaskable_wake(false).await;
 }
 
 #[tokio::test]

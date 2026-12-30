@@ -305,7 +305,7 @@ pub(super) async fn wake_evidence(
         } else if let Some(ants_proto::ReviewGap::Reviewer { reason, .. }) = wait.gaps.iter().find(
             |gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member && !moved),
         ) {
-            format!("not asked: {reason}")
+            reason.clone()
         } else if let Some(child) = child {
             if board_approved { board_only.to_owned() } else { format!("asked: {} {}", child.id, child.state.as_str()) }
         } else if !moved && wait.standing.contains(&member) {
