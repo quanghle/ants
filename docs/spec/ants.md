@@ -154,6 +154,14 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
   nothing in it is lost; source, commits and branches stay (quang, 2026-12-15, ants-28a). A write in a `target/` within
   `target_idle` in the same table, 1 hour unless set, keeps it. Nothing goes while the board cannot be read (quang,
   2026-12-15, ants-28a).
+- **Check builds of outside checkouts go first.** Run in a checkout outside ants' worktrees, `scripts/check.sh` builds
+  into a folder of ants' own, `scratch-targets` in ants' home (`~/.ants` unless set), one build per checkout. Below the
+  floor, the daemon deletes those builds before the worktrees' `target/`, the longest unwritten first, until the floor
+  holds. A write within `target_idle`, 1 hour unless set, keeps a build, as do a cargo lock held in it and a process
+  working in it or its checkout, and it stays where any of these cannot be told. A build whose checkout is gone goes by
+  the same rule, without the check for a process in the checkout, as nothing else would remove it. The checkout itself
+  is never touched, nor a build sent elsewhere by a setting of whoever runs the check (planned; quang, 2026-12-30,
+  ants-je7).
 - **Copilot sessions' build outputs, where the machine turns it on.** A setting in the machine's config, off unless set,
   has the daemon, below the floor, also delete the ignored cargo `target/` of a checkout a Copilot session left under
   `~/.copilot/session-state/<session>/files/<checkout>`. The setting is off by default as that directory is outside
@@ -178,8 +186,10 @@ the `pr-blocked` trail reporting the head commit a pull request merged, which te
 `docs/config/worktrees.md` saying when a worktree goes, when it is kept, the cap's setting and the floor (quang,
 2026-12-10, ants-app). `ants doctor`'s `worktree disk floor` check names the floor in effect, and the docs give the
 floor's settings, `target_idle` and when build outputs go (quang, 2026-12-15, ants-28a), with the setting for Copilot
-sessions (quang, 2026-12-22, ants-28a). `ants chat` and the web client offer nothing for it: removal needs no
-one's action, and the next attempt's wake already names a branch left unpushed ([tasks.md](tasks.md#attempts)).
+sessions (quang, 2026-12-22, ants-28a). `ants doctor` also names the check builds of outside checkouts deleted, and the
+docs say where they are and when they go (planned; quang, 2026-12-30, ants-je7). `ants chat` and the web client offer
+nothing for it: removal needs no one's action, and the next attempt's wake already names a branch left unpushed
+([tasks.md](tasks.md#attempts)).
 
 ## Threads and prompts
 
