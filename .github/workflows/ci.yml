@@ -111,14 +111,23 @@ jobs:
       - name: Footprint (idle daemon with its ant's sense data open under 10 MB of private memory)
         run: scripts/footprint.sh --ants target/release/ants-node --port 14722 --max-mb 10
 
-  # Windows: the CLI, its recorded transcripts, and the MCP named pipe; no service runs here.
+  # Windows: the CLI, API contracts, recorded transcripts, and the MCP named pipe; no service runs here.
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      - name: Enable Windows checkout conversion
+        run: git config --global core.autocrlf true
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check LF API checkout
+        shell: bash
+        run: |
+          git ls-files --eol -- api/openapi.json 'api/vectors/*.json' 'crates/ants-proto/tests/snapshots/*.snap' |
+            awk '$1 != "i/lf" || $2 != "w/lf" { print; failed=1 } END { if (NR == 0) exit 1; exit failed }'
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11
         with:
@@ -129,7 +138,8 @@ jobs:
 
       - run: cargo clippy -p ants --all-targets
       - run: cargo test -p ants --bin ants
-      - run: cargo test -p ants-proto --test api
+      - name: API and vector tests
+        run: cargo test -p ants-proto --test api
       - run: cargo test -p ants-daemon --lib -- the_socket_serves_the_tools_after_the_token
       - run: cargo build --release -p ants
       - shell: bash

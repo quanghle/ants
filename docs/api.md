@@ -1,8 +1,11 @@
 # HTTP and SSE API
 
 The Rust source of truth is `ants_proto::api`. The checked-in [OpenAPI 3.1 document](../api/openapi.json) is
-generated from it; `cargo test -p ants-proto --test api` fails on drift. To regenerate deliberately, use
-`ANTS_WRITE_API=1 cargo test -p ants-proto --test api`. The [shared vectors](../api/vectors/signing.json) cover
+generated from it; `cargo test -p ants-proto --test api` fails on byte-for-byte drift, including line endings.
+The repository's [Git attributes](../.gitattributes) pin LF for text and contracts, even on Windows with
+`core.autocrlf=true`. Snapshot readers accept LF and CRLF delimiters without rewriting the JSON payload; vector
+signatures are still verified. To regenerate deliberately, use `ANTS_WRITE_API=1 cargo test -p ants-proto --test api`.
+The [shared vectors](../api/vectors/signing.json) cover
 request signing, [cursor authentication](../api/vectors/cursors.json), and [SSE, errors and Home](../api/vectors/events.json).
 The [web registration proof](../api/vectors/registration.json) includes a fixed NKey and signature.
 The [attachment transfer vector](../api/vectors/attachments.json) binds the stored bytes to inbox, notes and channel

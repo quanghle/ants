@@ -694,7 +694,47 @@ fn snapshot(name: &str) -> Value {
         .join("tests/snapshots")
         .join(format!("wire_snapshots__{name}.snap"));
     let text = std::fs::read_to_string(file).unwrap();
-    serde_json::from_str(text.split_once("\n---\n").unwrap().1).unwrap()
+    serde_json::from_str(snapshot_payload(&text).expect("snapshot missing YAML/JSON delimiter")).unwrap()
+}
+
+fn snapshot_payload(text: &str) -> Option<&str> {
+    let (_, mut remaining) = text.split_once('\n')?;
+    while let Some((line, rest)) = remaining.split_once('\n') {
+        if matches!(line, "---" | "---\r") {
+            return Some(rest);
+        }
+        remaining = rest;
+    }
+    None
+}
+
+#[test]
+fn snapshot_payload_preserves_lf_and_crlf_payloads() {
+    let payload = "{\n  \"text\": \"escaped\\\\r\\\\n and literal ---\"\n}\n";
+    let expected = serde_json::from_str::<Value>(payload).unwrap();
+    for eol in ["\n", "\r\n"] {
+        let text = format!("---{eol}source: fixture{eol}---{eol}{}", payload.replace('\n', eol));
+        let body = snapshot_payload(&text).unwrap();
+        assert_eq!(body, payload.replace('\n', eol));
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+    }
+    let mixed = "---\r\nsource: fixture\n---\r\n{\"ok\":true}\n";
+    assert_eq!(snapshot_payload(mixed), Some("{\"ok\":true}\n"));
+}
+
+#[test]
+fn snapshot_payload_requires_a_standalone_delimiter() {
+    for text in [
+        "",
+        "---\nsource: fixture\n",
+        "---\nsource: fixture\n---",
+        "---\nsource: fixture\n---not\n{}",
+        "---\r\nsource: fixture\r\n---not\r\n{}",
+        "---\nsource: fixture\n ---\n{}",
+        "---\nsource: fixture\n--- \n{}",
+    ] {
+        assert_eq!(snapshot_payload(text), None, "{text:?}");
+    }
 }
 
 #[test]
@@ -881,7 +921,13 @@ fn signed_directory_vectors_validate_and_verify() {
         SignedRecord::<ColonyEntry>::verify_slice(&serde_json::to_vec(&value).unwrap(), &[&key.public_key()]).is_ok()
     );
     assert!(!validate("ColonyEntry", &value).is_empty());
-    assert!(validate("ColonyEntry", &snapshot("colony_entry")).is_empty());
+    let snapshot = snapshot("colony_entry");
+    let snapshot_text = include_str!("snapshots/wire_snapshots__colony_entry.snap");
+    for text in [snapshot_text.to_owned(), snapshot_text.replace('\n', "\r\n")] {
+        let value: Value = serde_json::from_str(snapshot_payload(&text).unwrap()).unwrap();
+        assert_eq!(value, snapshot);
+        assert!(validate("ColonyEntry", &value).is_empty());
+    }
     let event = Lifecycle(
         SignedRecord::sign(
             &key,
@@ -901,21 +947,31 @@ fn signed_directory_vectors_validate_and_verify() {
     assert_eq!(SignedRecord::<LifecycleEvent>::verify_slice(&wire, &[&key.public_key()]).unwrap(), event.0);
     let stream = json!({"event":"change","data":{"scope":"accounts-directory","kind":"lifecycle","key":"event","rev":3,"op":"put","body":value}});
     assert!(validate("Event", &stream).is_empty(), "{:?}", validate("Event", &stream));
-    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
-    let directory = &vectors["directory"];
-    let pinned = directory["key"].as_str().unwrap();
-    assert!(
-        SignedRecord::<ColonyEntry>::verify_slice(&serde_json::to_vec(&directory["record"]).unwrap(), &[pinned])
-            .is_ok()
-    );
-    assert!(
-        SignedRecord::<LifecycleEvent>::verify_slice(&serde_json::to_vec(&directory["event"]).unwrap(), &[pinned])
-            .is_ok()
-    );
-    assert!(validate("AccountColony", &directory["record"]).is_empty());
-    assert!(validate("Lifecycle", &directory["event"]).is_empty());
-    let stream = json!({"event":"change","data":{"scope":"accounts-directory","kind":"lifecycle","key":"event","rev":3,"op":"put","body":directory["event"]}});
-    assert!(validate("Event", &stream).is_empty());
+    let vectors = include_str!("../../../api/vectors/events.json");
+    let lf: Value = serde_json::from_str(vectors).unwrap();
+    let crlf = vectors.replace('\n', "\r\n");
+    for text in [vectors, crlf.as_str()] {
+        let vectors: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(vectors, lf);
+        let directory = &vectors["directory"];
+        let pinned = directory["key"].as_str().unwrap();
+        let record = serde_json::to_vec(&directory["record"]).unwrap();
+        let event = serde_json::to_vec(&directory["event"]).unwrap();
+        assert!(SignedRecord::<ColonyEntry>::verify_slice(&record, &[pinned]).is_ok());
+        assert!(SignedRecord::<LifecycleEvent>::verify_slice(&event, &[pinned]).is_ok());
+        let mut changed = directory["record"].clone();
+        changed["payload"]["name"] = json!("changed");
+        assert!(SignedRecord::<ColonyEntry>::verify_slice(&serde_json::to_vec(&changed).unwrap(), &[pinned]).is_err());
+        let mut changed = directory["event"].clone();
+        changed["payload"]["name"] = json!("changed");
+        assert!(
+            SignedRecord::<LifecycleEvent>::verify_slice(&serde_json::to_vec(&changed).unwrap(), &[pinned]).is_err()
+        );
+        assert!(validate("AccountColony", &directory["record"]).is_empty());
+        assert!(validate("Lifecycle", &directory["event"]).is_empty());
+        let stream = json!({"event":"change","data":{"scope":"accounts-directory","kind":"lifecycle","key":"event","rev":3,"op":"put","body":directory["event"]}});
+        assert!(validate("Event", &stream).is_empty());
+    }
 }
 
 #[test]

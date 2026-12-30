@@ -1,0 +1,30 @@
+* text=auto eol=lf
+
+api/** text eol=lf
+*.snap text eol=lf
+*.sh text eol=lf
+
+*.png binary -eol
+*.jpg binary -eol
+*.jpeg binary -eol
+*.gif binary -eol
+*.ico binary -eol
+*.webp binary -eol
+*.pdf binary -eol
+*.woff binary -eol
+*.woff2 binary -eol
+*.ttf binary -eol
+*.otf binary -eol
+*.zip binary -eol
+*.gz binary -eol
+*.tar binary -eol
+*.wasm binary -eol
+*.bin binary -eol
+*.db binary -eol
+*.sqlite binary -eol
+*.exe binary -eol
+*.dll binary -eol
+*.so binary -eol
+*.dylib binary -eol
+*.a binary -eol
+*.o binary -eol

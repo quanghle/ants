@@ -22,6 +22,11 @@ The Windows check runs `cargo clippy --all-targets` for
 `x86_64-pc-windows-gnu` on a Linux runner (no linking, so no Windows host), failing a change that uses unix-only code
 where Windows builds it; the runner needs `x86_64-w64-mingw32-gcc` (`gcc-mingw-w64-x86-64`) for the bundled SQLite, and
 `anthub ci run windows` reproduces it.
+On `windows-latest`, [GitHub CI](../.github/workflows/ci.yml) also enables `core.autocrlf=true` before checkout
+and runs `cargo test -p ants-proto --test api`. To reproduce that checkout and API test locally on Windows, use a
+fresh clone with `git config --global core.autocrlf true`, then run `cargo test -p ants-proto --test api` from it.
+The tracked API document, vectors and snapshots must show `i/lf` and `w/lf` in
+`git ls-files --eol -- api/openapi.json 'api/vectors/*.json' 'crates/ants-proto/tests/snapshots/*.snap'`.
 The required Linux test check runs as four shards of up to 30 minutes each, every one building the tests and
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
 test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/4` reproduces
