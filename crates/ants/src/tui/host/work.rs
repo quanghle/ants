@@ -1449,7 +1449,11 @@ async fn trail_map_evidence(
                 }
                 evidence.tips = trail_map_fork_tips(client, place, detail.tips, &mut evidence.warnings).await;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if saved_available && evidence.places.iter().any(|(known, _)| known == place) {
+                    evidence.warnings.push(format!("fork tips for {place} unavailable: service route not found"));
+                }
+            }
             Err(error) => {
                 evidence.warnings.push(format!("map place {place} unavailable: {error}"));
                 if !evidence.places.iter().any(|(known, _)| known == place) {

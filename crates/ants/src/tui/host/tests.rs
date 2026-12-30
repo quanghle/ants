@@ -4868,6 +4868,95 @@ async fn work_trail_detail_warns_on_failed_reads_but_a_missing_map_place_is_opti
 }
 
 #[tokio::test]
+async fn work_map_warns_when_a_saved_places_fork_tips_are_not_found() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, mut received, _, server) = recording_statuses(|line, _| {
+        if line.contains("/trails ") {
+            return Some((
+                200,
+                serde_json::json!({"items": [{
+                    "name": "work-trail", "description": "saved desc", "script": "meta = {}",
+                    "saved_by": {"kind": "human", "user": "alice"}, "saved_at": "2026-01-01T00:00:00Z"
+                }], "next_cursor": null}),
+            ));
+        }
+        if line.contains("/trail-map/places/") {
+            return Some((404, serde_json::json!({"code": "not_found", "detail": "place unavailable"})));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some((200, serde_json::json!({"items": [], "next_cursor": null})));
+        }
+        if line.contains("/trail-map?") {
+            return Some((200, serde_json::json!({"items": [], "edges": [], "retired": []})));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    let page = done.page.as_deref().unwrap();
+    assert!(page.contains("place work-trail: saved desc"), "{page}");
+    assert!(!page.contains("tips left at this fork"), "{page}");
+    assert!(
+        done.warnings.iter().any(|warning| warning.contains("fork tips for work-trail unavailable")
+            && warning.contains("service route not found")),
+        "{done:?}"
+    );
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail@missing".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    assert!(done.warnings.is_empty(), "{done:?}");
+    let calls = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(calls.iter().filter(|(line, _)| line.contains("/trail-map/places/")).count(), 2, "{calls:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn work_map_missing_fork_tips_stay_optional_when_saved_trails_failed() {
+    use ants_tui::{trail::Job, trails::map::MapArgs};
+    let (url, _, _, server) = recording_statuses(|line, _| {
+        if line.contains("/trails ") {
+            return Some((503, serde_json::json!({"code": "unavailable", "detail": "saved storage unavailable"})));
+        }
+        if line.contains("/trail-map/places/") {
+            return Some((404, serde_json::json!({"code": "not_found", "detail": "place unavailable"})));
+        }
+        if line.contains("/trail-map/proposals") {
+            return Some((200, serde_json::json!({"items": [], "next_cursor": null})));
+        }
+        if line.contains("/trail-map?") {
+            return Some((200, serde_json::json!({"items": [], "edges": [], "retired": []})));
+        }
+        None
+    })
+    .await;
+    let api = HttpApi::new(&url).unwrap();
+    let done = work_done(
+        &api,
+        exec::Job::Trail(Job::Map(MapArgs { place: Some("work-trail".parse().unwrap()), outcome: None })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        done.warnings
+            .iter()
+            .any(|warning| warning.contains("saved trail places unavailable") && warning.contains("503")),
+        "{done:?}"
+    );
+    assert!(!done.warnings.iter().any(|warning| warning.contains("fork tips")), "{done:?}");
+    assert!(done.page.as_deref().is_some_and(|page| page.contains("place work-trail: unavailable")), "{done:?}");
+    server.abort();
+}
+
+#[tokio::test]
 async fn work_trail_detail_does_not_hide_non_404_map_failures() {
     use ants_tui::{trail::Job, trails::map::MapArgs};
     let (url, _, _, server) = recording_statuses(|line, _| {

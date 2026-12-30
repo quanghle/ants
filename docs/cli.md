@@ -32,9 +32,9 @@ when requested. Trail run detail reads the journal, pending and queued calls, he
 spend of its step threads over HTTP; `/trail map PLACE`
 reads the saved place's description and live fork tips; the whole-map proposals route also finds proposals for removed
 places and places without edges. Descriptions of other shown places come from the saved trails list. Failed evidence
-reads, including missing fork-tip votes, warn explicitly; an unknown or removed map place has no detail and does not
-hide the retained edges or its proposals. A waypoint a saved trail no longer declares is shown as `no longer saved`,
-not as a failed read or a removed trail.
+reads, including missing fork-tip votes, warn explicitly. A 404 for fork tips warns when the saved list contains the
+selected place; an unknown or removed map place has no detail and does not hide the retained edges or its proposals.
+A waypoint a saved trail no longer declares is shown as `no longer saved`, not as a failed read or a removed trail.
 Run detail warns when held route changes or step-thread spend cannot be read. Bare `/trail map` reads all pending
 proposals, including places without edges; `/trail map --outcome OUTCOME` shows proposals touching matching edges.
 Its HTTP host keeps a single signed SSE connection per colony, reconnect cursors, and signed writes;

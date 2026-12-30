@@ -38,13 +38,15 @@ credit never replaces a stronger human or task credit.
 Chat reads each distinct trail's ratings once, across all cursor pages, for `/trail runs`; the `RATED` column
 shows each run's outcome. Saved trail detail shows its ratings; run detail shows its conductor's ratings when public
 trail ratings are available. Chat reads the public run journal, pending and queued calls and children. `/trail map PLACE`
-reads a saved place's description and live fork tips; its proposals come from the whole-map route, including when
-the place's trail was removed. Removed or unknown places have no place detail and do not hide retained edges or
-proposals. The saved trails list supplies descriptions of the places shown, and only the selected place needs a place
-read for fork tips. Bare `/trail map` reads all proposals, including places without edges; `/trail map --outcome OUTCOME`
-reads proposals touching matching edges. Failed evidence reads warn explicitly rather than appearing empty. Chat also
-reads ranked tip votes
-and retired tips from their public route; if a fork tip's votes are missing from that ranked response, it warns.
+reads a selected place's description from the saved trails list and its live fork tips from the place route; its
+proposals come from the whole-map route, including when the place's trail was removed. The saved trails list supplies
+descriptions of the places shown, and only the selected place needs a place read for fork tips. A 404 for fork tips
+warns when that list contains the selected place; an absent place in a successfully read saved list is optional, as
+is a missing place when that list itself failed and already warned. Removed or unknown places have no place detail
+and do not hide retained edges or proposals. Bare `/trail map` reads all proposals, including places without edges;
+`/trail map --outcome OUTCOME` reads proposals touching the places of matching edges. Failed evidence reads warn
+explicitly rather than appearing empty; an empty result omits those sections. Chat also reads ranked tip votes and
+retired tips from their public route; if a fork tip's votes are missing from that ranked response, it warns.
 Run detail shows the spend of its step threads and the details of a held route change when the run waits for its
 navigator. It warns explicitly when either cannot be read, rather than displaying empty spend or route details.
 
@@ -88,11 +90,7 @@ may mark edges, retire places or tips; Web reads but cannot mutate them. Mutatio
 identical repeat returns the stored answer, and different bytes under that key are refused.
 The HTTP chat reads ranked tips, including votes and retired tips when `--all` is given; the default lists live tips
 only and reports no live tips when none are returned. A run's pager shows its header, journal, pending and queued calls,
-children and ratings. A selected map place's pager shows its description, live fork tips and matching dream proposals
-when available; an empty result omits those sections. A failed read warns explicitly, and a removed or unknown place
-does not hide the edges still on the map. Bare `/trail map` reads all proposals, including places without edges;
-`/trail map --outcome OUTCOME` reads proposals touching the places of matching edges. Failed proposal reads warn
-explicitly rather than appearing empty.
+children and ratings when available.
 
 `GET /v1/colonies/{c}/events?stream=ID&scope=trail-runs&scope=trail-run%3AID` is a signed SSE
 stream. The first scope covers run records and progress; the second filters to one run. A fresh open
