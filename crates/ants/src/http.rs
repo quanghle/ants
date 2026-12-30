@@ -451,10 +451,35 @@ mod tests {
         super::frame(frame).map(|value| value.map(|(event, _)| event))
     }
 
-    async fn request(socket: &mut TcpStream) {
+    fn header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+        headers.lines().find_map(|line| {
+            line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim())
+        })
+    }
+
+    async fn request(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> (String, Vec<u8>) {
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
             bytes.push(socket.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(bytes).unwrap();
+        let length = header(&headers, "content-length").map_or(0, |value| value.parse().unwrap());
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        (headers, body)
+    }
+
+    async fn close(socket: &mut TcpStream) {
+        if let Err(error) = socket.shutdown().await {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ),
+                "shutting down fake HTTP socket: {error}"
+            );
         }
     }
 
@@ -462,6 +487,28 @@ mod tests {
         socket.write_all(format!("{:x}\r\n", data.len()).as_bytes()).await?;
         socket.write_all(data).await?;
         socket.write_all(b"\r\n").await
+    }
+
+    #[tokio::test]
+    async fn fake_http_requests_drain_only_the_declared_body() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        tokio::join!(
+            async {
+                client.write_all(b"POST / HTTP/1.1\r\ncOnTeNt-LeNgTh: 6\r\n\r\n").await.unwrap();
+                client.write_all(b"\r\n").await.unwrap();
+                client.write_all(b"\r\nxy!").await.unwrap();
+                client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            },
+            async {
+                let (headers, body) = request(&mut server).await;
+                assert_eq!(header(&headers, "CONTENT-LENGTH"), Some("6"));
+                assert_eq!(body, b"\r\n\r\nxy");
+                assert_eq!(server.read_u8().await.unwrap(), b'!');
+                let (headers, body) = request(&mut server).await;
+                assert_eq!(header(&headers, "content-length"), None);
+                assert!(body.is_empty());
+            }
+        );
     }
 
     #[test]
@@ -685,17 +732,15 @@ mod tests {
         assert!(authority.starts_with('['));
         let fake = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
-            }
-            let request = String::from_utf8(request).unwrap();
+            let (request, body) = request(&mut socket).await;
             assert!(request.starts_with("GET /v1/version HTTP/1.1\r\n"));
             assert!(request.to_ascii_lowercase().contains(&format!("\r\nhost: {authority}\r\n")));
+            assert!(body.is_empty());
             let body = r#"{"release":"0.17.0","protocol":1,"min_protocol":1,"server":"ipv6"}"#;
             let response =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             socket.write_all(response.as_bytes()).await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&format!("http://{address}")).unwrap();
         assert_eq!(api.version().await.unwrap().server, "ipv6");
@@ -720,13 +765,10 @@ mod tests {
                 ),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
-                let request = String::from_utf8(request).unwrap();
+                let (request, request_body) = request(&mut socket).await;
                 assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
                 assert!(request.to_ascii_lowercase().contains("\r\nhost: "));
+                assert!(request_body.is_empty());
                 assert!(
                     request
                         .to_ascii_lowercase()
@@ -737,6 +779,7 @@ mod tests {
                     body.len()
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
+                close(&mut socket).await;
             }
         });
         let api = HttpApi::new(&server).unwrap();
@@ -757,10 +800,7 @@ mod tests {
         let server = format!("http://{}", listener.local_addr().unwrap());
         let fake = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
-            }
+            request(&mut socket).await;
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
                 .await
@@ -776,6 +816,7 @@ mod tests {
                 socket.write_all(b"\r\n").await.unwrap();
             }
             socket.write_all(b"0\r\n\r\n").await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let mut events = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.unwrap();
@@ -794,14 +835,12 @@ mod tests {
         let server = format!("http://{}", listener.local_addr().unwrap());
         let fake = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
-            }
+            request(&mut socket).await;
             let body = r#"{"type":"about:blank","status":403,"title":"not_yours","code":"not_yours"}"#;
             let response =
                 format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             socket.write_all(response.as_bytes()).await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let result = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap();
@@ -818,46 +857,34 @@ mod tests {
         let public = key.public_key();
         let fake = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(request).unwrap();
-            let original = headers.clone();
+            let (headers, body) = request(&mut socket).await;
             assert!(headers.starts_with("POST /prefix/v1/colonies/test/messages?scope=task%3Aa-1 HTTP/1.1\r\n"));
-            let header = |name: &str| {
-                original
-                    .lines()
-                    .find_map(|line| {
-                        line.split_once(": ")
-                            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                            .map(|(_, value)| value.to_owned())
-                    })
-                    .unwrap()
-            };
+            assert_eq!(header(&headers, "content-length"), Some("2"));
+            assert_eq!(body, b"{}");
+            let header = |name: &str| header(&headers, name).unwrap();
             let timestamp = header("x-ants-timestamp");
             let nonce = header("x-ants-nonce");
             let signature = header("x-ants-signature");
             let signing = ants_proto::api::signing_bytes(
                 "POST",
                 "/v1/colonies/test/messages?scope=task%3Aa-1",
-                b"{}",
-                &timestamp,
-                &nonce,
+                &body,
+                timestamp,
+                nonce,
             );
             let signature = data_encoding::BASE64URL_NOPAD.decode(signature.as_bytes()).unwrap();
             nkeys::KeyPair::from_public_key(&public).unwrap().verify(&signing, &signature).unwrap();
             assert!(header("authorization").starts_with("Ants-Device "));
             assert_eq!(header("idempotency-key"), "stable");
-            let body = b"{}";
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
-            assert_eq!(body, b"{}");
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&format!("{server}/prefix")).unwrap().with_device("jwt".into(), key);
         let request = HttpRequest::new("POST", "/v1/colonies/test/messages?scope=task%3Aa-1", b"{}".to_vec())
             .header("Idempotency-Key", "stable");
-        assert_eq!(api.call(request).await.unwrap().body, b"{}");
-        fake.await.unwrap();
+        let (answer, fake) = tokio::join!(api.call(request), fake);
+        fake.unwrap();
+        assert_eq!(answer.unwrap().body, b"{}");
     }
 
     #[tokio::test]
@@ -871,28 +898,16 @@ mod tests {
             let mut timestamps = Vec::new();
             for index in 0..2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
-                let request = String::from_utf8(request).unwrap();
-                let header = |name: &str| {
-                    request
-                        .lines()
-                        .find_map(|line| {
-                            line.split_once(": ")
-                                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                                .map(|(_, value)| value.to_owned())
-                        })
-                        .unwrap()
-                };
+                let (request, body) = request(&mut socket).await;
+                assert!(body.is_empty());
+                let header = |name: &str| header(&request, name).unwrap();
                 let timestamp = header("x-ants-timestamp");
                 let nonce = header("x-ants-nonce");
                 let signature = header("x-ants-signature");
-                let bytes = ants_proto::api::signing_bytes("GET", "/v1/colonies/test/session", b"", &timestamp, &nonce);
+                let bytes = ants_proto::api::signing_bytes("GET", "/v1/colonies/test/session", &body, timestamp, nonce);
                 let signature = data_encoding::BASE64URL_NOPAD.decode(signature.as_bytes()).unwrap();
                 nkeys::KeyPair::from_public_key(&public).unwrap().verify(&bytes, &signature).unwrap();
-                timestamps.push(chrono::DateTime::parse_from_rfc3339(&timestamp).unwrap().to_utc());
+                timestamps.push(chrono::DateTime::parse_from_rfc3339(timestamp).unwrap().to_utc());
                 if index == 0 {
                     let body = serde_json::json!({"type":"about:blank","status":401,"title":"clock_skew","code":"clock_skew","server_time":service_time});
                     let body = body.to_string();
@@ -907,6 +922,7 @@ mod tests {
                         .await
                         .unwrap();
                 }
+                close(&mut socket).await;
             }
             assert!(timestamps[1].signed_duration_since(timestamps[0]).num_seconds() >= 3599);
         });
@@ -938,15 +954,13 @@ mod tests {
         let fake = tokio::spawn(async move {
             for (status, reason, retry, body) in responses {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
+                request(&mut socket).await;
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nRetry-After: {retry}\r\nX-Upstream: edge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
+                close(&mut socket).await;
             }
         });
         let api = HttpApi::new(&server).unwrap();
@@ -993,6 +1007,7 @@ mod tests {
                     _ = ticks.tick() => if chunk(&mut socket, b"x").await.is_err() { break; },
                 }
             }
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let start = std::time::Instant::now();
@@ -1034,6 +1049,7 @@ mod tests {
                 .unwrap();
             chunk(&mut socket, b"gateway").await.unwrap();
             stopped.await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let start = std::time::Instant::now();
@@ -1071,6 +1087,7 @@ mod tests {
                     .unwrap();
                 chunk(&mut socket, b"partial").await.unwrap();
                 stopped.await.unwrap();
+                close(&mut socket).await;
             });
             let api = HttpApi::new(&server).unwrap();
             let start = std::time::Instant::now();
@@ -1111,6 +1128,7 @@ mod tests {
             request(&mut socket).await;
             ready.send(()).unwrap();
             stopped.await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let (received, error) = tokio::join!(received, async {
@@ -1141,6 +1159,7 @@ mod tests {
             request(&mut socket).await;
             ready.send(()).unwrap();
             stopped.await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let (received, error) = tokio::join!(received, async {
@@ -1170,6 +1189,7 @@ mod tests {
                 .unwrap();
             chunk(&mut socket, b"partial").await.unwrap();
             stopped.await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let answer =
@@ -1201,6 +1221,7 @@ mod tests {
                 .await
                 .unwrap();
             socket.write_all(&vec![b'x'; ERROR_BODY_LIMIT]).await.unwrap();
+            close(&mut socket).await;
         });
         let api = HttpApi::new(&server).unwrap();
         let error = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap();
@@ -1240,8 +1261,8 @@ mod tests {
                     }
                 } else {
                     chunk(&mut socket, b"partial").await.unwrap();
-                    socket.shutdown().await.unwrap();
                 }
+                close(&mut socket).await;
             }
         });
         let api = HttpApi::new(&server).unwrap();
@@ -1285,6 +1306,7 @@ mod tests {
                         break;
                     }
                 }
+                close(&mut socket).await;
             }
         });
         let api = HttpApi::new(&server).unwrap();
