@@ -49,10 +49,11 @@ The host is whoever runs the shared hub that colonies sign up on, with the servi
 2026-12-11, ants-7yv). ants still needs nothing hosted: a colony on a hub of its own works fully without the host
 ([Self-hosted colonies](#self-hosted-colonies)).
 
-- **The identity check** serves sign-up, pairing, accepting an invitation and recovery. The accounts service
-  checks identity independently of ordinary renewal (quang, 2026-12-11, ants-7yv). During an outage a person can
-  sign in with another linked provider or a passkey (quang, 2026-12-16, ants-f5w). Enterprise membership checks
-  are separate from sign-in (quang, 2026-12-20, ants-f5w).
+- **The identity check** serves sign-up, linking a provider or passkey, pairing, accepting an invitation, recovery
+  and irreversible actions ([Devices and terminals](#devices-and-terminals)). The accounts service checks identity
+  independently of ordinary renewal (quang, 2026-12-11, ants-7yv). During an outage a person can sign in with another
+  linked provider or a passkey (quang, 2026-12-16, ants-f5w). Enterprise membership checks are separate from sign-in
+  (quang, 2026-12-20, ants-f5w).
 - **The accounts service** keeps the persons, their handles and the providers linked to them, creates and deletes
   colonies, keeps team colonies' humans and their invitation links, handles recovery and the host's quotas, and
   publishes what services need to know ([What the host publishes](#what-the-host-publishes)) (quang, 2026-12-11,
@@ -114,7 +115,8 @@ The host is whoever runs the shared hub that colonies sign up on, with the servi
   handle, colony or team, but an owner already holding one keeps it, and repository names stay free of them (quang,
   2026-12-17, ants-ngx).
 - **Several providers and passkeys.** A person may link Google, Apple, GitHub and passkeys to the one person, and
-  unlink one while another remains (ants-7yv; quang, 2026-12-16, ants-f5w).
+  unlink one while another remains (ants-7yv; quang, 2026-12-16, ants-f5w). Linking one takes an identity check with
+  it, which binds it to the person (ants-292.1).
 
 ## Devices and terminals
 
@@ -126,6 +128,11 @@ The host is whoever runs the shared hub that colonies sign up on, with the servi
 - **The page may approve only non-admin devices.** Admin enrollment requires an explicit grant for that device
   and fresh authentication by the approver, even from an admin terminal
   ([colony.md](colony.md#admins-and-admin-orders)) (quang, 2026-12-20, ants-f5w).
+- **Irreversible actions take a fresh identity check.** Taking a colony's keys out, deleting a colony, deleting the
+  person and unlinking a provider each need an identity check completed within minutes of the action: a page left open
+  cannot do them on its own (quang, 2026-12-15, ants-292.1). Unlinking a passkey needs one too (ants-28d.1). Any
+  host-wide provider or passkey linked to the person serves for the check, so one provider's outage does not stop a
+  person who has another (ants-292.16).
 - **Renewals never ask the provider.** A device renews while its key is unrevoked and its person still belongs to the
   colony (quang, 2026-12-11, ants-7yv).
 - **Recovery is a new sign-in.** A person who lost every device signs in again with a linked provider or passkey,
@@ -140,6 +147,11 @@ The host is whoever runs the shared hub that colonies sign up on, with the servi
   human of the colony. No one is admitted by an email domain (quang, 2026-12-11, ants-7yv).
 - **Leaving.** An owner removes a human, or the human leaves: every device of that human in the colony is revoked at
   once, and the colony's membership record drops the person (ants-7yv).
+- **A team colony keeps an owner.** The sole owner of a team colony that has other humans can neither leave it nor ask
+  to be deleted until another owner is named (quang, 2026-12-15, ants-292.1). Of the humans who remain
+  in such a colony, the one in it longest becomes its owner when a host-wide sign-in provider reports the sole owner's
+  account deleted, as Apple does (quang, 2026-12-15, ants-292.1), or when the colony's enterprise removes the sole
+  owner (quang, 2026-12-29, ants-jas).
 - **Enterprises on a hub of its own** set a team colony up with `ants auth` and `ants signer`, as a self-hosted colony
   (quang, 2026-12-11, ants-7yv).
 
@@ -207,16 +219,20 @@ it. Today's colonies get no migration: moving one onto the host is a one-off for
   ([colony.md](colony.md#a-colony-on-a-hub)).
 - **Within the host's caps.** The host sets each colony's limits (storage, streams, consumers, connections), and
   `ants doctor` warns as the colony nears them ([colony.md](colony.md#a-colony-on-a-hub)).
-- **Sign-up is limited.** A person has one personal colony; how many team colonies a person may create, and how fast
-  sign-ups are taken, is the host's to set (ants-7yv).
+- **Sign-up is limited.** A person has at most one personal colony, made at sign-up (quang, 2026-12-15, ants-292.1);
+  how many team colonies a person may create, and how fast sign-ups are taken, is the host's to set (ants-7yv).
 - **Deleting a colony.** Its owner deletes it: the host revokes its members, removes its account from the hub and its
-  stored state, and publishes its deletion, which ends its account on the shared anthub (ants-7yv).
+  stored state, and publishes its deletion, which ends its account on the shared anthub (ants-7yv). A personal colony's
+  owner can delete it without deleting the person: the person and the handle stay, and no new personal colony is made
+  for the person, nor after its keys are taken out (quang, 2026-12-15, ants-292.1).
 - **Enterprise account deletion.** When the issuer configured for a team colony reports account deletion, the
   host treats the notice as loss of membership in that colony alone. The person's personal colony and membership
-  in other team colonies stay intact (quang, 2026-12-20, ants-f5w).
+  in other team colonies stay intact (quang, 2026-12-20, ants-f5w). A sole owner's place is taken as
+  [Team colonies](#team-colonies) says.
 - **Deleting a person.** When a person requests deletion or a host-wide sign-in provider reports account deletion,
   the host deletes the personal colony, removes the person from every team colony and publishes the deletion
-  (quang, 2026-12-11, ants-7yv).
+  (quang, 2026-12-11, ants-7yv). A team colony with other humans whose sole owner
+  the person is gets another owner first ([Team colonies](#team-colonies)).
 - **The host's view.** The host sees each colony's name, owner, size and use against its caps, never its messages or
   repositories (ants-7yv).
 
