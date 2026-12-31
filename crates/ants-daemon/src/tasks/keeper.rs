@@ -800,7 +800,7 @@ impl Keeper {
         let evidence = if let (Some(url), Some(head)) = (target.as_deref(), wait.on.as_deref()) {
             forge::wake_evidence(&self.stores.tasks, task, &children, url, head, moved).await?
         } else {
-            Vec::new()
+            forge::WakeEvidence::default()
         };
         for gap in &wait.gaps {
             match gap {
@@ -809,19 +809,16 @@ impl Keeper {
                 }
                 ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
                     if !moved {
-                        let prefix = format!("reviewer {reviewer}:");
-                        lines.push(
-                            evidence
-                                .iter()
-                                .find(|line| line.starts_with(&prefix))
-                                .cloned()
-                                .unwrap_or_else(|| format!("{prefix} {reason}")),
-                        );
+                        if let Some(line) = evidence.reviewer_line(reviewer) {
+                            lines.push(line.to_owned());
+                        } else if !evidence.fresh_at_head {
+                            lines.push(format!("reviewer {reviewer}: {reason}"));
+                        }
                     }
                 }
             }
         }
-        for line in evidence {
+        for line in evidence.lines {
             if !lines
                 .iter()
                 .any(|old| line.split_once(':').is_some_and(|(prefix, _)| old.starts_with(&format!("{prefix}:"))))

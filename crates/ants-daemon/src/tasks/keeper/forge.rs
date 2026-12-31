@@ -227,6 +227,36 @@ pub(super) async fn has_changes(tasks: &DirectKv, url: &str, head: &str) -> Resu
     }))
 }
 
+/// What the wake can say of a round: a fresh record at its head rules out absent requests.
+#[derive(Default)]
+pub(super) struct WakeEvidence {
+    pub(super) lines: Vec<String>,
+    pub(super) fresh_at_head: bool,
+    resolved: std::collections::BTreeMap<ForgeMember, ForgeMember>,
+}
+
+impl WakeEvidence {
+    pub(super) fn reviewer_line(&self, reviewer: &ForgeMember) -> Option<&str> {
+        let reviewer = self.resolved.get(reviewer).unwrap_or(reviewer);
+        let prefix = format!("reviewer {reviewer}:");
+        self.lines.iter().find(|line| line.starts_with(&prefix)).map(String::as_str)
+    }
+}
+
+fn wake_member(state: &state::State, member: &ForgeMember) -> ForgeMember {
+    ForgeMember::new(state.resolve_account(member.account()), member.member().clone())
+        .unwrap_or_else(|_| member.clone())
+}
+
+fn wake_gap<'a>(wait: &'a ants_proto::Wait, state: &state::State, member: &ForgeMember) -> Option<&'a str> {
+    wait.gaps.iter().find_map(|gap| match gap {
+        ants_proto::ReviewGap::Reviewer { reviewer, reason } if wake_member(state, reviewer) == *member => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    })
+}
+
 pub(super) async fn wake_evidence(
     tasks: &DirectKv,
     task: &Task,
@@ -234,11 +264,11 @@ pub(super) async fn wake_evidence(
     url: &str,
     head: &str,
     moved: bool,
-) -> Result<Vec<String>> {
-    let Some(wait) = task.wait.as_ref() else { return Ok(Vec::new()) };
+) -> Result<WakeEvidence> {
+    let Some(wait) = task.wait.as_ref() else { return Ok(WakeEvidence::default()) };
     let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
     if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
-        return Ok(Vec::new());
+        return Ok(WakeEvidence::default());
     }
     let mut state = state::State::default();
     state.refresh(&kv).await?;
@@ -251,30 +281,37 @@ pub(super) async fn wake_evidence(
     let Some(target) =
         canonical::linked_pull(url, &meta.base_url).filter(|t| t.origin.eq_ignore_ascii_case(&meta.base_url))
     else {
-        return Ok(Vec::new());
+        return Ok(WakeEvidence::default());
     };
     let pull = state.pull(&target.account, &target.repo, target.number);
     let Some(pull) = pull.filter(|p| p.source == source && p.head.eq_ignore_ascii_case(head)) else {
         return Ok(unknown_wake(wait, moved, url, "the forge record is missing, stale or at another head"));
     };
-    let mut lines = Vec::new();
+    let mut evidence = WakeEvidence {
+        fresh_at_head: true,
+        resolved: wait
+            .gaps
+            .iter()
+            .filter_map(|gap| match gap {
+                ants_proto::ReviewGap::Reviewer { reviewer, .. } => {
+                    Some((reviewer.clone(), wake_member(&state, reviewer)))
+                }
+                _ => None,
+            })
+            .collect(),
+        ..WakeEvidence::default()
+    };
     for review in &pull.reviews {
         if review.verdict != ForgeReviewVerdict::Changes {
             continue;
         }
-        let mut member = review.reviewer.clone();
-        if let Ok(resolved) = ForgeMember::new(state.resolve_account(member.account()), member.member().clone()) {
-            member = resolved;
-        }
+        let member = wake_member(&state, &review.reviewer);
         let prefix = format!("reviewer {member}:");
         if !ants_proto::ReviewOf::exact_head(&review.sha) {
-            if !wait
-                .gaps
-                .iter()
-                .any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member))
-            {
-                lines.push(format!("{prefix} blocking review evidence unknown (no full head)"));
-            }
+            let gap = (!moved).then(|| wake_gap(wait, &state, &member)).flatten();
+            evidence
+                .lines
+                .push(format!("{prefix} {}", gap.unwrap_or("blocking review evidence unknown (no full head)")));
             continue;
         }
         let child = children.iter().find(|child| {
@@ -302,29 +339,27 @@ pub(super) async fn wake_evidence(
             } else {
                 "asked for changes at this head: answer them and push a new head".to_owned()
             }
-        } else if let Some(ants_proto::ReviewGap::Reviewer { reason, .. }) = wait.gaps.iter().find(
-            |gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member && !moved),
-        ) {
-            reason.clone()
+        } else if let Some(reason) = (!moved).then(|| wake_gap(wait, &state, &member)).flatten() {
+            reason.to_owned()
         } else if let Some(child) = child {
             if board_approved { board_only.to_owned() } else { format!("asked: {} {}", child.id, child.state.as_str()) }
-        } else if !moved && wait.standing.contains(&member) {
+        } else if !moved && wait.standing.iter().any(|reviewer| wake_member(&state, reviewer) == member) {
             "asked; a verdict on the board alone does not clear the forge request".to_owned()
         } else {
             "not asked".to_owned()
         };
-        lines.push(format!("{prefix} {why}"));
+        evidence.lines.push(format!("{prefix} {why}"));
     }
-    lines.push(format!("forge record covers {}", meta.covered.to_rfc3339()));
-    Ok(lines)
+    evidence.lines.push(format!("forge record covers {}", meta.covered.to_rfc3339()));
+    Ok(evidence)
 }
 
-fn unknown_wake(wait: &ants_proto::Wait, moved: bool, url: &str, why: &str) -> Vec<String> {
+fn unknown_wake(wait: &ants_proto::Wait, moved: bool, url: &str, why: &str) -> WakeEvidence {
     let mut lines = vec![format!("blocking reviewers unknown at {url}: {why}")];
     if !moved {
         lines.extend(wait.standing.iter().map(|member| format!("reviewer {member}: blocking review evidence unknown")));
     }
-    lines
+    WakeEvidence { lines, ..WakeEvidence::default() }
 }
 
 /// Whether pull request `url` of `account`, which the forge's state lacks, is one the forge does not know, rather than

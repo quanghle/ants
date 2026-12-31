@@ -1025,7 +1025,9 @@ other reviews go ahead. A request made at the current head is the author's to an
 review at that new head. A push alone asks nobody; never create the re-review task by hand. The current-head request
 gets no re-review and is still named in the wait's wake. If a reviewer already reported as unaskable asks for changes
 at the current head during the wait, the wake asks the author to answer those changes instead of repeating the old
-gap; a request still at an older head keeps the gap and its remedy.
+gap; a request still at an older head keeps the gap and its remedy. A fresh forge record at the wait's head with no
+`changes` entry for an unaskable reviewer removes the old gap, whether the request was dismissed or superseded by an
+approval. Missing, stale or other-head evidence keeps it.
 An open re-review closes as no longer needed when its pull request is closed or landed, or its request is dismissed
 or answered at that head.
 On the colony forge, a verified missing first approval also requests missing aspects automatically, even while CI

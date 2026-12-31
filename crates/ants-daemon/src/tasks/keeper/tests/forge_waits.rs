@@ -471,6 +471,160 @@ async fn standing_wake_keeps_gaps_for_unaskable_reviewers_whose_requests_remain_
     standing_unaskable_wake(false).await;
 }
 
+async fn standing_unaskable_gap_wake(record: &str) {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("An unaskable reviewer's old gap").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    let old = [("foreign/dev-c", "changes", H1), ("foreign/dev-d", "changes", H1)];
+    probe_pull(&colony, &old, "open").await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    let wait = colony.task_now(&task).await.wait.unwrap();
+    let gap = |who: &str| {
+        wait.gaps
+            .iter()
+            .find_map(|gap| match gap {
+                ants_proto::ReviewGap::Reviewer { reviewer, reason } if reviewer.to_string() == who => {
+                    Some(format!("reviewer {who}: {reason}"))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let resolved = gap("foreign/dev-c");
+    let standing = gap("foreign/dev-d");
+    assert!(resolved.contains("foreign reviewer: ask foreign/dev-c"), "{resolved}");
+    assert_eq!(wait.gaps.len(), 2);
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    match record {
+        "approve" => probe_pull(&colony, &[("foreign/dev-c", "approve", H2), old[1]], "open").await,
+        "dismiss" => probe_pull(&colony, &[old[1]], "open").await,
+        "missing" => {
+            colony.js.get_key_value(FORGE_STATE_BUCKET).await.unwrap().purge("pull.quang.ants.443").await.unwrap();
+        }
+        "other head" => {
+            let mut pull = standing_pull(443, H1, &[("foreign/dev-c", H1), ("foreign/dev-d", H1)]);
+            pull["last_pusher"] = json!("quang/other");
+            put(&colony.js, "pull.quang.ants.443", &pull).await;
+        }
+        "stale source" => {
+            let mut pull = standing_pull(443, H2, &[("foreign/dev-c", H1), ("foreign/dev-d", H1)]);
+            pull["source"] = json!("s2");
+            put(&colony.js, "pull.quang.ants.443", &pull).await;
+        }
+        "unknown head" => probe_pull(&colony, &[("foreign/dev-c", "changes", "abc"), old[1]], "open").await,
+        _ => panic!("unexpected record {record}"),
+    }
+    let mut firing = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+    );
+    firing.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&firing).await.unwrap()));
+    let output = colony.fired(&task).await.1;
+    let lines = output.lines().collect::<Vec<_>>();
+    if matches!(record, "approve" | "dismiss") {
+        assert!(!lines.iter().any(|line| line.starts_with("reviewer foreign/dev-c:")), "{output}");
+        assert!(output.contains("forge record covers"), "{output}");
+    } else {
+        assert_eq!(lines.iter().filter(|line| **line == resolved.as_str()).count(), 1, "{output}");
+        if record == "unknown head" {
+            assert!(output.contains("forge record covers"), "{output}");
+        } else {
+            assert!(output.contains("blocking reviewers unknown"), "{output}");
+        }
+    }
+    assert_eq!(lines.iter().filter(|line| **line == standing.as_str()).count(), 1, "{output}");
+    assert!(output.ends_with("\ndone"), "{output}");
+    assert_eq!(colony.task_now(&task).await.wait.unwrap().gaps, wait.gaps);
+}
+
+#[tokio::test]
+async fn standing_wake_omits_an_unaskable_reviewer_who_approves_during_the_wait() {
+    standing_unaskable_gap_wake("approve").await;
+}
+
+#[tokio::test]
+async fn standing_wake_omits_an_unaskable_reviewer_whose_request_is_dismissed_during_the_wait() {
+    standing_unaskable_gap_wake("dismiss").await;
+}
+
+#[tokio::test]
+async fn standing_wake_keeps_unaskable_reviewer_gaps_when_the_forge_record_is_missing() {
+    standing_unaskable_gap_wake("missing").await;
+}
+
+#[tokio::test]
+async fn standing_wake_keeps_unaskable_reviewer_gaps_when_the_forge_record_is_at_another_head() {
+    standing_unaskable_gap_wake("other head").await;
+}
+
+#[tokio::test]
+async fn standing_wake_keeps_unaskable_reviewer_gaps_when_the_forge_record_is_from_a_stale_source() {
+    standing_unaskable_gap_wake("stale source").await;
+}
+
+#[tokio::test]
+async fn standing_wake_keeps_an_unaskable_reviewer_gap_when_its_head_is_unknown() {
+    standing_unaskable_gap_wake("unknown head").await;
+}
+
+#[tokio::test]
+async fn standing_wake_matches_an_unaskable_reviewer_gap_across_an_account_rename() {
+    for (name, verdict, sha) in [
+        ("foreign/dev-c", "changes", H1),
+        ("elsewhere/dev-c", "changes", H1),
+        ("foreign/dev-c", "changes", "abc"),
+        ("elsewhere/dev-c", "approve", H2),
+    ] {
+        let Some(server) = NatsServer::start() else { return };
+        let mut colony = Colony::start(&server).await;
+        policy(&colony.stores, &[("code", "dev-a")]).await;
+        let (task, fence) = colony.task("An unaskable reviewer renamed during the wait").await;
+        colony.link(&task, fence, &pull_url(443)).await;
+        announce(&colony.js, "s1", Utc::now()).await;
+        probe_pull(&colony, &[("foreign/dev-c", "changes", H1)], "open").await;
+        colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+        let wait = colony.task_now(&task).await.wait.unwrap();
+        let reason = wait
+            .gaps
+            .iter()
+            .find_map(|gap| match gap {
+                ants_proto::ReviewGap::Reviewer { reviewer, reason } if reviewer.to_string() == "foreign/dev-c" => {
+                    Some(reason.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(reason.contains("foreign reviewer: ask foreign/dev-c"), "{reason}");
+        colony.judging.abort();
+        let _ = (&mut colony.judging).await;
+        put(&colony.js, "rename.foreign", &json!({"source":"s1","old":"foreign","new":"elsewhere"})).await;
+        probe_pull(&colony, &[(name, verdict, sha)], "open").await;
+        let mut firing = change(
+            &ant("dev-b"),
+            &task,
+            TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+        );
+        firing.fence = Some(fence);
+        applied(Some(colony.keeper.answer(&firing).await.unwrap()));
+        let output = colony.fired(&task).await.1;
+        let lines = output.lines().filter(|line| line.starts_with("reviewer ")).collect::<Vec<_>>();
+        if verdict == "changes" {
+            assert_eq!(lines, [format!("reviewer elsewhere/dev-c: {reason}")], "{output}");
+        } else {
+            assert!(lines.is_empty(), "{output}");
+        }
+        assert!(!output.contains("not asked"), "{output}");
+        assert!(!output.contains("blocking review evidence unknown"), "{output}");
+        assert!(output.contains("forge record covers"), "{output}");
+    }
+}
+
 #[tokio::test]
 async fn standing_wake_reports_missing_forge_evidence_without_a_listed_reviewer() {
     let Some(server) = NatsServer::start() else { return };
