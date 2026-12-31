@@ -46,7 +46,7 @@ impl Inbox<'_> {
     /// Never a message carrying an escalation or an approval request, a webhook's, a trail step, nor the resume of a
     /// channel thread after an escalation ([`Inbox::always_answered`]).
     pub(super) fn replies_to_own(&self, incoming: &Incoming, read: Option<&Context>) -> bool {
-        if self.always_answered(incoming).is_some() {
+        if self.always_answered(incoming, false).is_some() {
             return false;
         }
         match (&incoming.post, read) {
@@ -62,20 +62,22 @@ impl Inbox<'_> {
 
     /// Why `incoming` is always answered, if it is: a human's message, or one an assistant sent for its human, a
     /// webhook's, one carrying an escalation or an approval request, a trail step (a re-ask among them, which replies
-    /// to the ant's own reply), and the resume of a channel thread after an escalation.
-    pub(super) fn always_answered(&self, incoming: &Incoming) -> Option<&'static str> {
+    /// to the ant's own reply), and the resume of a channel thread after an escalation. An explicit `complete` may
+    /// end the turn on the stuck ant's own escalation answer, without changing which replies normally get answered.
+    pub(super) fn always_answered(&self, incoming: &Incoming, completing: bool) -> Option<&'static str> {
         let envelope = &incoming.envelope;
         if envelope.on_behalf_of.is_some() || self.humans.sender_role(envelope).is_human() {
             Some("a human's message")
         } else if envelope.webhook {
             Some("a webhook's message")
-        } else if envelope.escalation.is_some() {
+        } else if envelope.escalation.is_some() && (!completing || escalation::carried_by(self.ant, envelope).is_some())
+        {
             Some("a message carrying an escalation")
         } else if envelope.approval.is_some() {
             Some("an approval request")
         } else if envelope.trail_step.is_some() {
             Some("a trail step")
-        } else if incoming.resume.is_some() {
+        } else if incoming.resume.is_some() && !completing {
             Some("the resume of a channel thread after an escalation")
         } else {
             None
@@ -220,7 +222,7 @@ impl Inbox<'_> {
             _ => {
                 // A reply on an escalation carries it, so its leader's answer is known as one; but not the stuck
                 // ant's own, so the leader's turn on it is a reply to its own message, sending nothing back.
-                let carried = envelope.escalation.as_deref().filter(|e| e.stuck != *self.ant).cloned();
+                let carried = escalation::carried_by(self.ant, envelope).cloned();
                 let mut reply = envelope.reply(self.ant.clone(), text, self.humans.sender_role(envelope))?;
                 match escalation::route(self.ant, envelope).map(|(_, route)| route) {
                     Some(Route::Notes) => {

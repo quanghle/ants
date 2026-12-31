@@ -838,10 +838,10 @@ impl Inbox<'_> {
     }
 
     /// Whether the session called `complete` in the turn on `incoming`, and why: never for a message always answered,
-    /// which the tool refuses, so one taken anyway is ignored.
+    /// which the tool refuses, so one taken anyway is ignored; the stuck ant may complete its own escalation's answer.
     fn completed(&self, incoming: &Incoming) -> Option<crate::mcp::Completed> {
         let completed = self.mcp?.take_completed(&incoming.envelope.thread_id)?;
-        if let Some(what) = self.always_answered(incoming) {
+        if let Some(what) = self.always_answered(incoming, true) {
             let thread = &incoming.envelope.thread_id;
             tracing::warn!(%thread, what, "ignoring complete on a message always answered; replying");
             return None;

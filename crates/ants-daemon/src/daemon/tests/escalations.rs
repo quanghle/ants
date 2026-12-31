@@ -657,6 +657,63 @@ async fn a_leader_s_answer_resumes_a_channel_thread_with(turn_budget: u32) {
 }
 
 #[tokio::test]
+async fn a_stuck_ant_can_complete_its_leader_s_answer_on_a_channel_thread_without_posting() {
+    use ants_proto::{NoReplyWhy, TimelineEntry};
+
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    let [lead, dev_b] = ants(["lead", "dev-b"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let [mut to_lead] = inboxes(&bus, std::array::from_ref(&lead)).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let home = bus._server.dir().join("complete-channel-escalation");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    bus.mcp = Some(Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap());
+    let (ops, mut posts) = bus.channel("ops", &["dev-a", "dev-b"]).await;
+    let root = ChannelPost::new(ops.clone(), ants_test_support::human(), "deploy friday?");
+    bus.post(&root).await;
+    let mut spent = root.reply(dev_b, "@dev-a agree?", &[], &Humans::default()).unwrap();
+    spent.turn_budget = 0;
+    bus.post(&spent).await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut to_lead).await;
+        let one = notice.escalation.as_deref().expect("the escalation").clone();
+        let mut answer = notice.reply(lead.clone(), "hold: go on", Role::Ant).unwrap().with_escalation(Some(one));
+        answer.turn_budget = 0;
+        let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        until("the leader's answer to run", || log.locked().prompted == 1).await;
+        let done = call_tool(
+            bus.mcp.as_ref().unwrap(),
+            &root.thread_id,
+            "complete",
+            serde_json::json!({"reason": "only confirms"}),
+        )
+        .await;
+        assert_ne!(done.is_error, Some(true), "{done:?}");
+        gate.add_permits(1);
+        let (message, entry) = no_reply_on(&bus, &root.thread_id).await;
+        assert_eq!(message, answer.id);
+        let TimelineEntry::NoReply { why, reason, text } = entry else { panic!("{entry:?}") };
+        assert_eq!((why, reason.as_deref()), (NoReplyWhy::Completed, Some("only confirms")));
+        assert!(text.starts_with("s1: hold: go on"), "{text}");
+        bus.until_acked(seq).await;
+        assert!(bus.ledger.pending(&root.thread_id).await.unwrap().unwrap().renewed_by.is_some());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+    let quiet = Duration::from_millis(200);
+    assert!(timeout(quiet, posts.next()).await.is_err(), "complete posts nothing to the channel");
+    assert!(timeout(quiet, to_lead.next()).await.is_err(), "nothing goes back to the leader");
+    assert!(timeout(quiet, to_human.next()).await.is_err(), "nothing escalates again");
+}
+
+#[tokio::test]
 async fn past_the_hop_limit_the_owner_gets_it_and_a_human_starts_the_chain_over() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     let [lead, boss, carol] = ants(["lead", "boss", "carol"]);
@@ -939,6 +996,64 @@ async fn an_answered_escalation_ends_without_a_turn_budget_escalation_to_the_hum
     assert!(timeout(quiet, to_carol.next()).await.is_err(), "nothing goes back to carol");
     assert!(timeout(quiet, to_lead.next()).await.is_err(), "nothing more goes to lead");
     assert!(timeout(quiet, to_human.next()).await.is_err(), "nothing went to the human");
+}
+
+#[tokio::test]
+async fn a_stuck_ant_can_complete_its_leader_s_answer_without_re_escalating() {
+    use ants_proto::{NoReplyWhy, TimelineEntry};
+
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    let [lead] = ants(["lead"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let [mut to_lead] = inboxes(&bus, std::array::from_ref(&lead)).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let home = bus._server.dir().join("complete-escalation");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    bus.mcp = Some(Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap());
+    let thread = ThreadId::generate();
+    bus.send_spent(&lead, &thread, "no turns", None).await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut to_lead).await;
+        let one = notice.escalation.as_deref().expect("the escalation").clone();
+        let mut answer =
+            notice.reply(lead.clone(), "hold: go on", Role::Ant).unwrap().with_escalation(Some(one.clone()));
+        answer.turn_budget = 0;
+        let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        until("the leader's answer to run", || log.locked().prompted == 1).await;
+        let mcp = bus.mcp.as_ref().unwrap();
+        let sent = call_tool(mcp, &thread, "send_message", serde_json::json!({"to": "lead", "text": "thanks"})).await;
+        assert_ne!(sent.is_error, Some(true), "{sent:?}");
+        let follow = next_envelope(&mut to_lead).await;
+        assert_eq!((&follow.to, &follow.thread_id, follow.in_reply_to), (&lead, &thread, None));
+        assert!(follow.escalation.is_none(), "the explicit follow-on cannot re-attach the escalation");
+        let done = call_tool(mcp, &thread, "complete", serde_json::json!({"reason": "only confirms"})).await;
+        assert_ne!(done.is_error, Some(true), "{done:?}");
+        gate.add_permits(1);
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, answer.id);
+        assert_eq!(
+            entry,
+            TimelineEntry::NoReply {
+                why: NoReplyWhy::Completed,
+                reason: Some("only confirms".to_owned()),
+                text: "s1: hold: go on".to_owned(),
+            }
+        );
+        bus.until_acked(seq).await;
+        assert!(bus.ledger.pending(&thread).await.unwrap().unwrap().renewed_by.is_some(), "the answer renewed it");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+    let quiet = Duration::from_millis(200);
+    assert!(timeout(quiet, to_lead.next()).await.is_err(), "nothing else goes back to the leader");
+    assert!(timeout(quiet, to_human.next()).await.is_err(), "nothing escalates again");
 }
 
 /// The leader passing the escalation on to the human answers the stuck ant all the same; the stuck ant's answer to

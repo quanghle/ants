@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use super::tools::{Tools, text};
 use super::{Hub, Mcp, TurnState, attach};
+use crate::escalation;
 use crate::sync::MutexExt as _;
 use crate::tasks::gate::AttemptGate;
 
@@ -232,7 +233,7 @@ fn always_answered(hub: &Hub, current: &Envelope) -> Option<&'static str> {
         Some("the message being handled is a human's, which is always answered; reply to it")
     } else if current.webhook {
         Some("the message being handled is a webhook's, whose answer goes to the thread's owner; reply to it")
-    } else if current.escalation.is_some() {
+    } else if escalation::carried_by(&hub.ant, current).is_some() {
         Some("the message being handled carries an escalation, which is always answered; answer it or escalate")
     } else if current.approval.is_some() {
         Some("the message being handled carries an approval request, which is always answered; answer it or escalate")
@@ -354,7 +355,8 @@ impl Tools {
     #[tool(description = "End this turn without replying, for a message needing no answer, such as an \
         acknowledgement or a reply that only confirms. The turn's final answer is then sent to nobody; it spends no \
         turn and wakes nobody, and the message gets a `check` reaction. `reason`, optional, says why. Refused for a \
-        human's, a webhook's, an escalation's or an approval request's message, which are always answered.")]
+        human's, a webhook's, an escalation's (unless it answers this ant's own) or an approval request's message, \
+        which are always answered.")]
     async fn complete(
         &self,
         Parameters(args): Parameters<Complete>,

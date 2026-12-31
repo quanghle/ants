@@ -72,7 +72,7 @@ mod step;
 mod text;
 mod time;
 
-pub use route::{Route, group, leader_answer, members_at, route};
+pub use route::{Route, carried_by, group, leader_answer, members_at, route};
 use step::{
     Fresh, Step, chain_of, next_step, passes_on, repeats, settled_question, supersede, superseded, waiting,
     waits_for_turns,

@@ -220,3 +220,69 @@ async fn an_assistant_passes_an_escalation_on_to_its_human() {
     assert_eq!(out.escalation.as_deref(), led.passed_on().as_ref());
     assert!(sent.try_recv().is_err(), "not up the assistant's own chain");
 }
+
+#[tokio::test]
+async fn the_stuck_ant_can_complete_its_leader_s_answer_and_send_without_carrying_the_escalation() {
+    let home = home("stuck-answer");
+    let (mcp, mut sent) = start_escalating(&home, &["lead"]).await;
+    let thread = ThreadId::generate();
+    let current = Envelope::on_thread(thread.clone(), user("lead"), user("dev-a"), "go on")
+        .with_owner(Some(ants_test_support::human()));
+    let start = ants_proto::Escalation::new(user("dev-a"), thread.clone(), EscalationReason::TurnBudget);
+    let ants_proto::Hop::Chain { escalation, .. } = start.up(&[user("lead")], 3) else { panic!("a chain") };
+    let current = current.with_escalation(Some(*escalation));
+    let client = {
+        let (url, token) = http_server(&mcp, &thread);
+        http_client(&url, &token).await
+    };
+    let _turn = mcp.begin(&current);
+
+    let (ok, text) = call(&client, "complete", serde_json::json!({"reason": "only confirms"})).await;
+    assert!(ok, "{text}");
+    assert_eq!(mcp.take_completed(&thread), Some(Completed { reason: Some("only confirms".to_owned()) }));
+
+    let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "lead", "text": "thanks"})).await;
+    assert!(ok, "{text}");
+    let out = sent.try_recv().unwrap();
+    assert_eq!((&out.to, &out.thread_id, out.in_reply_to), (&user("lead"), &thread, None));
+    assert!(out.escalation.is_none(), "the stuck ant's follow-on must not re-attach the escalation");
+    assert_eq!(out.turn_budget, current.turn_budget - 1);
+    assert!(sent.try_recv().is_err());
+
+    // A leader or member handling someone else's escalation still carries it on follow-ons to others.
+    let others = ants_proto::Escalation::new(user("dev-b"), thread.clone(), EscalationReason::TurnBudget);
+    let ants_proto::Hop::Chain { escalation, .. } = others.up(&[user("dev-a"), user("member")], 3) else {
+        panic!("a chain")
+    };
+    let theirs =
+        Envelope::on_thread(thread.clone(), user("dev-b"), user("dev-a"), "help").with_escalation(Some(*escalation));
+    drop(_turn);
+    let _turn = mcp.begin(&theirs);
+    let (ok, text) = call(&client, "complete", serde_json::json!({})).await;
+    assert!(!ok && text.contains("an escalation"), "{text}");
+    assert_eq!(mcp.take_completed(&thread), None);
+    let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "member", "text": "coordinate"})).await;
+    assert!(ok, "{text}");
+    assert_eq!(sent.try_recv().unwrap().escalation, theirs.escalation);
+
+    // An explicit other thread never carries an escalation from this one.
+    let (ok, text) =
+        call(&client, "send_message", serde_json::json!({"to": "member", "text": "elsewhere", "thread": "new"})).await;
+    assert!(ok, "{text}");
+    assert!(sent.try_recv().unwrap().escalation.is_none());
+
+    let others = ants_proto::Escalation::new(user("dev-b"), thread.clone(), EscalationReason::TurnBudget);
+    let ants_proto::Hop::Chain { escalation, .. } = others.up(&[user("lead"), user("dev-a")], 3) else {
+        panic!("a chain")
+    };
+    let member =
+        Envelope::on_thread(thread.clone(), user("dev-b"), user("dev-a"), "help").with_escalation(Some(*escalation));
+    drop(_turn);
+    let _turn = mcp.begin(&member);
+    let (ok, text) = call(&client, "complete", serde_json::json!({})).await;
+    assert!(!ok && text.contains("an escalation"), "{text}");
+    assert_eq!(mcp.take_completed(&thread), None);
+    let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "lead", "text": "coordinate"})).await;
+    assert!(ok, "{text}");
+    assert_eq!(sent.try_recv().unwrap().escalation, member.escalation);
+}

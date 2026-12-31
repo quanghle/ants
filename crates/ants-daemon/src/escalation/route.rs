@@ -19,13 +19,16 @@ pub enum Route {
     Sender,
 }
 
+/// The escalation `envelope` carries for another ant, which `ant` may carry on: never its own, so a reply or
+/// follow-on to its leader does not put the leader back in charge of the same escalation.
+pub fn carried_by<'a>(ant: &UserId, envelope: &'a Envelope) -> Option<&'a Escalation> {
+    envelope.escalation.as_deref().filter(|e| e.stuck != *ant)
+}
+
 /// The escalation `envelope` carries, when it is another ant's on the message's thread, which makes `ant` a
 /// member of its group. Not an approval request's: any member decides one, and it goes no higher.
 pub fn group<'a>(ant: &UserId, envelope: &'a Envelope) -> Option<&'a Escalation> {
-    envelope
-        .escalation
-        .as_deref()
-        .filter(|e| e.thread_id == envelope.thread_id && e.stuck != *ant && e.reason != EscalationReason::Approval)
+    carried_by(ant, envelope).filter(|e| e.thread_id == envelope.thread_id && e.reason != EscalationReason::Approval)
 }
 
 /// The escalation of `ant` that `envelope` answers, when it is its leader's answer to it: the escalation of `ant` on the

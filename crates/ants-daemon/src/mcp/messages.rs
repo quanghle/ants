@@ -176,8 +176,9 @@ impl Hub {
             Some("new") => envelope = envelope.spun_off(ThreadId::generate()),
             Some(other) => envelope = envelope.spun_off(other.parse().map_err(|e| format!("{e}"))?),
         }
-        // On the escalation's thread, a message carries it, so its leader's answer is known as one.
-        let escalation = current.escalation.as_deref().filter(|e| e.thread_id == envelope.thread_id).cloned();
+        // On another ant's escalation thread, carry it so its leader's answer is known as one, never our own.
+        let escalation =
+            escalation::carried_by(&self.ant, &current).filter(|e| e.thread_id == envelope.thread_id).cloned();
         if let Some(e) = escalation::group(&self.ant, &current)
             && e.thread_id == envelope.thread_id
             && envelope.to == e.stuck
