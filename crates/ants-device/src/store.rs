@@ -190,6 +190,8 @@ mod platform {
         use std::ffi::CString;
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
 
         use core_foundation::array::CFArrayRef;
         use security_framework_sys::base::{SecAccessRef, SecKeychainRef, errSecSuccess};
@@ -201,6 +203,19 @@ mod platform {
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
+        #[derive(Clone, Default)]
+        struct Progress(Arc<Mutex<&'static str>>);
+
+        impl Progress {
+            fn set(&self, phase: &'static str) {
+                *self.0.lock().unwrap() = phase;
+            }
+
+            fn get(&self) -> &'static str {
+                *self.0.lock().unwrap()
+            }
+        }
+
         unsafe extern "C" {
             static kSecAttrAccess: CFStringRef;
             fn SecAccessCreate(descriptor: CFStringRef, trusted: CFArrayRef, access: *mut SecAccessRef) -> OSStatus;
@@ -211,10 +226,14 @@ mod platform {
         struct Keychain {
             path: PathBuf,
             keychain: CFType,
+            progress: Progress,
         }
 
         impl Keychain {
-            fn new() -> Self {
+            fn new(progress: &Progress) -> Self {
+                let lock = INTERACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut interaction = Interaction::disable(&lock).unwrap();
+                progress.set("SecKeychainCreate");
                 let path = std::env::temp_dir().join(format!(
                     "ants-device-keychain-{}-{}.keychain-db",
                     std::process::id(),
@@ -236,6 +255,7 @@ mod platform {
                     )
                 };
                 assert_eq!(status, errSecSuccess, "isolated keychain create");
+                progress.set("SecKeychainUnlock");
                 // SAFETY: successful creation returned an owned keychain.
                 let keychain = unsafe { CFType::wrap_under_create_rule(keychain.cast()) };
                 // SAFETY: the password is live and the keychain is owned.
@@ -243,10 +263,17 @@ mod platform {
                     SecKeychainUnlock(keychain.as_CFTypeRef().cast_mut().cast(), length, password.as_ptr().cast(), 1)
                 };
                 assert_eq!(status, errSecSuccess, "isolated keychain unlock");
-                Self { path, keychain }
+                interaction.restore().unwrap();
+                Self { path, keychain, progress: progress.clone() }
             }
 
             fn add(&self, key: &str, trusted: bool) {
+                let lock = INTERACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut interaction = Interaction::disable(&lock).unwrap();
+                let mut allowed = 1;
+                // SAFETY: allowed is a live Boolean output.
+                assert_eq!(unsafe { SecKeychainGetUserInteractionAllowed(&mut allowed) }, errSecSuccess);
+                assert_eq!(allowed, 0, "fixture must not prompt while adding legacy items");
                 // SAFETY: these are immutable framework CFString constants.
                 let field = |value| unsafe { CFString::wrap_under_get_rule(value) };
                 let data = CFData::from_buffer(b"sentinel-seed");
@@ -258,12 +285,15 @@ mod platform {
                         (field(kSecAttrAccount), CFString::new(key).into_CFType()),
                         (field(kSecValueData), data.into_CFType()),
                         (field(kSecUseKeychain), self.keychain.clone()),
+                        // An empty trusted list would otherwise allow SecItemAdd to request consent.
+                        (field(kSecUseAuthenticationUI), field(kSecUseAuthenticationUIFail).into_CFType()),
                     ]
                 };
                 if !trusted {
                     let trusted = CFArray::<CFType>::from_CFTypes(&[]);
                     let descriptor = CFString::from_static_string("ants-device test");
                     let mut access: SecAccessRef = std::ptr::null_mut();
+                    self.progress.set("SecAccessCreate (empty trusted application list)");
                     // SAFETY: descriptor and trusted list are live; success returns an owned SecAccess reference.
                     let status = unsafe {
                         SecAccessCreate(descriptor.as_concrete_TypeRef(), trusted.as_concrete_TypeRef(), &mut access)
@@ -275,41 +305,78 @@ mod platform {
                     pairs.push(unsafe { (field(kSecAttrAccess), access) });
                 }
                 let query = CFDictionary::<CFString, CFType>::from_CFType_pairs(&pairs);
+                self.progress.set(if trusted { "SecItemAdd (trusted)" } else { "SecItemAdd (untrusted)" });
                 // SAFETY: query is live; no result is requested.
                 assert_eq!(unsafe { SecItemAdd(query.as_concrete_TypeRef(), std::ptr::null_mut()) }, errSecSuccess);
+                interaction.restore().unwrap();
             }
 
             fn lock(&self) {
+                let lock = INTERACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut interaction = Interaction::disable(&lock).unwrap();
+                self.progress.set("SecKeychainLock");
                 // SAFETY: the keychain is live and owned by this fixture.
                 assert_eq!(unsafe { SecKeychainLock(self.keychain.as_CFTypeRef().cast_mut().cast()) }, errSecSuccess);
+                interaction.restore().unwrap();
             }
         }
 
         impl Drop for Keychain {
             fn drop(&mut self) {
+                let lock = INTERACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut interaction = Interaction::disable(&lock);
+                self.progress.set("SecKeychainDelete");
                 // SAFETY: the keychain is still owned and live; deletion does not release its CF reference.
                 let status = unsafe { SecKeychainDelete(self.keychain.as_CFTypeRef().cast_mut().cast()) };
                 if status != errSecSuccess {
                     let _ = std::fs::remove_file(&self.path);
+                }
+                if let Ok(interaction) = &mut interaction {
+                    let _ = interaction.restore();
                 }
             }
         }
 
         #[test]
         fn no_interaction_lookup_reads_and_bounds_legacy_locked_and_untrusted_items() {
-            let keychain = Keychain::new();
+            let progress = Progress::default();
+            let worker_progress = progress.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                exercise_keychain(&worker_progress);
+                let _ = tx.send(());
+            });
+            let timeout = Duration::from_secs(30);
+            let start = Instant::now();
+            match rx.recv_timeout(timeout) {
+                Ok(()) => worker.join().unwrap(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("keychain test exceeded {timeout:?} at {} (elapsed {:?})", progress.get(), start.elapsed());
+                }
+            }
+        }
+
+        fn exercise_keychain(progress: &Progress) {
+            let keychain = Keychain::new(progress);
             let key = nkeys::KeyPair::new_user().public_key();
             let mut previous = 0;
+            progress.set("SecKeychainGetUserInteractionAllowed (initial)");
             // SAFETY: previous is a live Boolean output.
             assert_eq!(unsafe { SecKeychainGetUserInteractionAllowed(&mut previous) }, errSecSuccess);
+            progress.set("get_in (missing)");
             assert_eq!(get_in(&key, Some(&keychain.keychain)), Ok(None));
             keychain.add(&key, true);
+            progress.set("get_in (trusted)");
             assert_eq!(get_in(&key, Some(&keychain.keychain)), Ok(Some("sentinel-seed".to_owned())));
             let denied = nkeys::KeyPair::new_user().public_key();
             keychain.add(&denied, false);
+            progress.set("get_in (untrusted)");
             assert_eq!(get_in(&denied, Some(&keychain.keychain)), Err(Error::Denied));
             keychain.lock();
+            progress.set("get_in (locked)");
             assert_eq!(get_in(&key, Some(&keychain.keychain)), Err(Error::Locked));
+            progress.set("get_in (locked untrusted)");
             assert_eq!(get_in(&denied, Some(&keychain.keychain)), Err(Error::Locked));
             let mut after = 0;
             // SAFETY: after is a live Boolean output.
@@ -325,6 +392,7 @@ mod platform {
             let _restore = Restore(previous);
             // SAFETY: false is a valid Boolean for disabling optional UI.
             assert_eq!(unsafe { SecKeychainSetUserInteractionAllowed(0) }, errSecSuccess);
+            progress.set("get_in (already disabled)");
             assert_eq!(get_in(&key, Some(&keychain.keychain)), Err(Error::Locked));
             // SAFETY: after is a live Boolean output.
             assert_eq!(unsafe { SecKeychainGetUserInteractionAllowed(&mut after) }, errSecSuccess);

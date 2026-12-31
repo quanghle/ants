@@ -51,6 +51,7 @@ jobs:
           path: api/vectors/
 
   check:
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
