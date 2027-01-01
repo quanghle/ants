@@ -1030,6 +1030,8 @@ at the current head during the wait, the wake asks the author to answer those ch
 gap; a request still at an older head keeps the gap and its remedy. A fresh forge record at the wait's head with no
 `changes` entry for an unaskable reviewer removes the old gap, whether the request was dismissed or superseded by an
 approval. Missing, stale or other-head evidence keeps it.
+When the colony forge's announcement is missing or stale, a wake still reports unknown for its own pull requests;
+GitHub and Forgejo pull requests get the policy's reviews alone, with no forge notice in any of those cases.
 An open re-review closes as no longer needed when its pull request is closed or landed, or its request is dismissed
 or answered at that head.
 On the colony forge, a verified missing first approval also requests missing aspects automatically, even while CI

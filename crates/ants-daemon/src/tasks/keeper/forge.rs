@@ -280,6 +280,27 @@ fn wake_gap<'a>(wait: &'a ants_proto::Wait, state: &state::State, member: &Forge
     })
 }
 
+/// The active forge's pull for the wake, or why its evidence is unknown. Without an announcement only the colony
+/// forge's stored URL form identifies a pull that could supply evidence; with one, its origin decides before freshness.
+fn wake_target<'a>(
+    state: &'a state::State,
+    url: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<(&'a str, &'a state::Meta, ForgePullUrl)>, &'static str> {
+    let Some((source, meta)) = state.active() else {
+        return if ForgePullUrl::parse(url).is_some() { Err("the forge announcement is missing") } else { Ok(None) };
+    };
+    let Some(target) =
+        canonical::linked_pull(url, &meta.base_url).filter(|t| t.origin.eq_ignore_ascii_case(&meta.base_url))
+    else {
+        return Ok(None);
+    };
+    if now - meta.put_at >= state::FRESH {
+        return Err("the forge announcement is stale");
+    }
+    Ok(Some((source, meta, target)))
+}
+
 pub(super) async fn wake_evidence(
     tasks: &DirectKv,
     task: &Task,
@@ -290,21 +311,14 @@ pub(super) async fn wake_evidence(
 ) -> Result<WakeEvidence> {
     let Some(wait) = task.wait.as_ref() else { return Ok(WakeEvidence::default()) };
     let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
-    if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
-        return Ok(WakeEvidence::default());
-    }
     let mut state = state::State::default();
-    state.refresh(&kv).await?;
-    let Some((source, meta)) = state.active() else {
-        return Ok(unknown_wake(wait, moved, url, "the forge announcement is missing"));
-    };
-    if (Utc::now() - meta.put_at) > state::FRESH {
-        return Ok(unknown_wake(wait, moved, url, "the forge announcement is stale"));
+    if !matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+        state.refresh(&kv).await?;
     }
-    let Some(target) =
-        canonical::linked_pull(url, &meta.base_url).filter(|t| t.origin.eq_ignore_ascii_case(&meta.base_url))
-    else {
-        return Ok(WakeEvidence::default());
+    let (source, meta, target) = match wake_target(&state, url, Utc::now()) {
+        Ok(Some(target)) => target,
+        Ok(None) => return Ok(WakeEvidence::default()),
+        Err(why) => return Ok(unknown_wake(wait, moved, url, why)),
     };
     let pull = state.pull(&target.account, &target.repo, target.number);
     let Some(pull) = pull.filter(|p| p.source == source && p.head.eq_ignore_ascii_case(head)) else {

@@ -1,5 +1,6 @@
 //! The notices of the forge's events on a task's thread: which ones an armed wait of the task leaves out because it
-//! delivers them itself, and that a task not parked on the event's pull request gets every one.
+//! delivers them itself, and that a task not parked on the event's pull request gets every one; and which review-wake
+//! targets supply evidence of who blocks.
 
 use ants_proto::{Task, ThreadId, UserId};
 use serde_json::{Value, json};
@@ -57,6 +58,40 @@ fn announced(bus: Option<&str>) -> state::State {
         assert!(state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), now));
     }
     state
+}
+
+#[test]
+fn standing_wake_evidence_is_unknown_only_for_the_colony_forge() {
+    let now = "2026-12-10T09:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let mut state = state::State::default();
+    let own = format!("{BASE}/quang/ants#7");
+    let own_page = format!("{BASE}/quang/ants/pulls/7");
+    let elsewhere = "https://elsewhere.example/quang/ants#7";
+    let github = "https://github.com/acme/app/pull/7";
+    let forgejo = "https://forgejo.example/acme/app/pulls/7";
+    for url in [github, forgejo, own_page.as_str()] {
+        assert!(wake_target(&state, url, now).unwrap().is_none(), "{url}");
+    }
+    for url in [own.as_str(), elsewhere] {
+        assert_eq!(wake_target(&state, url, now).unwrap_err(), "the forge announcement is missing", "{url}");
+    }
+    let meta = json!({"base_url":BASE,"account":"quang","covered":now});
+    assert!(state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), now));
+    for age in [TimeDelta::zero(), state::FRESH - TimeDelta::nanoseconds(1), state::FRESH, state::FRESH * 2] {
+        for url in [github, forgejo, elsewhere] {
+            assert!(wake_target(&state, url, now + age).unwrap().is_none(), "{url} at {age}");
+        }
+        for url in [own.as_str(), own_page.as_str()] {
+            let target = wake_target(&state, url, now + age);
+            if age < state::FRESH {
+                let (source, meta, target) = target.unwrap().unwrap();
+                assert_eq!((source, meta.base_url.as_str()), ("s1", BASE));
+                assert_eq!(target, ForgePullUrl::parse(&own).unwrap());
+            } else {
+                assert_eq!(target.unwrap_err(), "the forge announcement is stale", "{url} at {age}");
+            }
+        }
+    }
 }
 
 fn notice(event: &Event, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Option<String> {

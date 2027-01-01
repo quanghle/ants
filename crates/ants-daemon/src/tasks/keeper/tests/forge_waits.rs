@@ -654,6 +654,62 @@ async fn standing_wake_reports_missing_forge_evidence_without_a_listed_reviewer(
 }
 
 #[tokio::test]
+async fn standing_wake_has_no_forge_notice_for_external_pulls_with_or_without_an_announcement() {
+    for url in ["https://github.com/acme/app/pull/7", "https://forgejo.example/acme/app/pulls/7"] {
+        for announced in [false, true] {
+            let Some(server) = NatsServer::start() else { return };
+            let colony = Colony::start(&server).await;
+            policy(&colony.stores, &[("code", "dev-a")]).await;
+            let (task, fence) = colony.task("A pull request off the colony forge").await;
+            colony.link(&task, fence, url).await;
+            if announced {
+                announce(&colony.js, "s1", Utc::now()).await;
+            }
+            colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+            let children = colony.stores.descendants(&task).await.unwrap();
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].review.as_ref().unwrap().pull_request.as_deref(), Some(url));
+            assert!(children[0].review.as_ref().unwrap().standing.is_none());
+            let mut wait = change(
+                &ant("dev-b"),
+                &task,
+                TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+            );
+            wait.fence = Some(fence);
+            applied(Some(colony.keeper.answer(&wait).await.unwrap()));
+            assert_eq!(colony.fired(&task).await.1, "done", "{url}, announced={announced}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn standing_wake_reports_the_colony_forge_announcement_missing_after_the_wait() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("The colony forge announcement goes missing").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    probe_pull(&colony, &[], "open").await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    colony.js.get_key_value(FORGE_STATE_BUCKET).await.unwrap().purge("meta.s1").await.unwrap();
+    let mut wait = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("done".into()), answered_by: None },
+    );
+    wait.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&wait).await.unwrap()));
+    let output = colony.fired(&task).await.1;
+    assert_eq!(
+        output,
+        format!("blocking reviewers unknown at {}: the forge announcement is missing\ndone", pull_url(443))
+    );
+}
+
+#[tokio::test]
 async fn standing_reviewer_late_evidence_is_asked_then_closed_on_dismissal() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;
