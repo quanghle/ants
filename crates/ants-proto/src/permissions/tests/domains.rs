@@ -111,7 +111,7 @@ fn every_domain_form_is_that_of_a_plain_right() {
 }
 
 /// async-nats recreates an ordered consumer after a reconnect or missed heartbeats by deleting the old one and creating
-/// the next under a name: credentials creating a bucket's ordered consumers may do both, or the watch stalls.
+/// the next under a name; KV history also looks it up after an idle heartbeat to tell whether all was delivered.
 #[test]
 fn ordered_consumers_of_a_bucket_can_be_recreated_under_a_name() {
     let (human, a, pa) = (crate::human(), p("dev-a"), p("pa"));
@@ -124,6 +124,7 @@ fn ordered_consumers_of_a_bucket_can_be_recreated_under_a_name() {
         ("channel manager", Permissions::for_channel_manager()),
         ("observer", Permissions::for_observer(&p("watch"))),
         ("reactions responder", Permissions::for_reactions_responder()),
+        ("task keeper", Permissions::for_task_keeper()),
         ("directory reader", Permissions::for_directory_reader("anthub").unwrap()),
     ] {
         let streams: Vec<&str> =
@@ -134,11 +135,18 @@ fn ordered_consumers_of_a_bucket_can_be_recreated_under_a_name() {
             let recreating = [
                 format!("$JS.API.CONSUMER.CREATE.KV_{stream}.KhJx2c_1.$KV.{stream}.>"),
                 format!("$JS.API.CONSUMER.CREATE.KV_{stream}.KhJx2c_2"),
+                format!("$JS.API.CONSUMER.INFO.KV_{stream}.KhJx2c_1"),
+                format!("$JS.API.CONSUMER.INFO.KV_{stream}.KhJx2c_2"),
                 format!("$JS.API.CONSUMER.DELETE.KV_{stream}.KhJx2c_1"),
             ];
             for s in recreating {
-                assert!(rights.publish.iter().any(|have| covers(have, &s)), "{kind} may not publish {s}");
+                assert!(rights.publishes(&s), "{kind} may not publish {s}");
             }
+            assert!(!rights.publishes(&format!("$JS.API.CONSUMER.INFO.KV_{stream}.KhJx2c_1.extra")));
         }
+    }
+    for rights in [Permissions::for_user(&a, Role::Ant), Permissions::for_user(&human, Role::Human)] {
+        assert!(!rights.publishes("$JS.API.CONSUMER.INFO.ANTS.KhJx2c_1"));
+        assert!(!rights.publishes("$JS.API.CONSUMER.INFO.KV_ants_sessions.KhJx2c_1"));
     }
 }

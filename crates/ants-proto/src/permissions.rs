@@ -58,15 +58,17 @@ fn flow_control_subject(domain: &str, stream: &str) -> String {
 }
 
 /// What the ordered consumers of `stream` need, behind listing and watching a KV bucket: creating one, first unnamed
-/// (`CONSUMER.CREATE.<stream>`); answering its flow control; and, when async-nats recreates it after a reconnect or
-/// missed heartbeats, deleting the old one by name and creating the next under a name, with its filter when it has
-/// one (`CONSUMER.CREATE.<stream>.<name>[.<filter>]`). The named form also lets the credentials create a durable
-/// consumer of `stream`, which each stream's `max_consumers` bounds.
-fn ordered_consumer_subjects(stream: &str) -> [String; 4] {
+/// (`CONSUMER.CREATE.<stream>`); answering its flow control; looking it up after an idle heartbeat when KV history or
+/// keys may have lost an entry before delivery; and, when async-nats recreates it after a reconnect or missed
+/// heartbeats, deleting the old one by name and creating the next under a name, with its filter when it has one
+/// (`CONSUMER.CREATE.<stream>.<name>[.<filter>]`). The named form also lets the credentials create a durable consumer
+/// of `stream`, which each stream's `max_consumers` bounds.
+fn ordered_consumer_subjects(stream: &str) -> [String; 5] {
     [
         format!("$JS.API.CONSUMER.CREATE.{stream}"),
         format!("$JS.API.CONSUMER.CREATE.{stream}.>"),
         format!("$JS.API.CONSUMER.DELETE.{stream}.*"),
+        format!("$JS.API.CONSUMER.INFO.{stream}.*"),
         flow_control_subject("*", stream),
     ]
 }
@@ -107,7 +109,7 @@ impl Permissions {
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a
 /// user JWT.
-pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(9);
+pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(10);
 
 /// A version of the permissions `ants auth` gives ([`PERMISSIONS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]

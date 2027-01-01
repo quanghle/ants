@@ -417,8 +417,14 @@ async fn messaging_reaction_batch_limit_is_the_same_over_tls_http2_and_http1() {
                 std::iter::repeat_with(Uuid::now_v7).take(count).map(|id| format!("message={id}")).collect::<Vec<_>>();
             let path = f.path(&format!("/reactions?{}", ids.join("&")));
             let mut request = signed("GET", &path, &c.jwt, &c.alice, b"");
-            // Device JWTs can be large; this is unsigned test metadata and must not change the request contract.
-            request.headers_mut().insert("x-test-padding", "x".repeat(14_000).parse().unwrap());
+            // Keep a large header list below the 32 KiB HTTP/2 limit as device JWTs and the batch URI grow.
+            let headers: usize =
+                request.headers().iter().map(|(name, value)| name.as_str().len() + value.len() + 32).sum();
+            let path_size = path.len() + 32 + 3 * 32 + "GET".len() + "https".len() + address.to_string().len();
+            let padding_header = "x-test-padding".len() + 32;
+            let padding = 28_000 - headers - path_size - padding_header;
+            assert!(padding >= 8_000, "the test still adds a large header: {padding}");
+            request.headers_mut().insert("x-test-padding", "x".repeat(padding).parse().unwrap());
             let tls = connector
                 .connect(
                     rustls::pki_types::ServerName::try_from("localhost").unwrap(),

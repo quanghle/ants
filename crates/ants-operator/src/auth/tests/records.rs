@@ -43,6 +43,48 @@ async fn ants_write_their_own_colony_entry_and_everyone_reads_the_colony() {
 }
 
 #[tokio::test]
+async fn the_colony_keys_consumer_info_is_readable_by_every_user_and_no_other_stream() {
+    use async_nats::jetstream::consumer::{DeliverPolicy, push};
+
+    let Some(server) = Server::start() else { return };
+    let (human, ant) = (ants_test_support::human(), p("dev-a"));
+    let (_, h_js) = server.connect(&human).await;
+    bus::ensure_colony(&h_js, ants_proto::COLONY_TTL).await.unwrap();
+    let entry = ants_test_support::colony_entry("dev-a", "m1");
+    let (_, a_js) = server.connect(&ant).await;
+    let a_kv = bus::ensure_colony(&a_js, ants_proto::COLONY_TTL).await.unwrap();
+    a_kv.put("dev-a", serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+
+    for user in [&human, &ant] {
+        let (client, js) = server.connect(user).await;
+        let kv = bus::ensure_colony(&js, ants_proto::COLONY_TTL).await.unwrap();
+        let stream = js.get_stream_no_info(subject::kv_stream(ants_proto::COLONY_BUCKET)).await.unwrap();
+        let deliver = client.new_inbox();
+        let _subscription = client.subscribe(deliver.clone()).await.unwrap();
+        let consumer = stream
+            .create_consumer(push::OrderedConfig {
+                deliver_subject: deliver,
+                filter_subject: subject::kv_all(ants_proto::COLONY_BUCKET),
+                headers_only: true,
+                deliver_policy: DeliverPolicy::LastPerSubject,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let name = &consumer.cached_info().name;
+        let info = timeout(WAIT, consumer.get_info()).await.expect("consumer info denied").unwrap();
+        assert_eq!(&info.name, name, "the ordered consumer's name is server-generated");
+        assert_eq!(info.config.filter_subject, subject::kv_all(ants_proto::COLONY_BUCKET));
+        assert!(matches!(
+            timeout(WAIT, stream.consumer_info("missing")).await.unwrap().unwrap_err().kind(),
+            async_nats::jetstream::context::ConsumerInfoErrorKind::NotFound
+        ));
+        let keys = kv.keys().await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(keys, ["dev-a"]);
+    }
+}
+
+#[tokio::test]
 async fn ants_warn_a_human_once_per_crossing_of_a_storage_limit() {
     use ants_daemon::monitoring::storage::{self, Settings, Watcher};
     let Some(server) = Server::start() else { return };

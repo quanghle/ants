@@ -58,7 +58,7 @@ mod tests {
         }
         let rights = Permissions::for_directory_reader("hub-2").unwrap();
         assert_eq!(rights.subscribe, ["_INBOX.dir.hub-2.>"]);
-        assert_eq!(rights.publish.len(), 34);
+        assert_eq!(rights.publish.len(), 37);
         for bucket in ["handles", "members", "colonies"] {
             let stream = format!("KV_ants_directory_{bucket}");
             assert!(rights.publishes(&format!("$JS.API.DIRECT.GET.{stream}")));
