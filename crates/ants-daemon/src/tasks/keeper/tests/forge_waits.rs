@@ -4518,6 +4518,138 @@ async fn standing_an_aspect_with_a_reviewer_is_not_reported_again() {
     assert!(again.is_null(), "reported again: {again}");
 }
 
+async fn standing_aspect_reaches_the_lead(reviewer: &str, last_pusher: &str, author: &str) {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a"), ("design", reviewer)]).await;
+    let (task, fence) = colony.task("An aspect nobody can review").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    let mut pull = standing_pull(443, H2, &[("quang/dev-c", H1)]);
+    pull["last_pusher"] = json!(last_pusher);
+    pull["author_member"] = json!(author);
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+
+    let aspect = |wait: &ants_proto::Wait| {
+        wait.gaps
+            .iter()
+            .find(|gap| matches!(gap, ants_proto::ReviewGap::Aspect { aspect, .. } if aspect == "design"))
+            .cloned()
+    };
+    let wait = colony.task_now(&task).await.wait.unwrap();
+    assert!(wait.is_armed());
+    assert_eq!(wait.standing.len(), 1);
+    let gap = aspect(&wait).expect("the author hears of the aspect");
+    assert!(
+        colony
+            .stores
+            .descendants(&task)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.review.as_ref().is_some_and(|r| r.aspect == "code"))
+    );
+
+    for _ in 0..2 {
+        colony.judged().await;
+        let record = colony.first_review(&task).await;
+        let stored = &record["unasked"];
+        assert_eq!(stored["gaps"], json!([gap]), "the lead must hear of the aspect: {record}");
+        assert_eq!(stored["head"], H2);
+        assert_eq!(stored["url"], pull_url(443));
+        colony.keeper.repair().await.unwrap();
+    }
+    colony.restart().await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await;
+    assert_eq!(record["unasked"]["gaps"], json!([gap]), "lost across restart: {record}");
+
+    policy(&colony.stores, &[("code", "dev-a"), ("design", if reviewer == "dev-d" { "dev-c" } else { "dev-d" })]).await;
+    colony.judged().await;
+    colony.keeper.repair().await.unwrap();
+    let record = colony.first_review(&task).await;
+    assert!(record["unasked"].is_null(), "eligible reviewer still reported: {record}");
+}
+
+#[tokio::test]
+async fn standing_author_aspect_reaches_the_lead() {
+    standing_aspect_reaches_the_lead("dev-d", "quang/other", "quang/dev-d").await;
+}
+
+#[tokio::test]
+async fn standing_last_pusher_aspect_reaches_the_lead() {
+    standing_aspect_reaches_the_lead("dev-d", "quang/dev-d", "quang/dev-b").await;
+}
+
+#[tokio::test]
+async fn standing_worker_aspect_reaches_the_lead() {
+    standing_aspect_reaches_the_lead("dev-b", "quang/other", "quang/dev-b").await;
+}
+
+#[tokio::test]
+async fn standing_aspect_keeps_its_report_when_forge_evidence_is_missing_or_stale() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-d")]).await;
+    let (task, fence) = colony.task("An aspect with missing provenance").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    let mut pull = standing_pull(443, H2, &[("quang/dev-c", H1)]);
+    pull["last_pusher"] = json!("quang/dev-d");
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    colony.judged().await;
+    let report = colony.first_review(&task).await["unasked"].clone();
+    assert!(report["gaps"].to_string().contains("design"), "{report}");
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+
+    for missing in ["author", "pusher"] {
+        let mut incomplete = pull.clone();
+        if missing == "author" {
+            incomplete.as_object_mut().unwrap().remove("author_member");
+        } else {
+            incomplete.as_object_mut().unwrap().remove("last_pusher");
+        }
+        put(&colony.js, "pull.quang.ants.443", &incomplete).await;
+        colony.restart().await;
+        colony.judged().await;
+        let record = colony.first_review(&task).await["unasked"].clone();
+        assert_eq!(record["gaps"], report["gaps"], "{missing}: {record}");
+        colony.judging.abort();
+        let _ = (&mut colony.judging).await;
+        put(&colony.js, "pull.quang.ants.443", &pull).await;
+    }
+
+    let mut stale = pull.clone();
+    stale["source"] = json!("s2");
+    put(&colony.js, "pull.quang.ants.443", &stale).await;
+    colony.restart().await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert_eq!(record["gaps"], report["gaps"], "stale source: {record}");
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    announce(&colony.js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    colony.restart().await;
+    colony.judged().await;
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert_eq!(record["gaps"], report["gaps"], "stale coverage: {record}");
+
+    announce(&colony.js, "s1", Utc::now()).await;
+    let kv = colony.js.get_key_value(FORGE_STATE_BUCKET).await.unwrap();
+    kv.purge("pull.quang.ants.443").await.unwrap();
+    colony.restart().await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert_eq!(record["gaps"], report["gaps"], "missing pull: {record}");
+}
+
 /// Dispatch comes on during the wait and the reviewer is asked; another one stays unasked.
 #[tokio::test]
 async fn standing_a_reviewer_asked_during_the_wait_leaves_the_report() {
@@ -4743,4 +4875,123 @@ async fn standing_reassigned_re_review_closes_with_its_members_verdict_on_a_land
     assert_eq!(child.assignee, Some(Assignee::Ant { ant: p("dev-a") }));
     assert!(child.reason.unwrap().contains(&format!("changes requested on {} at {H2}", pull_url(443))));
     assert_eq!((policy.state, policy.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)));
+}
+
+async fn standing_stale_coverage_with_an_eligible_reviewer(foreign: bool, boards_covered: bool) {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-d")]).await;
+    let (task, fence) = colony.task("Stale evidence and an eligible reviewer").await;
+    let url = if foreign { format!("{BASE}/other/ants#443") } else { pull_url(443) };
+    colony.link(&task, fence, &url).await;
+    let covered = Utc::now();
+    let boards = covered - chrono::TimeDelta::seconds(1);
+    announce_boards(&colony.js, "s1", covered, boards).await;
+    let mut pull = standing_pull(443, H2, &[("quang/dev-c", H1)]);
+    pull["last_pusher"] = json!("quang/dev-d");
+    let key = if foreign { "pull.other.ants.443" } else { "pull.quang.ants.443" };
+    let pull = if foreign { of_account(pull, "other") } else { pull };
+    put(&colony.js, key, &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    colony.judged().await;
+    let report = colony.first_review(&task).await["unasked"].clone();
+    assert!(report["gaps"].to_string().contains("design"), "no report: {report}");
+    let sample = serde_json::from_value::<chrono::DateTime<Utc>>(report["last_sample"].clone()).unwrap();
+    assert_eq!(sample, if foreign { boards } else { covered }, "{report}");
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+
+    let old = Utc::now() - chrono::TimeDelta::hours(1);
+    if boards_covered {
+        announce_boards(&colony.js, "s1", if foreign { Utc::now() } else { old }, old).await;
+    } else {
+        announce(&colony.js, "s1", Utc::now()).await;
+    }
+    policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-c")]).await;
+    colony.restart().await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert_eq!(record["gaps"], report["gaps"], "stale coverage cleared it: {record}");
+    assert!(record["last_sample"].is_null(), "stale coverage sampled: {record}");
+
+    announce_boards(&colony.js, "s1", Utc::now(), Utc::now()).await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert!(record.is_null(), "fresh coverage did not clear it: {record}");
+}
+
+#[tokio::test]
+async fn standing_stale_own_coverage_with_an_eligible_reviewer() {
+    standing_stale_coverage_with_an_eligible_reviewer(false, true).await;
+}
+
+#[tokio::test]
+async fn standing_stale_foreign_board_coverage_with_an_eligible_reviewer() {
+    standing_stale_coverage_with_an_eligible_reviewer(true, true).await;
+}
+
+#[tokio::test]
+async fn standing_missing_foreign_board_coverage_with_an_eligible_reviewer() {
+    standing_stale_coverage_with_an_eligible_reviewer(true, false).await;
+}
+
+async fn standing_stale_coverage_after_pull_change(foreign: bool, closed: bool) {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-d")]).await;
+    let (task, fence) = colony.task("Stale evidence and a moved pull").await;
+    let url = if foreign { format!("{BASE}/other/ants#443") } else { pull_url(443) };
+    colony.link(&task, fence, &url).await;
+    announce_boards(&colony.js, "s1", Utc::now(), Utc::now()).await;
+    let mut pull = standing_pull(443, H2, &[("quang/dev-c", H1)]);
+    pull["last_pusher"] = json!("quang/dev-d");
+    let key = if foreign { "pull.other.ants.443" } else { "pull.quang.ants.443" };
+    if foreign {
+        pull = of_account(pull, "other");
+    }
+    put(&colony.js, key, &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    colony.judged().await;
+    let report = colony.first_review(&task).await["unasked"].clone();
+    assert!(report["gaps"].to_string().contains("design"), "no report: {report}");
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+
+    let old = Utc::now() - chrono::TimeDelta::hours(1);
+    announce_boards(&colony.js, "s1", if foreign { Utc::now() } else { old }, old).await;
+    if closed {
+        pull["state"] = json!("closed");
+    } else {
+        pull["head"] = json!(H1);
+    }
+    put(&colony.js, key, &pull).await;
+    colony.restart().await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert_eq!(record["gaps"], report["gaps"], "stale coverage cleared it: {record}");
+
+    announce_boards(&colony.js, "s1", Utc::now(), Utc::now()).await;
+    colony.judged().await;
+    let record = colony.first_review(&task).await["unasked"].clone();
+    assert!(record.is_null(), "fresh coverage did not clear it: {record}");
+}
+
+#[tokio::test]
+async fn standing_stale_own_coverage_keeps_a_moved_head_report() {
+    standing_stale_coverage_after_pull_change(false, false).await;
+}
+
+#[tokio::test]
+async fn standing_stale_foreign_board_coverage_keeps_a_moved_head_report() {
+    standing_stale_coverage_after_pull_change(true, false).await;
+}
+
+#[tokio::test]
+async fn standing_stale_own_coverage_keeps_a_closed_report() {
+    standing_stale_coverage_after_pull_change(false, true).await;
+}
+
+#[tokio::test]
+async fn standing_stale_foreign_board_coverage_keeps_a_closed_report() {
+    standing_stale_coverage_after_pull_change(true, true).await;
 }

@@ -160,6 +160,20 @@ impl State {
         self.metas.iter().max_by_key(|(_, meta)| meta.put_at).map(|(source, meta)| (source.as_str(), meta))
     }
 
+    /// The effective coverage for `account` when the active announcement and that coverage are both fresh.
+    pub(super) fn fresh(&self, now: DateTime<Utc>, account: &str) -> Option<DateTime<Utc>> {
+        let (_, meta) = self.active()?;
+        if !(TimeDelta::zero()..FRESH).contains(&(now - meta.put_at)) {
+            return None;
+        }
+        let coverage = if self.resolve_account(account) == meta.account {
+            meta.covered
+        } else {
+            meta.covered.min(meta.boards_covered?)
+        };
+        (TimeDelta::zero()..FRESH).contains(&(now - coverage)).then_some(coverage)
+    }
+
     // Filter on read so announcement order and source switches cannot leave stale aliases active.
     pub fn resolve_account<'a>(&'a self, account: &'a str) -> &'a str {
         let Some((source, _)) = self.active() else { return account };
@@ -312,6 +326,39 @@ mod tests {
             "head": head, "state": "open", "blockers": [], "reviews": [],
         });
         serde_json::to_vec(&value).unwrap()
+    }
+
+    #[test]
+    fn fresh_coverage_uses_the_resolved_account_and_the_older_foreign_board_watermark() {
+        let now = Utc::now();
+        let mut state = State::default();
+        let announce = |state: &mut State, covered: DateTime<Utc>, boards: Option<DateTime<Utc>>| {
+            let meta = serde_json::json!({
+                "base_url": BASE, "covered": covered, "account": "quang", "boards_covered": boards,
+            });
+            state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), now);
+        };
+        let rename = serde_json::json!({"source":"s1","old":"alias","new":"quang"});
+        state.take("rename.alias", Some(&serde_json::to_vec(&rename).unwrap()), now);
+        let recent = now - TimeDelta::minutes(1);
+        let older = now - TimeDelta::minutes(2);
+        let stale = now - FRESH;
+        announce(&mut state, recent, Some(older));
+        assert_eq!(state.fresh(now, "quang"), Some(recent));
+        assert_eq!(state.fresh(now, "alias"), Some(recent));
+        assert_eq!(state.fresh(now, "other"), Some(older));
+        announce(&mut state, older, Some(recent));
+        assert_eq!(state.fresh(now, "other"), Some(older));
+        announce(&mut state, recent, None);
+        assert_eq!(state.fresh(now, "quang"), Some(recent));
+        assert_eq!(state.fresh(now, "other"), None);
+        announce(&mut state, recent, Some(stale));
+        assert_eq!(state.fresh(now, "quang"), Some(recent));
+        assert_eq!(state.fresh(now, "other"), None);
+        announce(&mut state, stale, Some(recent));
+        assert_eq!(state.fresh(now, "quang"), None);
+        assert_eq!(state.fresh(now, "other"), None);
+        assert_eq!(state.fresh(now - TimeDelta::seconds(1), "quang"), None);
     }
 
     #[test]

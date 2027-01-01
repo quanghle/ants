@@ -156,6 +156,13 @@ pub(super) async fn standing(
 /// The active source's pull for `url` and its account, with review identities resolved through renames. Read only
 /// the metas, renames and the pull's key; a bucket not yet created has no evidence.
 async fn linked_pull(tasks: &DirectKv, url: &str) -> Result<Option<(String, ants_proto::forge::ForgePull)>> {
+    Ok(linked_state(tasks, url).await?.map(|(_, account, _, pull)| (account, pull)))
+}
+
+async fn linked_state(
+    tasks: &DirectKv,
+    url: &str,
+) -> Result<Option<(state::State, String, String, ants_proto::forge::ForgePull)>> {
     let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
     if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
         return Ok(None);
@@ -186,7 +193,7 @@ async fn linked_pull(tasks: &DirectKv, url: &str) -> Result<Option<(String, ants
             review.reviewer = member;
         }
     }
-    Ok(Some((account, pull)))
+    Ok(Some((state, account, resolved, pull)))
 }
 
 pub(super) async fn verdicts_at(
@@ -225,6 +232,22 @@ pub(super) async fn has_changes(tasks: &DirectKv, url: &str, head: &str) -> Resu
             && pull.head.eq_ignore_ascii_case(head)
             && pull.reviews.iter().any(|r| r.verdict == ForgeReviewVerdict::Changes)
     }))
+}
+
+/// The review parties and changes on this exact, fresh open head. Missing provenance cannot clear an aspect.
+pub(super) async fn aspect_evidence(tasks: &DirectKv, url: &str, head: &str) -> Result<Option<(bool, ReviewHead)>> {
+    let Some((state, _, account, pull)) = linked_state(tasks, url).await? else { return Ok(None) };
+    if state.fresh(tasks.server_now().await?, &account).is_none() {
+        return Ok(None);
+    }
+    if pull.state != ants_proto::forge::ForgePullState::Open || !pull.head.eq_ignore_ascii_case(head) {
+        return Ok(None);
+    }
+    let Ok((author, last_pusher)) = state.review_parties(&pull, Some(head), ReviewRead::Request) else {
+        return Ok(None);
+    };
+    let changes = pull.reviews.iter().any(|review| review.verdict == ForgeReviewVerdict::Changes);
+    Ok(Some((changes, ReviewHead { head: pull.head, author, last_pusher })))
 }
 
 /// What the wake can say of a round: a fresh record at its head rules out absent requests.

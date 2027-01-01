@@ -1021,7 +1021,9 @@ conflict alone requires an eligible primary.
 At a new head, the colony forge also asks each reviewer whose earlier change request still blocks the merge, beside
 the policy's reviews; a reviewer the policy already picks gets one review. The author's wait counts these re-reviews
 and names any reviewer who cannot be asked, such as a retired or disabled reviewer or the head's last pusher. The
-other reviews go ahead. A request made at the current head is the author's to answer: push a new head, then wait on
+other reviews go ahead. A policy aspect with no eligible reviewer is also reported to the author and lead; it stays
+reported across forge passes and keeper restarts while the evidence is missing or stale, and clears when an eligible
+reviewer appears. A request made at the current head is the author's to answer: push a new head, then wait on
 review at that new head. A push alone asks nobody; never create the re-review task by hand. The current-head request
 gets no re-review and is still named in the wait's wake. If a reviewer already reported as unaskable asks for changes
 at the current head during the wait, the wake asks the author to answer those changes instead of repeating the old

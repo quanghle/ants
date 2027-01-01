@@ -109,17 +109,18 @@ fn unasked_sample(unasked: &mut Unasked, state: &State, now: DateTime<Utc>) {
     let Some((source, meta)) = state.active() else { return };
     let Some(target) = super::super::canonical::linked_pull(&unasked.url, &meta.base_url) else { return };
     let Some(pull) = state.pull(&target.account, &target.repo, target.number) else { return };
-    if pull.source != source
-        || !pull.head.eq_ignore_ascii_case(&unasked.head)
-        || (now - meta.put_at) >= super::super::state::FRESH
-        || (now - meta.covered) >= super::super::state::FRESH
-    {
+    let Some(coverage) = state.fresh(now, &target.account) else {
+        unasked.last_sample = None;
+        unasked.last_server = None;
+        return;
+    };
+    if pull.source != source || !pull.head.eq_ignore_ascii_case(&unasked.head) {
         unasked.last_sample = None;
         unasked.last_server = None;
         return;
     }
     if let (Some(last), Some(server)) = (unasked.last_sample, unasked.last_server)
-        && let (Some(covered), Some(wall)) = (elapsed(last, meta.covered), elapsed(server, now))
+        && let (Some(covered), Some(wall)) = (elapsed(last, coverage), elapsed(server, now))
     {
         if u128::from(covered) < super::super::state::FRESH.to_std().unwrap().as_nanos()
             && u128::from(wall) < super::super::state::FRESH.to_std().unwrap().as_nanos()
@@ -130,8 +131,8 @@ fn unasked_sample(unasked: &mut Unasked, state: &State, now: DateTime<Utc>) {
             unasked.last_server = None;
         }
     }
-    if unasked.last_sample != Some(meta.covered) {
-        unasked.last_sample = Some(meta.covered);
+    if unasked.last_sample != Some(coverage) {
+        unasked.last_sample = Some(coverage);
         unasked.last_server = Some(now);
     }
 }
@@ -325,7 +326,9 @@ pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view:
             } else {
                 let target =
                     state.active().and_then(|(_, meta)| super::super::canonical::linked_pull(&old.url, &meta.base_url));
+                let now = keeper.stores.server_now().await?;
                 if let Some(target) = target
+                    && state.fresh(now, &target.account).is_some()
                     && state.pull(&target.account, &target.repo, target.number).is_some_and(|p| {
                         !p.head.eq_ignore_ascii_case(&old.head) || p.state != ants_proto::forge::ForgePullState::Open
                     })
@@ -351,20 +354,22 @@ pub(in crate::tasks::keeper) async fn unasked_aspect(
     reason: &str,
 ) -> Result<Option<ants_proto::ReviewGap>> {
     let Some(board) = keeper.stores.board(&task.id.board()).await? else { return Ok(None) };
-    if !board.reviews.iter().any(|rule| rule.aspect == aspect)
-        || !super::super::has_changes(&keeper.stores.tasks, url, head).await?
-    {
+    let Some(index) = board.reviews.iter().position(|rule| rule.aspect == aspect) else { return Ok(None) };
+    let keep = || Some(ants_proto::ReviewGap::Aspect { aspect: aspect.to_owned(), reason: reason.to_owned() });
+    let Some((changes, forge)) = super::super::aspect_evidence(&keeper.stores.tasks, url, head).await? else {
+        return Ok(keep());
+    };
+    if !changes {
         return Ok(None);
     }
     let directory = keeper.directory().await?;
     let disabled = keeper.disabled_reviewers(view, &board, &directory, task).await?;
-    let Some(index) = board.reviews.iter().position(|rule| rule.aspect == aspect) else { return Ok(None) };
     let (round, obstacles) = reviews::Round::planned(
         &view.set,
         &board,
         task,
         Some(head.to_owned()),
-        None,
+        Some(&forge),
         Some(&[aspect.to_owned()]),
         &reviews::Reviewers::new(&directory, &disabled),
     );
