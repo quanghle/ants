@@ -1029,7 +1029,8 @@ gets no re-review and is still named in the wait's wake. If a reviewer already r
 at the current head during the wait, the wake asks the author to answer those changes instead of repeating the old
 gap; a request still at an older head keeps the gap and its remedy. A fresh forge record at the wait's head with no
 `changes` entry for an unaskable reviewer removes the old gap, whether the request was dismissed or superseded by an
-approval. Missing, stale or other-head evidence keeps it.
+approval. The record must belong to the active forge's origin (case-insensitive); missing, stale, other-origin or
+other-head evidence keeps the gap and reports unknown provenance.
 When the colony forge's announcement is missing or stale, a wake still reports unknown for its own pull requests;
 GitHub and Forgejo pull requests get the policy's reviews alone, with no forge notice in any of those cases.
 An open re-review closes as no longer needed when its pull request is closed or landed, or its request is dismissed

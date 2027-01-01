@@ -500,7 +500,24 @@ async fn standing_unaskable_gap_wake(record: &str) {
     colony.judging.abort();
     let _ = (&mut colony.judging).await;
     match record {
-        "approve" => probe_pull(&colony, &[("foreign/dev-c", "approve", H2), old[1]], "open").await,
+        "approve" | "same origin case" | "other origin" => {
+            let mut pull = standing_pull(443, H2, &[("foreign/dev-d", H1)]);
+            pull["last_pusher"] = json!("quang/other");
+            pull["reviews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"reviewer":"foreign/dev-c","verdict":"approve","sha":H2}));
+            let base = match record {
+                "same origin case" => "https://HUB.EXAMPLE",
+                "other origin" => "https://other.example",
+                _ => BASE,
+            };
+            if base != BASE {
+                pull["base_url"] = json!(base);
+                pull["url"] = json!(format!("{base}/quang/ants#443"));
+            }
+            put(&colony.js, "pull.quang.ants.443", &pull).await;
+        }
         "dismiss" => probe_pull(&colony, &[old[1]], "open").await,
         "missing" => {
             colony.js.get_key_value(FORGE_STATE_BUCKET).await.unwrap().purge("pull.quang.ants.443").await.unwrap();
@@ -527,7 +544,7 @@ async fn standing_unaskable_gap_wake(record: &str) {
     applied(Some(colony.keeper.answer(&firing).await.unwrap()));
     let output = colony.fired(&task).await.1;
     let lines = output.lines().collect::<Vec<_>>();
-    if matches!(record, "approve" | "dismiss") {
+    if matches!(record, "approve" | "dismiss" | "same origin case") {
         assert!(!lines.iter().any(|line| line.starts_with("reviewer foreign/dev-c:")), "{output}");
         assert!(output.contains("forge record covers"), "{output}");
     } else {
@@ -536,6 +553,9 @@ async fn standing_unaskable_gap_wake(record: &str) {
             assert!(output.contains("forge record covers"), "{output}");
         } else {
             assert!(output.contains("blocking reviewers unknown"), "{output}");
+            if record == "other origin" {
+                assert!(output.contains("the forge record is from another origin"), "{output}");
+            }
         }
     }
     assert_eq!(lines.iter().filter(|line| **line == standing.as_str()).count(), 1, "{output}");
@@ -566,6 +586,16 @@ async fn standing_wake_keeps_unaskable_reviewer_gaps_when_the_forge_record_is_at
 #[tokio::test]
 async fn standing_wake_keeps_unaskable_reviewer_gaps_when_the_forge_record_is_from_a_stale_source() {
     standing_unaskable_gap_wake("stale source").await;
+}
+
+#[tokio::test]
+async fn standing_wake_keeps_unaskable_reviewer_gaps_when_the_forge_record_is_from_another_origin() {
+    standing_unaskable_gap_wake("other origin").await;
+}
+
+#[tokio::test]
+async fn standing_wake_accepts_fresh_evidence_when_the_forge_record_origin_differs_only_in_case() {
+    standing_unaskable_gap_wake("same origin case").await;
 }
 
 #[tokio::test]

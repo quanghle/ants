@@ -324,6 +324,9 @@ pub(super) async fn wake_evidence(
     let Some(pull) = pull.filter(|p| p.source == source && p.head.eq_ignore_ascii_case(head)) else {
         return Ok(unknown_wake(wait, moved, url, "the forge record is missing, stale or at another head"));
     };
+    if !pull.base_url.eq_ignore_ascii_case(&meta.base_url) {
+        return Ok(unknown_wake(wait, moved, url, "the forge record is from another origin"));
+    }
     let mut evidence = WakeEvidence {
         fresh_at_head: true,
         resolved: wait
