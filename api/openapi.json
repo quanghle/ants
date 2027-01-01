@@ -28167,7 +28167,7 @@
   },
   "info": {
     "title": "ants API",
-    "version": "0.17.0",
+    "version": "0.18.0",
     "x-ants-min-protocol": 1,
     "x-ants-protocol": 1
   },

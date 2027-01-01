@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "ants"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-client",
  "ants-daemon",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "ants-client"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-proto",
  "chrono",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "ants-daemon"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "agent-client-protocol",
  "ants-client",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "ants-device"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-native",
  "ants-proto",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "ants-native"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-proto",
  "anyhow",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "ants-node"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "agent-client-protocol",
  "ants-daemon",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "ants-operator"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "agent-client-protocol",
  "ants-client",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "ants-process"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "rustix 1.1.6",
  "tokio",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "ants-proto"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "chrono",
  "crypto_secretbox",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "ants-release"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-test-support",
  "anyhow",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "ants-sense"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-proto",
  "ants-test-support",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "ants-server"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-client",
  "ants-daemon",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "ants-test-support"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-client",
  "ants-proto",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "ants-trail"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-process",
  "ants-proto",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "ants-tui"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ants-client",
  "ants-proto",
