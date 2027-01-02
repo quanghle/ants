@@ -146,8 +146,15 @@ async fn scale_frame(body: &mut hyper::body::Incoming) -> (Option<String>, Strin
     }
 }
 
-async fn scope(f: &Fixture, key: &KeyPair, jwt: &str, name: &str) -> (Duration, Option<Duration>) {
+async fn scope(
+    f: &Fixture,
+    key: &KeyPair,
+    jwt: &str,
+    name: &str,
+    opens: &mut tokio::time::Interval,
+) -> (Duration, Option<Duration>) {
     let query = format!("&scope={}", name.replace(':', "%3A"));
+    opens.tick().await;
     let start = Instant::now();
     let response =
         tokio::time::timeout(Duration::from_secs(160), sse(f, key, jwt, &query, Uuid::new_v4(), None)).await.unwrap();
@@ -189,8 +196,11 @@ async fn chat_sse_scale_200k() {
             .await
             .unwrap();
     eprintln!("scale cold GET Home: elapsed={:?} status={status} value={value}", start.elapsed());
+    // The owner gets one token per second; leave a margin and never catch up with a burst after a slow scope.
+    let mut opens = tokio::time::interval(Duration::from_millis(1100));
+    opens.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     for name in SCOPES {
-        let (headers, snapshot) = scope(&f, &key, &jwt, name).await;
+        let (headers, snapshot) = scope(&f, &key, &jwt, name, &mut opens).await;
         eprintln!("scale {name}: headers={headers:?} snapshot={snapshot:?}");
     }
     let query = SCOPES
@@ -198,6 +208,7 @@ async fn chat_sse_scale_200k() {
         .filter(|name| **name != "home:alice")
         .map(|name| format!("&scope={}", name.replace(':', "%3A")))
         .collect::<String>();
+    opens.tick().await;
     let start = Instant::now();
     let response = tokio::time::timeout(Duration::from_secs(160), sse(&f, &key, &jwt, &query, Uuid::new_v4(), None))
         .await
@@ -243,6 +254,7 @@ async fn chat_sse_scale_200k() {
     drop(body);
     let missed = ants_proto::Envelope::on_thread(thread, bob, alice, "scale missed");
     js.publish(missed.subject(), serde_json::to_vec(&missed).unwrap().into()).await.unwrap().await.unwrap();
+    opens.tick().await;
     let start = Instant::now();
     let query = "&scope=messages&scope=inbox%3Aalice";
     let response =
