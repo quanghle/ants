@@ -73,7 +73,16 @@ impl<H: Host> Chat<H> {
             return Ok(ControlFlow::Break(()));
         }
         if self.home.refresh(&self.model.data, Utc::now(), *dirty, Instant::now()) {
-            self.attention.update(self.home.waiting(), &mut std::io::stdout()).context("announcing waiting items")?;
+            let count = if self.model.data.home_remote && !self.model.data.home_fresh {
+                None
+            } else if self.model.data.home_remote {
+                Some(self.home.items.len())
+            } else {
+                Some(self.home.waiting().len())
+            };
+            self.attention
+                .update_count(self.home.waiting(), count, &mut std::io::stdout())
+                .context("announcing waiting items")?;
         }
         *dirty |= self.animate(started);
         *dirty |= self.spin(*drawn);
@@ -224,6 +233,11 @@ impl<H: Host> Chat<H> {
             Read::Value(HostEvent::Feed(event)) => self.model.take(*event, Utc::now()),
             Read::Value(HostEvent::Home(home, count)) => {
                 self.model.data.home_source = Some((*home, count));
+                self.model.data.home_fresh = true;
+                Vec::new()
+            }
+            Read::Value(HostEvent::HomeStale) => {
+                self.model.data.home_fresh = false;
                 Vec::new()
             }
             Read::Value(HostEvent::Read(read)) => {
@@ -448,6 +462,7 @@ async fn hand_over<T: Send + 'static>(
 mod tests {
     use super::*;
     use crate::host::{Opening, Outcome, scripted};
+    use ants_proto::ThreadId;
 
     fn chat() -> Chat<scripted::Host> {
         Chat {
@@ -464,6 +479,82 @@ mod tests {
             hyperlinks: false,
             switching: None,
         }
+    }
+
+    #[tokio::test]
+    async fn chat_home_is_loading_then_fresh_and_cached_after_reconnect() {
+        let mut chat = chat();
+        chat.model.data.home_remote = true;
+        let opening = chat.model.wanted().into_iter().find(|w| w.part == Part::Home).unwrap().opening;
+        chat.host.watch(&chat.model.wanted());
+        chat.host.updates.push_back(Update::Link(crate::Link::Connected));
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(home::loading(&chat.model.data));
+        assert!(home::waiting_unavailable(&chat.model.data));
+        let now = Utc::now();
+        let thread = ThreadId::generate();
+        let home = ants_proto::api::Home {
+            colony: "colony".into(),
+            human: "alice".into(),
+            epoch: 1,
+            revision: 1,
+            authorization_epoch: 1,
+            observed_at: now,
+            basis: ants_proto::api::AssistantBasis::Excluded,
+            count: Some(1),
+            items: vec![ants_proto::api::HomeItem {
+                why: ants_proto::api::HomeReason::Question,
+                thread: thread.to_string(),
+                at: now,
+                latest: now,
+                text: "cached question".into(),
+                who: None,
+                seq: None,
+                count: 1,
+                also: Vec::new(),
+            }],
+            evidence: ants_proto::api::HomeEvidence {
+                grant: ants_proto::api::Lookup::Absent {
+                    key: ants_proto::assistant_grant_key(&"alice".parse().unwrap()),
+                    revision: 0,
+                },
+                record: ants_proto::api::Lookup::NotQueried,
+                key_status: ants_proto::api::KeyStatus::NotQueried,
+                authorization_epoch: 1,
+            },
+        };
+        let mut refreshed = home.clone();
+        refreshed.revision = 2;
+        refreshed.count = Some(0);
+        refreshed.items.clear();
+        chat.host.updates.push_back(Update::Read {
+            part: Part::Home,
+            opening,
+            value: Read::Value(HostEvent::Home(Box::new(home), Some(1))),
+        });
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(!home::loading(&chat.model.data));
+        assert!(!home::waiting_unavailable(&chat.model.data));
+        assert_eq!(home::items(&chat.model.data, now)[0].thread, thread);
+        chat.host.updates.push_back(Update::Link(crate::Link::Down(Utc::now())));
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(home::waiting_unavailable(&chat.model.data));
+        assert!(chat.model.data.home_source.is_some());
+        assert_eq!(home::items(&chat.model.data, now)[0].thread, thread);
+        chat.host.updates.push_back(Update::Link(crate::Link::Connected));
+        assert!(matches!(chat.changed().await.unwrap().as_slice(), [Action::Refresh]));
+        assert!(home::waiting_unavailable(&chat.model.data));
+        assert!(!home::loading(&chat.model.data));
+        assert_eq!(home::items(&chat.model.data, now)[0].thread, thread);
+        chat.host.updates.push_back(Update::Read {
+            part: Part::Home,
+            opening,
+            value: Read::Value(HostEvent::Home(Box::new(refreshed), Some(0))),
+        });
+        assert!(chat.changed().await.unwrap().is_empty());
+        assert!(!home::waiting_unavailable(&chat.model.data));
+        assert_eq!(chat.model.data.home_source.as_ref().unwrap().0.revision, 2);
+        assert!(home::items(&chat.model.data, now).is_empty());
     }
 
     #[tokio::test]

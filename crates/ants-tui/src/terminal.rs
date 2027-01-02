@@ -194,7 +194,7 @@ pub struct Attention {
     notify: Notify,
     protocol: Protocol,
     seen: HashSet<String>,
-    count: Option<usize>,
+    count: Option<Option<usize>>,
 }
 
 impl Attention {
@@ -218,6 +218,10 @@ impl Attention {
     }
 
     pub fn update<S>(&mut self, items: &[Item<S>], out: &mut impl Write) -> io::Result<()> {
+        self.update_count(items, Some(items.len()), out)
+    }
+
+    pub fn update_count<S>(&mut self, items: &[Item<S>], count: Option<usize>, out: &mut impl Write) -> io::Result<()> {
         let mut added = 0;
         for item in items {
             let ids = if item.requests.is_empty() {
@@ -242,10 +246,11 @@ impl Attention {
                 }
             }
         }
-        if self.count != Some(items.len()) {
+        if self.count != Some(count) {
             // ST, not BEL, terminates titles so a title update never sounds an extra bell.
-            write!(out, "\x1b]0;ants ({})\x1b\\", items.len())?;
-            self.count = Some(items.len());
+            let title = count.map_or_else(|| "?".to_owned(), |count| count.to_string());
+            write!(out, "\x1b]0;ants ({title})\x1b\\")?;
+            self.count = Some(count);
         }
         out.flush()
     }
@@ -375,6 +380,22 @@ mod tests {
         items[0].requests.push(second);
         attention.update(&items, &mut out).unwrap();
         assert_eq!(out.iter().filter(|&&b| b == 7).count(), 2);
+    }
+
+    #[test]
+    fn an_unknown_title_keeps_cached_identities_without_an_extra_bell() {
+        let mut attention = Attention::new(Notify::Bell);
+        let mut out = Vec::new();
+        attention.update_count::<()>(&[], None, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("ants (?)"));
+        attention.focus(false);
+        let items = [item(&["one"])];
+        attention.update_count(&items, Some(1), &mut out).unwrap();
+        assert_eq!(out.iter().filter(|&&b| b == 7).count(), 1);
+        attention.update_count(&items, None, &mut out).unwrap();
+        attention.update_count(&items, Some(1), &mut out).unwrap();
+        assert_eq!(out.iter().filter(|&&b| b == 7).count(), 1);
+        assert_eq!(String::from_utf8_lossy(&out).matches("ants (?)").count(), 2);
     }
 
     #[test]

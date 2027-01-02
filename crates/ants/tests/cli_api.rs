@@ -4095,6 +4095,63 @@ async fn cli(port: u16, creds: &std::path::Path, args: &[&str]) -> std::process:
 }
 
 #[tokio::test]
+async fn cli_status_reports_503_and_timeout_without_stdout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let account = KeyPair::new_account();
+    let user = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-status-failure");
+    let path = dir.join("alice.creds");
+    creds(&path, &jwt(&account, &user, "alice", false), &user);
+    for (status, timeout) in [(503, false), (0, true), (200, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8_lossy(&headers).contains("/home/alice"));
+            if timeout {
+                let _ = stream.read_u8().await;
+            } else {
+                let (reason, content, body) = if status == 503 {
+                    (
+                        "Service Unavailable",
+                        "application/problem+json",
+                        r#"{"type":"about:blank","status":503,"title":"unavailable","code":"unavailable"}"#,
+                    )
+                } else {
+                    ("OK", "application/json", r#"{"colony":"colony","human":"alice","items":[]}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let output = cli(port, &path, &["status"]).await;
+        if status == 200 {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                json!({"colony":"colony","human":"alice","items":[]})
+            );
+            service.abort();
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let cause = if timeout { "no answer in time" } else { "HTTP 503: unavailable" };
+        assert!(stderr.contains(&format!("Error: Home is unavailable: {cause}")), "{stderr}");
+        service.abort();
+    }
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
 async fn cli_rejects_extra_team_and_channel_words_before_loading_credentials() {
     let dir = ants_test_support::scratch_dir("cli-team-channel-words");
     let missing = dir.join("missing.creds");

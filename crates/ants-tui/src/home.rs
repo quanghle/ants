@@ -63,11 +63,17 @@ impl Drawing {
 
 /// The full home list, including lately settled requests; a frame reuses its snapshot, keys and other reads do not.
 pub fn items(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
+    if data.home_remote && data.home_source.is_none() {
+        return Vec::new();
+    }
     data.home.get().map_or_else(|| source_items(data, now), |items| items.to_vec())
 }
 
 /// The home list but requests settled lately.
 pub fn waiting(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
+    if data.home_remote && data.home_source.is_none() {
+        return Vec::new();
+    }
     data.home.get().map_or_else(
         || source_items(data, now).into_iter().filter(|i| !i.settled()).collect(),
         |items| items.iter().filter(|i| !i.settled()).cloned().collect(),
@@ -75,7 +81,8 @@ pub fn waiting(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
 }
 
 fn source_items(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
-    let derived = ants_client::home::items(data, now);
+    let derived =
+        if data.home_remote && data.home_source.is_none() { Vec::new() } else { ants_client::home::items(data, now) };
     let Some((home, _)) = &data.home_source else { return derived };
     home.items
         .iter()
@@ -137,8 +144,14 @@ fn source_items(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
 
 /// The nav's count, without cloning the home items when a frame already holds them.
 pub fn waiting_count(data: &Data, now: DateTime<Utc>) -> usize {
+    if data.home_remote && !data.home_fresh {
+        return 0;
+    }
     if let Some((_, count)) = &data.home_source {
         return count.map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX));
+    }
+    if data.home_remote {
+        return 0;
     }
 
     data.home.get().map_or_else(|| waiting(data, now).len(), |items| items.iter().filter(|i| !i.settled()).count())
@@ -146,7 +159,12 @@ pub fn waiting_count(data: &Data, now: DateTime<Utc>) -> usize {
 
 /// The checked Home count is unavailable when its evidence cannot be verified.
 pub fn waiting_unavailable(data: &Data) -> bool {
-    data.home_source.as_ref().is_some_and(|(_, count)| count.is_none())
+    (data.home_remote && !data.home_fresh) || data.home_source.as_ref().is_some_and(|(_, count)| count.is_none())
+}
+
+/// The HTTP chat has not received a Home yet; an earlier Home remains shown but stale.
+pub fn loading(data: &Data) -> bool {
+    data.home_remote && !data.home_fresh && data.home_source.is_none()
 }
 
 /// The home snapshot shared by attention and a frame, refreshed on changed data and on time.
@@ -405,7 +423,9 @@ impl Page {
     pub fn draw(&self, frame: &mut Frame, area: Rect, model: &Model, now: DateTime<Utc>, focused: bool) {
         let (data, ui) = (&model.data, &model.ui);
         let all = items(data, now);
-        let block = style::block(format!(" Home ({}) ", all.len()), focused);
+        let title =
+            if data.home_remote && !data.home_fresh { " Home ".to_owned() } else { format!(" Home ({}) ", all.len()) };
+        let block = style::block(title, focused);
         let items = self.rows_of(data, all);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -413,16 +433,20 @@ impl Page {
         first.extend(data.credentials.line());
         first.extend(super::held::line(data));
         first.extend(super::board::home_line(data, now));
+        if data.home_remote && !data.home_fresh && data.home_source.is_some() {
+            first.push(Line::styled("not updated", Style::new().fg(style::WARNING)));
+        }
         let tall = u16::try_from(first.len() + 1).unwrap_or(u16::MAX);
         let [top, area] = Layout::vertical([Constraint::Length(tall), Constraint::Min(0)]).areas(inner);
         let mut first: Vec<Line> = first.into_iter().map(|l| style::clip(l, usize::from(top.width))).collect();
         first.push(Line::styled("─".repeat(usize::from(top.width)), style::dim()));
         frame.render_widget(Paragraph::new(first), top);
         if items.is_empty() {
-            let text = match data.live.stored_at {
-                None => vec![Line::raw(style::READING)],
-                Some(_) if data.live.order.is_empty() => what_to_type(),
-                Some(_) => vec![Line::raw("nothing waits on a human")],
+            let text = match (loading(data), data.live.stored_at) {
+                (true, _) => vec![Line::raw("Home is loading")],
+                (_, None) => vec![Line::raw(style::READING)],
+                (_, Some(_)) if data.live.order.is_empty() => what_to_type(),
+                (_, Some(_)) => vec![Line::raw("nothing waits on a human")],
             };
             frame.render_widget(Paragraph::new(text), area);
             return;
@@ -576,11 +600,9 @@ mod tests {
     use crate::thread::Parser;
     use crate::tools::{State, Update};
 
-    #[test]
-    fn checked_home_count_wins_even_when_items_are_drawn_and_unavailable_is_distinct() {
+    fn checked_home() -> ants_proto::api::Home {
         use ants_proto::api::{AssistantBasis, Home, HomeEvidence, KeyStatus, Lookup};
-        let mut m = model();
-        let home = Home {
+        Home {
             colony: "colony".into(),
             human: "alice".into(),
             epoch: 1,
@@ -596,13 +618,59 @@ mod tests {
                 key_status: KeyStatus::NotQueried,
                 authorization_epoch: 1,
             },
-        };
-        m.data.home_source = Some((home, Some(7)));
+        }
+    }
+
+    #[test]
+    fn checked_home_count_wins_even_when_items_are_drawn_and_unavailable_is_distinct() {
+        let mut m = model();
+        m.data.home_source = Some((checked_home(), Some(7)));
         m.data.home.with(&Vec::new().into(), || assert_eq!(waiting_count(&m.data, at(0)), 7));
         assert!(!waiting_unavailable(&m.data));
         m.data.home_source.as_mut().unwrap().1 = None;
         assert_eq!(waiting_count(&m.data, at(0)), 0);
         assert!(waiting_unavailable(&m.data));
+    }
+
+    #[test]
+    fn http_home_never_derives_partial_rows_and_keeps_cached_rows_stale() {
+        let mut m = model();
+        m.data.home_remote = true;
+        m.take(Event::Approval(Update::Pending(request("dev-a", "pending", vec![Verdict::AllowOnce]))), at(1));
+        assert!(items(&m.data, at(1)).is_empty());
+        assert!(waiting_unavailable(&m.data));
+        assert!(screen(&m, 140, 35, at(1)).contains("Home is loading"));
+        assert!(screen(&m, 140, 35, at(1)).contains("Home ?"));
+
+        let thread = ThreadId::generate();
+        let mut home = checked_home();
+        home.items.push(ants_proto::api::HomeItem {
+            why: ants_proto::api::HomeReason::Question,
+            thread: thread.to_string(),
+            at: at(1),
+            latest: at(1),
+            text: "cached question".into(),
+            who: None,
+            seq: None,
+            count: 1,
+            also: Vec::new(),
+        });
+        m.data.home_source = Some((home, Some(1)));
+        m.data.home_fresh = true;
+        assert!(!waiting_unavailable(&m.data));
+        assert_eq!(waiting_count(&m.data, at(1)), 1);
+        assert!(screen(&m, 140, 35, at(1)).contains("cached question"));
+
+        m.data.home_fresh = false;
+        assert!(waiting_unavailable(&m.data));
+        assert_eq!(items(&m.data, at(1)).len(), 1);
+        let shown = screen(&m, 140, 35, at(1));
+        assert!(shown.contains("not updated") && shown.contains("cached question"), "{shown}");
+        assert!(shown.contains("Home ?"), "{shown}");
+
+        m.data.home_remote = false;
+        m.data.home_source = None;
+        assert!(!items(&m.data, at(1)).is_empty(), "the legacy host still derives its Home");
     }
 
     #[test]

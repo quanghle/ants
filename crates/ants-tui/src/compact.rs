@@ -58,7 +58,14 @@ pub fn draw(frame: &mut Frame, model: &Model, now: DateTime<Utc>) {
     let mut spans = vec![Span::styled("ants ▸ ", Style::new().bold())];
     let counts = counts(&items);
     if counts.is_empty() {
-        spans.push(Span::styled("nothing waits", style::dim()));
+        let what = if home::loading(data) {
+            "Home is loading"
+        } else if home::waiting_unavailable(data) {
+            "Home ?"
+        } else {
+            "nothing waits"
+        };
+        spans.push(Span::styled(what, style::dim()));
     }
     for (i, (why, n)) in counts.into_iter().enumerate() {
         if i > 0 {
@@ -108,7 +115,15 @@ fn second_line(model: &Model, items: &[home::Item], now: DateTime<Utc>, width: u
     }
     let Some(top) = items.first() else {
         let keys = Span::styled(format!("   {KEYS}"), style::dim());
-        let what = if model.data.live.stored_at.is_some() { "nothing waits on a human" } else { style::READING };
+        let what = if home::loading(&model.data) {
+            "Home is loading"
+        } else if model.data.home_remote && !model.data.home_fresh {
+            "not updated"
+        } else if model.data.live.stored_at.is_none() {
+            style::READING
+        } else {
+            "nothing waits on a human"
+        };
         return Line::from(vec![Span::styled(format!("      {what}"), style::dim()), keys]);
     };
     let keys = Span::styled(format!("   {} · {KEYS}", top.why.keys()), style::dim());
@@ -122,12 +137,16 @@ fn second_line(model: &Model, items: &[home::Item], now: DateTime<Utc>, width: u
         text = format!("{text} · A always: {always}");
     }
     let text = crate::text::excerpt(&text, 120);
-    Line::from(vec![
-        Span::raw("      ▸ "),
+    let mut spans = vec![Span::raw("      ▸ ")];
+    if model.data.home_remote && !model.data.home_fresh {
+        spans.push(Span::styled("not updated · ", style::dim()));
+    }
+    spans.extend([
         Span::styled(format!("{} ", top.why.label()), Style::new().fg(top.why.color())),
         Span::raw(format!("{}: {text}", model.data.title(&top.thread))),
         keys,
-    ])
+    ]);
+    Line::from(spans)
 }
 
 impl Model {
@@ -171,6 +190,43 @@ mod tests {
 
     fn pane(m: &Model, now: DateTime<Utc>) -> String {
         crate::test_support::render::rendered(140, 2, |f| crate::frame::draw(f, m, now))
+    }
+
+    #[test]
+    fn an_empty_cached_home_shows_unknown_when_stale_and_nothing_waits_when_fresh() {
+        use ants_proto::api::{AssistantBasis, Home, HomeEvidence, KeyStatus, Lookup};
+
+        let mut m = model();
+        m.compact = true;
+        m.data.home_remote = true;
+        assert!(pane(&m, at(1)).starts_with("ants ▸ Home is loading"), "{}", pane(&m, at(1)));
+        m.data.home_source = Some((
+            Home {
+                colony: "colony".into(),
+                human: "alice".into(),
+                epoch: 1,
+                revision: 1,
+                authorization_epoch: 1,
+                observed_at: at(1),
+                basis: AssistantBasis::Excluded,
+                count: Some(0),
+                items: Vec::new(),
+                evidence: HomeEvidence {
+                    grant: Lookup::Absent { key: ants_proto::assistant_grant_key(&user("alice")), revision: 0 },
+                    record: Lookup::NotQueried,
+                    key_status: KeyStatus::NotQueried,
+                    authorization_epoch: 1,
+                },
+            },
+            Some(0),
+        ));
+        let stale = pane(&m, at(1));
+        assert!(stale.starts_with("ants ▸ Home ?"), "{stale}");
+        assert!(stale.contains("not updated"), "{stale}");
+        m.data.home_fresh = true;
+        let fresh = pane(&m, at(1));
+        assert!(fresh.starts_with("ants ▸ nothing waits"), "{fresh}");
+        assert!(!fresh.contains("not updated"), "{fresh}");
     }
 
     #[test]

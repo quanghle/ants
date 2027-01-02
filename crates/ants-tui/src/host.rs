@@ -106,6 +106,8 @@ pub enum Read {
 pub enum Event {
     Feed(Box<crate::live::Event>),
     Home(Box<ants_proto::api::Home>, Option<u64>),
+    /// The connection changed and a cached Home is stale until its next read.
+    HomeStale,
     History(ThreadId, anyhow::Result<Vec<Entry>>, Opening),
     Read(crate::reads::Read),
     Finished(crate::exec::Finished),
@@ -118,6 +120,7 @@ impl std::fmt::Debug for Event {
         match self {
             Self::Feed(event) => f.debug_tuple("Feed").field(event).finish(),
             Self::Home(home, count) => f.debug_tuple("Home").field(home).field(count).finish(),
+            Self::HomeStale => f.write_str("HomeStale"),
             Self::History(thread, read, opening) => {
                 f.debug_tuple("History").field(thread).field(read).field(opening).finish()
             }

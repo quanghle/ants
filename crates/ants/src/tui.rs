@@ -54,6 +54,7 @@ pub(crate) async fn run(
         let kept = state.as_ref().map_or_else(|| Ok(catchup::ChatState::default()), |path| catchup::load(path))?;
         let mut model = Model::new(live::State::new(device.human.clone(), since), api.url().to_owned());
         model.data.credentials.holder = Some(ants_tui::credentials::Holder::Remote);
+        model.data.home_remote = true;
         model.compact = compact;
         if let Some(notice) = notice.take() {
             model.notify(notice, ants_tui::model::Level::Error, Utc::now());

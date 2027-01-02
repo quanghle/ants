@@ -95,6 +95,10 @@ pub struct Data {
     pub home: home::Drawing,
     /// The host's independently checked Home, when it supplies one rather than deriving it here.
     pub home_source: Option<(ants_proto::api::Home, Option<u64>)>,
+    /// The HTTP chat uses only checked Home; the legacy bus chat can derive it from partial data.
+    pub home_remote: bool,
+    /// Whether Home has arrived on the current connection, or through a GET started after the last disconnect.
+    pub home_fresh: bool,
     /// The server, as the header names it.
     pub server: String,
     /// The colonies of the config file, and the one connected to.
@@ -382,6 +386,8 @@ impl Model {
             live,
             home: home::Drawing::default(),
             home_source: None,
+            home_remote: false,
+            home_fresh: false,
             server,
             colonies: super::colonies::Colonies::default(),
             forge: None,

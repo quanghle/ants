@@ -23,6 +23,7 @@ impl Model {
             crate::Link::Connected if matches!(self.data.live.link, crate::Link::Unreached(_)) => self.reached(now),
             crate::Link::Connected => self.link(true, now),
             crate::Link::Down(since) => {
+                self.data.home_fresh = false;
                 let old = match self.data.live.link {
                     crate::Link::Unreached(old) | crate::Link::Down(old) => old,
                     crate::Link::Connected => since,
@@ -31,6 +32,7 @@ impl Model {
                 None
             }
             crate::Link::Unreached(since) => {
+                self.data.home_fresh = false;
                 if self.data.live.link == crate::Link::Connected {
                     self.data.live.link = crate::Link::Unreached(since);
                 }

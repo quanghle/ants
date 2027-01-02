@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ants_client::api::{Api, ApiError, Event as ApiEvent, Events};
@@ -104,6 +106,7 @@ pub(super) struct HttpHost {
     revoked: HashSet<Part>,
     snapshot_sets: HashMap<(String, EntityKind), HashSet<String>>,
     resynced: HashSet<String>,
+    home_generation: Arc<AtomicU64>,
 }
 
 impl HttpHost {
@@ -175,6 +178,7 @@ impl HttpHost {
             backoff: RETRY,
             snapshot_sets: HashMap::new(),
             resynced: HashSet::new(),
+            home_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -395,6 +399,8 @@ impl HttpHost {
 
     fn spawn(&mut self, part: Part, opening: Opening, tail: String) {
         let (api, base, device) = (self.api.clone(), self.base.clone(), self.device.clone());
+        let generation =
+            (part == Part::Home).then(|| (self.home_generation.clone(), self.home_generation.load(Ordering::Acquire)));
         self.jobs.push(Box::pin(async move {
             let result = async {
                 let mut value =
@@ -422,6 +428,9 @@ impl HttpHost {
                 Ok::<_, anyhow::Error>(value)
             }
             .await;
+            if generation.is_some_and(|(current, started)| current.load(Ordering::Acquire) != started) {
+                return Update::Unanswered { part, opening };
+            }
             match result {
                 Ok(value) => match part {
                     Part::Thread(thread) => history(part_for_thread(&thread), opening, value),
@@ -452,11 +461,14 @@ impl HttpHost {
                                 value: Read::Value(HostEvent::Home(Box::new(home), None)),
                             },
                         },
-                        Err(e) => failed(Part::Home, opening, e),
+                        Err(_) => Update::Unanswered { part: Part::Home, opening },
                     },
                     _ => Update::Unanswered { part, opening },
                 },
                 Err(e) => {
+                    if part == Part::Home {
+                        return Update::Unanswered { part, opening };
+                    }
                     if e.downcast_ref::<ApiError>()
                         .is_some_and(|e| e.http_answer().is_some_and(|a| a.status == 403 || a.status == 404))
                     {
@@ -1435,6 +1447,7 @@ impl HttpHost {
     }
 
     fn disconnected_after(&mut self, error: Option<&ApiError>) {
+        self.home_generation.fetch_add(1, Ordering::AcqRel);
         self.events = None;
         self.connecting = None;
         self.event = None;
@@ -1672,6 +1685,15 @@ impl Host for HttpHost {
             }
         };
         if next != self.scopes {
+            if self.connected {
+                self.home_generation.fetch_add(1, Ordering::AcqRel);
+                self.read(Part::Home, HostEvent::HomeStale);
+                if let Some(opening) = self.opening.get(&Part::Home).copied()
+                    && wanted.iter().any(|item| item.part == Part::Home && item.opening == opening)
+                {
+                    self.spawn(Part::Home, opening, format!("home/{}", self.human));
+                }
+            }
             self.scopes = next;
             self.events = None;
             self.connecting = None;

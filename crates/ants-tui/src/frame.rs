@@ -20,7 +20,7 @@ const NAV_WIDTH: u16 = 24;
 pub const QUIT_AGAIN: &str = "Ctrl-C again to quit";
 
 pub fn draw(frame: &mut Frame, model: &Model, now: DateTime<Utc>) {
-    draw_home(frame, model, now, &ants_client::home::items(&model.data, now).into());
+    draw_home(frame, model, now, &home::items(&model.data, now).into());
 }
 
 pub fn draw_home(frame: &mut Frame, model: &Model, now: DateTime<Utc>, items: &home::Snapshot) {

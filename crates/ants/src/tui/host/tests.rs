@@ -179,6 +179,204 @@ fn row(seq: u64, envelope: &ants_proto::Envelope) -> serde_json::Value {
     value
 }
 
+fn home() -> serde_json::Value {
+    serde_json::json!({
+        "colony":"colony","human":"alice","epoch":1,"revision":1,"authorization_epoch":1,
+        "observed_at":"2026-12-01T00:00:00Z","basis":{"kind":"excluded"},"count":0,"items":[],
+        "evidence":{"grant":{"kind":"absent","key":ants_proto::assistant_grant_key(&"alice".parse().unwrap()),"revision":0},"record":{"kind":"not_queried"},"key_status":{"kind":"not_queried"},"authorization_epoch":1}
+    })
+}
+
+struct QueuedEvents(VecDeque<ApiEvent>);
+
+impl Events for QueuedEvents {
+    fn next(&mut self, _: Option<Duration>) -> ants_client::api::Pending<'_, Result<ApiEvent, ApiError>> {
+        Box::pin(std::future::ready(self.0.pop_front().ok_or(ApiError::TimedOut)))
+    }
+}
+
+#[tokio::test]
+async fn home_snapshot_waits_independently_of_other_scopes() {
+    let mut host =
+        HttpHost::new(HttpApi::new("http://127.0.0.1:1").unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Feed, Opening(1)), Wanted::new(Part::Home, Opening(2))]);
+    host.jobs.clear();
+    let snapshot = |scope: &str, entities| {
+        Event::Snapshot(ants_proto::api::Snapshot {
+            scope: Scope::new(scope).unwrap(),
+            part: 0,
+            last: true,
+            watermark: 1,
+            entities,
+            history: None,
+        })
+    };
+    let home = snapshot(
+        "home:alice",
+        vec![ants_proto::api::Entity { kind: EntityKind::Home, key: "alice".into(), rev: 1, body: Some(home()) }],
+    );
+    host.connected(Box::new(QueuedEvents(VecDeque::from([
+        ApiEvent::Api(snapshot("messages", Vec::new())),
+        ApiEvent::Api(snapshot("home:alice", Vec::new())),
+        ApiEvent::Api(home),
+    ]))));
+    host.approval_jobs.clear();
+    assert!(matches!(host.next().await, Update::Link(ants_tui::Link::Connected)));
+    assert!(matches!(host.next().await, Update::Messages { part: Part::Feed, .. }));
+    assert!(host.ready.is_empty());
+    assert!(host.event(snapshot("home:alice", Vec::new())).is_none());
+    assert!(host.ready.is_empty());
+    assert!(matches!(
+        host.next().await,
+        Update::Read { part: Part::Home, value: Read::Value(HostEvent::Home(_, Some(0))), .. }
+    ));
+    assert!(host.ready.is_empty());
+    assert!(
+        host.event(Event::Snapshot(ants_proto::api::Snapshot {
+            scope: Scope::new("home:alice").unwrap(),
+            part: 0,
+            last: true,
+            watermark: 2,
+            entities: Vec::new(),
+            history: None,
+        }))
+        .is_none()
+    );
+    assert!(host.ready.is_empty());
+}
+
+#[tokio::test]
+async fn failed_get_home_is_quiet_while_the_stream_is_open() {
+    let (url, _, _, server) = recording_statuses(|line, _| {
+        assert!(line.contains("/home/alice"), "{line}");
+        Some((503, serde_json::json!({"code":"unavailable","status":503,"title":"unavailable"})))
+    })
+    .await;
+    let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Home, Opening(1))]);
+    host.connected(Box::new(NoEvents));
+    let update = host.jobs.next().await.unwrap();
+    assert!(matches!(update, Update::Unanswered { part: Part::Home, .. }), "{update:?}");
+    server.abort();
+}
+
+async fn held_home_requests() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedSender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (started, requests) = tokio::sync::mpsc::unbounded_channel();
+    let (release, mut releases) = tokio::sync::mpsc::unbounded_channel();
+    let service = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            let line = String::from_utf8(headers).unwrap();
+            let body = if line.contains("/home/alice") {
+                started.send(()).unwrap();
+                releases.recv().await.unwrap();
+                home().to_string()
+            } else {
+                assert!(line.contains("/threads/"), "{line}");
+                serde_json::json!({"items":[],"next_cursor":null}).to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    (url, requests, release, service)
+}
+
+#[tokio::test]
+async fn get_home_started_before_a_disconnect_is_discarded_and_a_new_get_can_refresh() {
+    let (url, mut requests, release, service) = held_home_requests().await;
+    let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Home, Opening(1))]);
+    let mut jobs = std::mem::take(&mut host.jobs);
+    let old = jobs.next();
+    tokio::pin!(old);
+    tokio::select! {
+        _ = requests.recv() => {}
+        _ = &mut old => panic!("GET finished before it was released"),
+    }
+    host.disconnected_after(None);
+    release.send(()).unwrap();
+    assert!(matches!(old.await, Some(Update::Unanswered { part: Part::Home, .. })));
+    host.spawn(Part::Home, Opening(1), "home/alice".into());
+    let fresh = host.jobs.next();
+    tokio::pin!(fresh);
+    tokio::select! {
+        _ = requests.recv() => {}
+        _ = &mut fresh => panic!("GET finished before it was released"),
+    }
+    release.send(()).unwrap();
+    assert!(matches!(
+        fresh.await,
+        Some(Update::Read { part: Part::Home, value: Read::Value(HostEvent::Home(_, _)), .. })
+    ));
+    service.abort();
+}
+
+#[tokio::test]
+async fn opening_a_thread_discards_the_old_get_home_and_starts_a_fresh_one() {
+    let (url, mut requests, release, service) = held_home_requests().await;
+    let mut host = HttpHost::new(HttpApi::new(&url).unwrap(), "colony".into(), "alice".parse().unwrap());
+    host.watch(&[Wanted::new(Part::Home, Opening(1))]);
+    let mut jobs = std::mem::take(&mut host.jobs);
+    let old = jobs.next();
+    tokio::pin!(old);
+    tokio::select! {
+        _ = requests.recv() => {}
+        _ = &mut old => panic!("GET finished before it was released"),
+    }
+    host.connected(Box::new(NoEvents));
+    assert!(matches!(host.ready.pop_front(), Some(Update::Link(ants_tui::Link::Connected))));
+    let thread = ThreadId::generate();
+    host.watch(&[Wanted::new(Part::Home, Opening(1)), Wanted::new(Part::Thread(thread.clone()), Opening(2))]);
+    assert!(matches!(
+        host.ready.pop_front(),
+        Some(Update::Read { part: Part::Home, value: Read::Value(HostEvent::HomeStale), .. })
+    ));
+    release.send(()).unwrap();
+    assert!(matches!(old.await, Some(Update::Unanswered { part: Part::Home, .. })));
+    let second = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                request = requests.recv() => break request,
+                update = host.jobs.next() => match update {
+                    Some(Update::Messages { part: Part::Thread(got), .. }) => assert_eq!(got, thread),
+                    update => panic!("unexpected update: {update:?}"),
+                },
+            }
+        }
+    })
+    .await
+    .expect("a second GET Home");
+    assert!(second.is_some());
+    release.send(()).unwrap();
+    for _ in 0..2 {
+        match host.jobs.next().await.unwrap() {
+            Update::Read { part: Part::Home, value: Read::Value(HostEvent::Home(_, Some(0))), .. } => {
+                service.abort();
+                return;
+            }
+            Update::Messages { part: Part::Thread(got), .. } => assert_eq!(got, thread),
+            update => panic!("unexpected update: {update:?}"),
+        }
+    }
+    panic!("no fresh Home arrived");
+}
+
 #[test]
 fn feed_decodes_recorded_frames_and_deduplicates_revisions() {
     let mut host =

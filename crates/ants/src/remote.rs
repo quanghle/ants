@@ -2909,7 +2909,12 @@ async fn dispatch_actions(api: &HttpApi, base: &str, device: &Device, args: &[St
     let human = &device.human;
     match command {
         "ant" | "machines" => ant_or_machines(api, base, human, args, command).await,
-        "status" => output(call(api, request("GET", path(base, &format!("home/{human}")), None::<()>, None)?).await?),
+        "status" => {
+            let home = call(api, request("GET", path(base, &format!("home/{human}")), None::<()>, None)?)
+                .await
+                .map_err(|error| anyhow::anyhow!("Home is unavailable: {error}"))?;
+            output(home)
+        }
         "watch" => stream(api, base, human, args, command).await,
         "answer" => {
             let words = words(args);
@@ -5251,7 +5256,7 @@ pub(crate) async fn stream_with(
     let scopes = scopes(args, human, command);
     let stream = value(args, "--stream").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut state = StreamState::default();
-    let (mut backoff, mut completed) = (Duration::from_secs(1), BTreeSet::new());
+    let mut backoff = Duration::from_secs(1);
     loop {
         let mut retry = jitter(backoff);
         let req = stream_request(base, &stream, &scopes, state.cursor.as_deref())?;
@@ -5259,7 +5264,6 @@ pub(crate) async fn stream_with(
             Ok(events) => events,
             Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::InvalidCursor => {
                 state.reset();
-                completed.clear();
                 continue;
             }
             Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::Revoked => {
@@ -5282,7 +5286,6 @@ pub(crate) async fn stream_with(
         loop {
             match events.next(Some(Duration::from_secs(1))).await {
                 Ok(event) => {
-                    let finished = stream_snapshot(&event, &mut completed);
                     if matches!(&event, Event::Api(event) if event.carries_id())
                         && let Some(cursor) = events.cursor()
                     {
@@ -5291,15 +5294,8 @@ pub(crate) async fn stream_with(
                     if state.take(event) {
                         bail!("access revoked");
                     }
-                    if command == "status" {
-                        if finished && scopes.iter().all(|scope| completed.contains(scope)) {
-                            emit(&serde_json::to_value(&state.state)?)?;
-                            return Ok(());
-                        }
-                    } else {
-                        for value in &state.changed {
-                            emit(value)?;
-                        }
+                    for value in &state.changed {
+                        emit(value)?;
                     }
                 }
                 Err(ApiError::TimedOut) => {
@@ -5322,9 +5318,6 @@ pub(crate) async fn stream_with(
                 }
             }
         }
-        if command == "status" && !state.stale {
-            return Ok(());
-        }
         if !state.stale {
             state.stale = true;
             eprintln!("service offline; cached reads stale");
@@ -5344,17 +5337,6 @@ fn stream_request(base: &str, stream: &str, scopes: &[String], cursor: Option<&s
         req = req.header("Last-Event-ID", cursor.to_owned());
     }
     Ok(req)
-}
-
-fn stream_snapshot(event: &Event, completed: &mut BTreeSet<String>) -> bool {
-    if let Event::Api(ants_proto::api::Event::Snapshot(snapshot)) = event {
-        if snapshot.last {
-            completed.insert(snapshot.scope.to_string());
-        }
-        snapshot.last
-    } else {
-        false
-    }
 }
 
 async fn login(api: &HttpApi, args: &[String], creds: Option<&Path>, colony: Option<&str>) -> Result<()> {

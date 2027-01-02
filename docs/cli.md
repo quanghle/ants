@@ -15,8 +15,9 @@ the colony profile. `ants login --name NAME [--account A...]` registers a device
 from a single-colony service. The device signs each authenticated request and stores its NKey and encryption seed
 locally in a `0600` credentials file. `ants renew` reaches the service; no NATS bootstrap is required.
 The CLI exposes user commands, including `ask`, `inbox`, `thread`, `post`, `notes`, `task`, `board`, `milestone`,
-`team`, `trail` and `assistant`. `ants watch` uses a scoped event stream per colony; `ants status` reads the
-home snapshot once without a stream. A disconnected client fails writes immediately and labels cached reads stale.
+`team`, `trail` and `assistant`. `ants watch` uses a scoped event stream per colony; `ants status` reads Home once
+without a stream, using the 5 s header wait and no retry. Failure exits 1, prints nothing to stdout and reports
+`Error: Home is unavailable: <cause>` on stderr. A disconnected client fails writes immediately and labels cached reads stale.
 Reconnects carry the opaque cursor, retry with backoff and `Retry-After`, and discard a scope on a resync; revoked
 credentials end the stream. `ants chat` opens the human terminal UI over signed HTTP/SSE; `ants` opens it on a terminal
 without a subcommand, and prints help otherwise. It needs no bus address.
@@ -54,6 +55,13 @@ supplies distinct fresh credentials when an administrator is challenged. The sam
 Home counts held assistant acts; `o` opens them, and `a` or `r` followed by `y` confirms or denies the selected act.
 If the service stops listing a pending decision and later offers it again, chat shows it again; an explicit denial
 keeps that act out.
+An open stream does not mean its scopes are loaded. Home shows `Home is loading` until its first Home snapshot or a
+fresh GET; the nav shows `Home ?` and the terminal title `ants (?)`. Other views work meanwhile. After a disconnect,
+the last Home rows stay visible but are marked `not updated`, with the same unknown count and title until a Home snapshot
+or change on the current connection, or a GET started after the disconnect, refreshes them. A failed GET while the
+stream is connected does not show an error notice. A clean stream closure before a scope loads is a disconnect; chat
+and watch retry with backoff and the cursor, with no overall timeout. Changing the watched scopes, such as opening a
+thread, starts a fresh GET Home if Home stays watched.
 The delegation tree reads links and spend over HTTP, and inline images use the same attachment reads as `/save`.
 When enabled, chat queries image support after opening the terminal and falls back to half-blocks when unsupported.
 Human messages use the device's encryption key and refuse when they cannot be sealed; the host also opens sealed
@@ -235,7 +243,8 @@ rejection succeeds.
 | `ants notify snooze DUR` / `resume` / `status [--json]` | Snooze push notifications (`1s`–`365d`, subject to `bypass`), resume, or inspect active holds and the channels' notify levels other than the default; `/notify snooze DUR`, `/notify resume` and `/notify status` in `ants chat` do the same ([command bar](#ants-chat-command-bar)). |
 | `ants watch [ANT [THREAD]]` / `ants watch SUBJECT` | Stream bus traffic (default `ants.>`), escalations/decisions, reactions (human creds), or live harness progress for `ANT`. A bucket's republished change (`ants.kv.<bucket>.<key>`) prints as one line naming the bucket, key and stream sequence. |
 | `ants` / `ants chat [--since DUR] [--compact]` | Full-screen terminal chat UI (`--since` default `7d`; `--compact` draws a two-line tmux pane; bare `ants` opens on a TTY). |
-| `ants status [--tmux]` / `[--json]` | Single-line non-TTY summary (3 s read bound): home items by kind, working ants, and UTC-day spend (`--tmux` prints `⚑<items> ◐<working> $<spend>`). Reads by subject, not the whole window of the stream: the inboxes of the humans, what humans and their assistants sent, dead letters, and, for the threads the human owns whose latest message is an ant's unread answer, what the ants on them sent; so a large stream does not turn counts into `?`. About 20 requests a run, however many threads are listed ([auth.md](auth.md#wire-acls-and-verification-invariants)). |
+| `ants status` | Read the human's Home once as JSON, with a 5 s header wait and no retry. Failure exits 1, prints nothing to stdout and reports `Error: Home is unavailable: <cause>` on stderr; it never prints an empty Home or zero for an unavailable read. |
+| `ants-node status [--tmux]` / `[--json]` | Single-line non-TTY summary (3 s read bound): home items by kind, working ants, and UTC-day spend (`--tmux` prints `⚑<items> ◐<working> $<spend>`). Reads by subject, not the whole window of the stream: the inboxes of the humans, what humans and their assistants sent, dead letters, and, for the threads the human owns whose latest message is an ant's unread answer, what the ants on them sent; so a large stream does not turn counts into `?`. About 20 requests a run, however many threads are listed ([auth.md](auth.md#wire-acls-and-verification-invariants)). |
 | `ants dash [--since DUR]` | Interactive TUI for recent threads (default `24h`), live progress, colony, and tool approvals. |
 | `ants cancel ANT THREAD` | Cancel the prompt `ANT` runs on `THREAD` (5 s request timeout, human creds). After 35 s, force-stop a stuck harness or abandon pending startup on that thread. |
 | `ants queue [ANT] [--json]` / `ants withdraw ANT MESSAGE` | List waiting messages for `ANT` (or all live ants), or withdraw one not started yet or awaiting a retry after a failed attempt or a sign-in/provider-limit hold (human creds; `MESSAGE` may be a channel post waking `ANT`; `W`/`E` in the `ants chat` thread view do too). A handled message waiting for a harness is not `running`; the queue names pool capacity or watched background work when known. |
