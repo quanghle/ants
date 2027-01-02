@@ -16,6 +16,7 @@ use uuid::Uuid;
 mod assistant;
 mod boards;
 mod colony_moves;
+mod events_permissions;
 mod messaging_http;
 mod presence;
 mod presence_contract;

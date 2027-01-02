@@ -455,9 +455,10 @@ defines replay, source generations, restore epochs and the migration order.
 
 The service uses JetStream sequence positions for durable scopes until their SQL logs are ready. A reconnect with
 an authenticated cursor replays later rows; a stale, missing or restored position gets `resync_required` followed by
-the affected scope's fresh snapshot. Reconnecting Home always starts fresh. Stream IDs are independent per device
-and colony, capped at 16; a duplicate ID replaces its older connection after five seconds. The default replay window
-is 24 hours and is configurable separately from message retention ([configuration](config.md)).
+the affected scope's fresh snapshot. The service checks KV cursor positions by direct get; stock service credentials
+need no extra stream message-get grant or reissue. Reconnecting Home always starts fresh. Stream IDs are independent
+per device and colony, capped at 16; a duplicate ID replaces its older connection after five seconds. The default
+replay window is 24 hours and is configurable separately from message retention ([configuration](config.md)).
 An admitted stream ends after one hour, even when active; reopen it with the last delivered cursor and a new signed
 request. Message snapshots contain at most 100 messages and name a signed-read `history` URL for older messages.
 It uses `before` with the oldest included message ID, independently of whether that message's body was inline.

@@ -22,7 +22,7 @@ fn account_jwt(operator: &KeyPair, account: &KeyPair, storage: i64) -> String {
     .unwrap()
 }
 
-fn authenticated_hub(account: &KeyPair) -> Option<ants_test_support::NatsServer> {
+pub(super) fn authenticated_hub(account: &KeyPair) -> Option<ants_test_support::NatsServer> {
     let operator = KeyPair::new_operator();
     let system = KeyPair::new_account();
     let operator_jwt = ants_operator::auth::signed(
@@ -45,7 +45,7 @@ fn authenticated_hub(account: &KeyPair) -> Option<ants_test_support::NatsServer>
     })
 }
 
-async fn connect_as(
+pub(super) async fn connect_as(
     nats: &ants_test_support::NatsServer,
     account: &KeyPair,
     permissions: ants_proto::Permissions,

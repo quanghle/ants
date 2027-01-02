@@ -142,29 +142,20 @@ async fn source_head(js: Option<&jetstream::Context>, source: Source, colony: &C
     }
 }
 
-async fn exact(js: Option<&jetstream::Context>, source: Source, seq: u64) -> Result<Option<Stored>> {
+async fn exact(js: Option<&jetstream::Context>, source: Source, seq: u64) -> Result<Option<chrono::DateTime<Utc>>> {
     if seq == 0 {
         return Ok(None);
     }
     let Some(js) = js else { return Ok(None) };
     let Some(name) = source.stream() else { return Ok(None) };
     let stream = js.get_stream(name).await?;
-    match stream.get_raw_message(seq).await {
-        Ok(row) => Ok(Some(Stored {
-            seq: row.sequence,
-            stored_at: chrono::DateTime::from_timestamp(row.time.unix_timestamp(), row.time.nanosecond())
+    // The stock service role can direct-get every KV bucket, but cannot raw-get them.
+    match stream.direct_get(seq).await {
+        Ok(row) => Ok(Some(
+            chrono::DateTime::from_timestamp(row.time.unix_timestamp(), row.time.nanosecond())
                 .context("invalid stream timestamp")?,
-            subject: row.subject.to_string(),
-            headers: row
-                .headers
-                .iter()
-                .flat_map(|(name, values)| {
-                    values.iter().map(move |value| (name.to_string(), value.as_str().to_owned()))
-                })
-                .collect(),
-            payload: row.payload.to_vec(),
-        })),
-        Err(error) if error.kind() == async_nats::jetstream::stream::RawMessageErrorKind::NoMessageFound => Ok(None),
+        )),
+        Err(error) if error.kind() == async_nats::jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -1170,7 +1161,9 @@ pub(crate) async fn reason(
         }
         if previous.pos > 0 && source.stream().is_some() && js.is_some() {
             return match exact(js, source, previous.pos).await? {
-                Some(row) if Utc::now().signed_duration_since(row.stored_at).to_std().unwrap_or_default() > window => {
+                Some(stored_at)
+                    if Utc::now().signed_duration_since(stored_at).to_std().unwrap_or_default() > window =>
+                {
                     Ok(Some(ResyncReason::StaleCursor))
                 }
                 None => Ok(Some(ResyncReason::Gap)),
