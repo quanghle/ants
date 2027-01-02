@@ -1,8 +1,8 @@
 //! A copilot-sdk session has its ants MCP servers connected before each prompt, on create and resume: one the CLI
 //! reports failed, or does not list, is restarted with its configuration, as the CLI never retries it; one connecting is
-//! waited for, within a deadline bounding the CLI's answers too. A session still without them gives the prompt, unsent,
-//! to a new one seeded with the thread's history; when none reaches them the prompt fails saying why. And the CLI
-//! reaches them on loopback past a proxy of its environment.
+//! waited for, within a deadline bounding the CLI's answers too. A timed-out listing is retried after backoff in the
+//! same session; one still without them gives the prompt, unsent, to a new one seeded with the thread's history; when
+//! none reaches them the prompt fails saying why. And the CLI reaches them on loopback past a proxy of its environment.
 
 use agent_client_protocol::v1::schema::{HttpHeader, McpServerHttp};
 
@@ -199,6 +199,110 @@ fn scripted_listings(name: &str, sessions: &'static [&'static [Option<&'static s
     })
 }
 
+type ListingTimes = Arc<Mutex<Vec<(Value, tokio::time::Instant)>>>;
+
+/// The first listing delays, or every listing hangs; record when the CLI read each request.
+fn timed_listings(name: &str, delay: Option<Duration>, hangs: bool) -> (Played, ListingTimes) {
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let read = times.clone();
+    let played = Played::new(name, "", move |method, params| match method {
+        "session.mcp.list" => {
+            let mut read = read.lock().unwrap();
+            let first = read.is_empty();
+            read.push((params["sessionId"].clone(), tokio::time::Instant::now()));
+            if hangs {
+                Some(Answer::silent())
+            } else {
+                let answer = Answer::ok(json!({ "servers": [{ "name": "ants", "status": "connected" }] }));
+                Some(match (first, delay) {
+                    (true, Some(delay)) => answer.after(delay),
+                    _ => answer,
+                })
+            }
+        }
+        "session.send" => {
+            let id = &params["sessionId"];
+            let mut events = vec![event(id, "assistant.message", json!({ "messageId": "a1", "content": "done" }))];
+            events.extend(idle(id, false));
+            Some(default_answer(method, params).then(events))
+        }
+        _ => None,
+    });
+    (played, times)
+}
+
+/// The prompt and fixture use virtual time; yield to real pipe I/O between bounded virtual ticks.
+async fn clocked<T>(future: impl std::future::Future<Output = T>) -> (T, Duration) {
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    let mut future = std::pin::pin!(future);
+    for _ in 0..200 {
+        tokio::select! {
+            biased;
+            result = &mut future => {
+                let elapsed = began.elapsed();
+                tokio::time::resume();
+                return (result, elapsed);
+            }
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(2))).await.unwrap();
+    }
+    tokio::time::resume();
+    panic!("the prompt did not finish within 20s of virtual time");
+}
+
+#[tokio::test]
+async fn a_short_slow_listing_retries_after_backoff_in_the_same_session_and_sends_once() {
+    let (played, times) = timed_listings("copilot-ants-short-slow", Some(ANTS_CONNECTING + ANTS_LIST_RETRY / 2), false);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    let original = session.id();
+    played.requests.lock().unwrap().clear();
+    let ((reply, ..), _) = clocked(run(&session, Prompt::new("go"))).await;
+    assert_eq!(reply.unwrap(), "done");
+    let times = times.lock().unwrap().clone();
+    assert_eq!(times.len(), 2, "{times:?}");
+    assert_eq!(times[0].0, json!(original.0));
+    assert_eq!(times[1].0, times[0].0);
+    assert!(times[1].1.duration_since(times[0].1) >= ANTS_CONNECTING + ANTS_LIST_RETRY, "{times:?}");
+    assert!(played.requests("session.create").is_empty());
+    let sent = played.requests("session.send");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["sessionId"], json!(original.0));
+    assert_eq!(sent[0]["prompt"], "go");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_hung_listing_retries_once_per_session_and_escalates_unsent_within_a_bound() {
+    let (played, times) = timed_listings("copilot-ants-hung-clock", None, true);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let ((reply, ..), elapsed) = clocked(run(&session, Prompt::new("go"))).await;
+    let error = reply.unwrap_err();
+    let unreachable = error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap();
+    assert!(unreachable.to_string().contains("session.mcp.list did not answer within 2s"), "{unreachable}");
+    let bound = 2 * (ANTS_CONNECTING * 2 + ANTS_LIST_RETRY);
+    let times = times.lock().unwrap().clone();
+    assert!(elapsed >= bound && elapsed < bound + Duration::from_secs(2), "{elapsed:?}, {times:?}");
+    assert_eq!(times.len(), 4, "{times:?}");
+    assert_eq!(times[0].0, times[1].0);
+    assert_ne!(times[1].0, times[2].0);
+    assert_eq!(times[2].0, times[3].0);
+    for pair in times.as_chunks::<2>().0 {
+        let retry = pair[1].1.duration_since(pair[0].1);
+        assert!(
+            retry >= ANTS_CONNECTING + ANTS_LIST_RETRY
+                && retry < ANTS_CONNECTING + ANTS_LIST_RETRY + Duration::from_secs(1),
+            "{times:?}"
+        );
+    }
+    assert_eq!(played.requests("session.create").len(), 1);
+    assert!(played.requests("session.send").is_empty());
+    session.close().await;
+}
+
 #[tokio::test]
 async fn a_session_whose_ants_listing_never_answers_gives_the_prompt_to_a_new_one() {
     for resume in [false, true] {
@@ -218,15 +322,19 @@ async fn a_session_whose_ants_listing_never_answers_gives_the_prompt_to_a_new_on
         let began = std::time::Instant::now();
         let (reply, ..) = run(&session, Prompt::new("go")).await;
         assert_eq!(reply.unwrap(), "done", "resumed {resume}");
-        assert!(began.elapsed() < ANTS_CONNECTING * 3, "resumed {resume}: {:?}", began.elapsed());
+        assert!(began.elapsed() < ANTS_CONNECTING * 4, "resumed {resume}: {:?}", began.elapsed());
         let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
-        assert_eq!(asked(&played, &of), ["session.mcp.list", "session.create", "session.mcp.list", "session.send"]);
+        assert_eq!(
+            asked(&played, &of),
+            ["session.mcp.list", "session.mcp.list", "session.create", "session.mcp.list", "session.send"]
+        );
         let listed = played.requests("session.mcp.list");
         assert_eq!(listed[0]["sessionId"], json!(original.0), "resumed {resume}");
+        assert_eq!(listed[1]["sessionId"], listed[0]["sessionId"]);
         let sent = &played.requests("session.send")[0];
         let created = &played.requests("session.create")[0];
         assert_eq!(sent["sessionId"], created["sessionId"], "the prompt goes to the new session");
-        assert_eq!(listed[1]["sessionId"], sent["sessionId"]);
+        assert_eq!(listed[2]["sessionId"], sent["sessionId"]);
         let prompt = sent["prompt"].as_str().unwrap();
         assert!(prompt.contains("could not reach the ants tools"), "{prompt}");
         assert!(prompt.ends_with("go"), "{prompt}");
@@ -245,9 +353,14 @@ async fn a_prompt_whose_ants_listing_never_answers_in_either_session_fails_unsen
         error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap_or_else(|| panic!("{error:#}"));
     assert!(unreachable.to_string().contains("session.mcp.list did not answer within 2s"), "{unreachable}");
     let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
-    assert_eq!(asked(&played, &of), ["session.mcp.list", "session.create", "session.mcp.list"]);
+    assert_eq!(
+        asked(&played, &of),
+        ["session.mcp.list", "session.mcp.list", "session.create", "session.mcp.list", "session.mcp.list"]
+    );
     let listed = played.requests("session.mcp.list");
-    assert_ne!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    assert_eq!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    assert_ne!(listed[1]["sessionId"], listed[2]["sessionId"]);
+    assert_eq!(listed[2]["sessionId"], listed[3]["sessionId"]);
     session.close().await;
 }
 
@@ -261,14 +374,22 @@ async fn a_pending_ants_listing_that_never_answers_again_retries_in_a_new_sessio
     let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
     assert_eq!(
         asked(&played, &of),
-        ["session.mcp.list", "session.mcp.list", "session.create", "session.mcp.list", "session.send"]
+        [
+            "session.mcp.list",
+            "session.mcp.list",
+            "session.mcp.list",
+            "session.create",
+            "session.mcp.list",
+            "session.send"
+        ]
     );
     let listed = played.requests("session.mcp.list");
     assert_eq!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    assert_eq!(listed[1]["sessionId"], listed[2]["sessionId"]);
     let sent = &played.requests("session.send")[0];
     assert_ne!(sent["sessionId"], listed[0]["sessionId"]);
     assert_eq!(sent["sessionId"], played.requests("session.create")[0]["sessionId"]);
-    assert_eq!(sent["sessionId"], listed[2]["sessionId"]);
+    assert_eq!(sent["sessionId"], listed[3]["sessionId"]);
     let prompt = sent["prompt"].as_str().unwrap();
     assert!(prompt.contains("could not reach the ants tools"), "{prompt}");
     assert!(prompt.ends_with("go"), "{prompt}");
@@ -286,10 +407,12 @@ async fn a_pending_ants_listing_that_never_answers_again_in_either_session_repor
     assert!(unreachable.to_string().contains("session.mcp.list did not answer within 2s"), "{unreachable}");
     assert!(played.requests("session.send").is_empty());
     let listed = played.requests("session.mcp.list");
-    assert_eq!(listed.len(), 4, "{listed:?}");
+    assert_eq!(listed.len(), 6, "{listed:?}");
     assert_eq!(listed[0]["sessionId"], listed[1]["sessionId"]);
-    assert_ne!(listed[1]["sessionId"], listed[2]["sessionId"]);
-    assert_eq!(listed[2]["sessionId"], listed[3]["sessionId"]);
+    assert_eq!(listed[1]["sessionId"], listed[2]["sessionId"]);
+    assert_ne!(listed[2]["sessionId"], listed[3]["sessionId"]);
+    assert_eq!(listed[3]["sessionId"], listed[4]["sessionId"]);
+    assert_eq!(listed[4]["sessionId"], listed[5]["sessionId"]);
     session.close().await;
 }
 

@@ -68,6 +68,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 ants-sense = { workspace = true, features = ["test-support"] }
 ants-test-support.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

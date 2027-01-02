@@ -423,6 +423,9 @@ fn ants_servers(open: &Open) -> Map<String, Value> {
 /// ([`CopilotSession::reach_ants`]).
 const ANTS_CONNECTING: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
+/// Back off once before repeating a timed-out MCP listing in the same session; a busy CLI may still be starting MCP.
+const ANTS_LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+
 /// The CLI must take a prompt, not just return a message id while its session cannot start (for example, when its
 /// event store cannot be written). Once it reports work, the daemon's prompt and stall limits take over.
 const PROMPT_START: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
@@ -602,28 +605,37 @@ impl CopilotSession {
     /// Have the session's ants MCP servers connected before a prompt, so the turn has their tools. The CLI never
     /// retries a server whose connection failed, leaving its tools out for the rest of the session: one it reports
     /// failed, or does not list, is restarted once with its configuration. One still connecting is waited for. All of
-    /// it within [`ANTS_CONNECTING`], calls included; a listing that never answers or servers not connected by then
-    /// fail the prompt unsent ([`ants_unreachable`]), which the daemon retries once in a new session. An error answer
+    /// it within [`ANTS_CONNECTING`], calls included. A listing that times out is retried once in the same session
+    /// after [`ANTS_LIST_RETRY`], with a fresh connection window; if it still times out, or servers do not connect,
+    /// the prompt is not sent ([`ants_unreachable`]), and the daemon retries once in a new session. An error answer
     /// to the listing, such as an unsupported method, lets the prompt go on.
     async fn reach_ants(&self) -> Result<(), Error> {
         if self.ants.is_empty() {
             return Ok(());
         }
         let harness = self.shared.cli.name();
-        let deadline = tokio::time::Instant::now() + ANTS_CONNECTING;
+        let mut deadline = tokio::time::Instant::now() + ANTS_CONNECTING;
         let poll = std::time::Duration::from_millis(100);
-        let within = async |method: &str, params: Value| {
+        let within = async |method: &str, params: Value, deadline| {
             tokio::time::timeout_at(deadline, self.call(method, params))
                 .await
                 .map_err(|_| failed(format!("{method} did not answer within {}s", ANTS_CONNECTING.as_secs())))
         };
         let mut restarted = HashSet::new();
+        let mut retried = false;
         loop {
-            let list = match within("session.mcp.list", json!({})).await {
+            let list = match within("session.mcp.list", json!({}), deadline).await {
                 Ok(Ok(list)) => list,
                 Ok(Err(e)) => {
                     tracing::warn!(harness, error = %e, "listing the Copilot CLI's MCP servers before a prompt");
                     return Ok(());
+                }
+                Err(_) if !retried => {
+                    retried = true;
+                    tracing::warn!(harness, session = %self.session.id(), backoff = ?ANTS_LIST_RETRY, "retrying the timed-out Copilot MCP listing in the same session");
+                    tokio::time::sleep(ANTS_LIST_RETRY).await;
+                    deadline = tokio::time::Instant::now() + ANTS_CONNECTING;
+                    continue;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -655,7 +667,7 @@ impl CopilotSession {
                             "restarting the session's ants MCP server before a prompt"
                         );
                         let restart = json!({ "serverName": name, "config": config });
-                        match within("session.mcp.restartServer", restart).await.unwrap_or_else(Err) {
+                        match within("session.mcp.restartServer", restart, deadline).await.unwrap_or_else(Err) {
                             Ok(_) => connecting.push(name),
                             Err(e) => lost.push(format!("{name}: restart failed: {e}")),
                         }
