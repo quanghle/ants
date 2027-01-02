@@ -72,6 +72,14 @@ pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
     }
 }
 
+/// The marker for a pull request wait parked on blockers the ant alone clears.
+pub fn told_pull_blockers(wait: &Wait) -> Option<String> {
+    if !wait.is_armed() || wait.kind != WaitKind::PullRequest || wait.told_blockers.is_empty() {
+        return None;
+    }
+    Some(format!("told blocker: only the ant clears: {}", wait.told_blockers.join("; ")))
+}
+
 /// A task's link as its history and task detail show it.
 pub fn link_text(link: &ants_proto::Link) -> String {
     match link {
@@ -118,6 +126,8 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
             format!("waits on {} until {}", waits_on(wait.kind, wait.on.as_deref()), wait.deadline.to_rfc3339())
         }
         TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
+        TaskChange::WaitMarked { blockers } if blockers.is_empty() => "wait blocker mark cleared".to_owned(),
+        TaskChange::WaitMarked { blockers } => format!("wait blockers: {}", blockers.join("; ")),
         TaskChange::InputSupplied { input, .. } => format!("input supplied: {input:?}"),
         TaskChange::Stalled { reason, .. } => format!("stalled: {}", ants_proto::one_line(reason, REASON_WIDTH)),
         TaskChange::Closed { resolution, reason, verdict, .. } => format!(

@@ -215,12 +215,7 @@ pub fn after_merge(acceptance: &str) -> bool {
 
 /// The URL of the pull request a wait on `on` names for `task`: `on`, else the latest linked as its result.
 pub fn waited_on(task: &Task, on: Option<&str>) -> Option<String> {
-    on.map(str::to_owned).or_else(|| {
-        task.links.iter().rev().find_map(|link| match link {
-            Link::PullRequest { url, .. } => Some(url.clone()),
-            _ => None,
-        })
-    })
+    task.wait_pull(on).map(str::to_owned)
 }
 
 /// Whether the pull request at `url` is linked to `task` as its result: the same pull request, whatever its URL's form.
@@ -231,7 +226,9 @@ pub fn is_result(task: &Task, url: &str) -> bool {
 /// Whether two URLs name one pull request, whatever their form: a Forgejo page `HOST/ACCOUNT/REPO/pulls/N` and the
 /// bus forge's `HOST/ACCOUNT/REPO#N` name one, as the keeper stores the second for the first on the colony's forge.
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    a.trim() == b.trim() || PullRef::parse(a).is_some_and(|pull| PullRef::parse(b).is_some_and(|other| pull.is(&other)))
+    a.trim() == b.trim()
+        || ants_proto::same_review_pull(a, b)
+        || PullRef::parse(a).is_some_and(|pull| PullRef::parse(b).is_some_and(|other| pull.is(&other)))
 }
 
 /// What the last firing of a wait on the pull request at `url` told the ant under the attempt of fence `fence`; none
@@ -252,6 +249,21 @@ pub(crate) fn told<'h>(history: &'h TaskHistory, fence: u64, url: &str) -> Optio
         }
     }
     told
+}
+
+/// The trail's actionable blockers only: ready to merge is news, not something to fix while parked.
+pub(crate) fn blockers(seen: &Seen, redactor: &Redactor) -> Vec<String> {
+    if seen.state != State::Open {
+        return Vec::new();
+    }
+    let mut blockers = Vec::new();
+    for act in &seen.act {
+        let act = ants_proto::one_line(&fit(act, redactor), 199);
+        if !act.is_empty() && act != "ready to merge" && !blockers.contains(&act) && blockers.len() < 20 {
+            blockers.push(act);
+        }
+    }
+    blockers
 }
 
 /// Whether `seen` holds something the ant acts on that `told`, what it was last told, did not say.
@@ -322,10 +334,21 @@ impl Checker<'_> {
                 memory.failing.retain(|(w, _, _)| w != wait);
                 let redactor = &self.remote.redactor;
                 let first = !memory.seen.iter().any(|(w, at, _)| w == wait && *at == url);
-                let news = first && seen.state == State::Open && !seen.act.is_empty() && {
+                let news = if first && seen.state == State::Open && !seen.act.is_empty() {
                     let history = self.attempts.stores.task(&wait.task).await?;
-                    is_news(&seen, history.as_ref().and_then(|h| told(h, wait.fence, &url)), redactor)
+                    let told = history.as_ref().and_then(|h| told(h, wait.fence, &url));
+                    is_news(&seen, told, redactor)
+                } else {
+                    false
                 };
+                // Remember actionable blockers before firing: the next wait on the same pull request can show them
+                // at once, and a check that clears them must not leave a stale mark.
+                let marker = blockers(&seen, redactor);
+                if let Some(held) = self.armed(wait).await
+                    && held.task().wait.as_ref().is_some_and(|w| w.told_blockers != marker)
+                {
+                    self.attempts.ask_of_wait(&held, TaskChange::WaitMarked { blockers: marker }).await;
+                }
                 decide(wait, &task, &url, seen, news, &mut memory.seen, redactor)
             }
             Err(e) => {

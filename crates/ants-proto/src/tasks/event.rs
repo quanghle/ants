@@ -350,6 +350,10 @@ pub enum TaskChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answered_by: Option<UserId>,
     },
+    /// The checker marks what the ant was told to clear on its armed pull request wait; empty clears the mark.
+    WaitMarked {
+        blockers: Vec<String>,
+    },
     /// The named person, a lead or the board's owner supplied the input requested by the armed wait of this revision.
     InputSupplied {
         revision: u64,
@@ -484,6 +488,7 @@ impl TaskChange {
                 | Self::AttemptNoTrail { .. }
                 | Self::WaitSet { .. }
                 | Self::WaitFired { .. }
+                | Self::WaitMarked { .. }
                 | Self::InputSupplied { .. }
         )
     }
@@ -509,6 +514,7 @@ impl TaskChange {
             Self::AttemptNoTrail { .. } => "attempt_no_trail",
             Self::WaitSet { .. } => "wait_set",
             Self::WaitFired { .. } => "wait_fired",
+            Self::WaitMarked { .. } => "wait_marked",
             Self::InputSupplied { .. } => "input_supplied",
             Self::Released { .. } => "released",
             Self::Stalled { .. } => "stalled",
@@ -707,6 +713,46 @@ impl Task {
             return Err(self.wrong_state("the input wait changed since it was read"));
         }
         Ok((wait.fence, revision))
+    }
+
+    fn set_wait(&mut self, wait: &WaitSpec, fence: u64, at: DateTime<Utc>) -> Result<(), TaskRefusal> {
+        if !matches!(self.state, TaskState::Active | TaskState::Waiting) {
+            return Err(self.wrong_state("only an active or waiting task parks on a wait"));
+        }
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        wait.check().map_err(invalid)?;
+        if wait.deadline <= at {
+            return Err(invalid("a wait's deadline is later than its start".to_owned()));
+        }
+        let told_blockers = self
+            .wait
+            .as_ref()
+            .filter(|old| {
+                old.fence == fence
+                    && old.kind == WaitKind::PullRequest
+                    && wait.kind == WaitKind::PullRequest
+                    && old.fired.as_ref().is_none_or(|f| f.outcome == WaitOutcome::Fired)
+                    && self
+                        .wait_pull(old.on.as_deref())
+                        .zip(self.wait_pull(wait.on.as_deref()))
+                        .is_some_and(|(old, new)| super::same_review_pull(old, new))
+            })
+            .map_or_else(Vec::new, |old| old.told_blockers.clone());
+        self.wait = Some(Wait {
+            standing: Vec::new(),
+            gaps: Vec::new(),
+            told_blockers,
+            kind: wait.kind,
+            on: wait.on.clone(),
+            deadline: wait.deadline,
+            review_target: wait.review_target.clone(),
+            fence,
+            set_at: at,
+            revision: None,
+            fired: None,
+        });
+        self.state = TaskState::Waiting;
+        Ok(())
     }
 
     fn fire_wait(
@@ -954,6 +1000,7 @@ impl Task {
             | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
             | TaskChange::WaitFired { .. }
+            | TaskChange::WaitMarked { .. }
             | TaskChange::InputSupplied { .. }
             | TaskChange::Released { .. }
             | TaskChange::Stalled { .. }
@@ -1286,30 +1333,22 @@ impl Task {
                 attempt.no_trail = Some(NoTrail { reason: reason.clone(), untrusted: self.untrusted });
             }
             TaskChange::WaitSet { wait } => {
-                if !matches!(self.state, TaskState::Active | TaskState::Waiting) {
-                    return Err(self.wrong_state("only an active or waiting task parks on a wait"));
-                }
-                wait.check().map_err(invalid)?;
-                if wait.deadline <= at {
-                    return Err(invalid("a wait's deadline is later than its start".to_owned()));
-                }
                 let fence = event.fence.expect("a change of the live attempt names its fence");
-                self.wait = Some(Wait {
-                    standing: Vec::new(),
-                    gaps: Vec::new(),
-                    kind: wait.kind,
-                    on: wait.on.clone(),
-                    deadline: wait.deadline,
-                    review_target: wait.review_target.clone(),
-                    fence,
-                    set_at: at,
-                    revision: None,
-                    fired: None,
-                });
-                self.state = TaskState::Waiting;
+                self.set_wait(wait, fence, at)?;
             }
             TaskChange::WaitFired { outcome, output, answered_by } => {
                 self.fire_wait(*outcome, output.as_deref(), answered_by.as_ref(), at)?;
+            }
+            TaskChange::WaitMarked { blockers } => {
+                Wait::check_blockers(WaitKind::PullRequest, blockers).map_err(invalid)?;
+                let waiting = self.state == TaskState::Waiting;
+                let wrong = self.wrong_state("no pull request wait is armed");
+                let wait = self
+                    .wait
+                    .as_mut()
+                    .filter(|w| w.is_armed() && w.kind == WaitKind::PullRequest && waiting)
+                    .ok_or(wrong)?;
+                wait.told_blockers.clone_from(blockers);
             }
             TaskChange::InputSupplied { revision, input } => {
                 self.supply_input(*revision, input, &event.by, at)?;

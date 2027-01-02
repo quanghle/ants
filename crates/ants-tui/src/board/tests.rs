@@ -253,6 +253,7 @@ fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
     task.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
+        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Person,
         on: Some("alice".to_owned()),
@@ -275,6 +276,52 @@ fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
     assert_eq!(
         page.key(Key::Char('i'), &m.data, at(1)),
         Some(To::Bar("/task supply-input sq-a --wait-revision 12 ".to_owned())),
+    );
+}
+
+#[test]
+fn the_board_marks_an_armed_pull_request_wait_on_told_blockers() {
+    let board = boards(false).boards.remove(0);
+    let mut task = task("sq-a", "Fix the pull request");
+    task.state = TaskState::Waiting;
+    task.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    task.attempt = Some(ants_proto::Attempt {
+        fence: 7,
+        ant: user("dev-a"),
+        thread: ThreadId::generate(),
+        machine: "mac".parse().unwrap(),
+        started_at: at(-300),
+        branch: None,
+        ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    task.wait = Some(Wait {
+        kind: WaitKind::PullRequest,
+        on: Some("https://github.com/o/r/pull/7".into()),
+        deadline: at(900),
+        review_target: None,
+        standing: Vec::new(),
+        gaps: Vec::new(),
+        told_blockers: vec!["checks failing: test".into()],
+        fence: 7,
+        set_at: at(-300),
+        revision: None,
+        fired: None,
+    });
+    let set = TaskSet::new([task.clone()]);
+    let view = crate::tasks::BoardView::of(&board, &set, &directory(), at(0));
+    let lines = view.lines(at(0)).into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+    assert!(lines.contains("told blocker: only the ant clears: checks failing: test"), "{lines}");
+    let member = view.members.iter().position(|m| m.ant == user("dev-a")).unwrap();
+    let hand = view.members[member].in_hand.iter().position(|h| h.task == task.id).unwrap();
+    assert!(
+        serde_json::to_value(&view).unwrap()["members"][member]["in_hand"][hand]["wait"]["told_blockers"][0]
+            == "checks failing: test"
+    );
+    assert!(
+        crate::tasks::show_lines(&set, &task, 7, &[], None, at(0)).join("\n").contains("wait blocker: told blocker")
     );
 }
 
@@ -302,6 +349,7 @@ fn the_boards_owner_replies_and_supplies_input_on_a_wait_naming_another() {
     task.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
+        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Person,
         on: Some("bob".to_owned()),

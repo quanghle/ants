@@ -60,6 +60,11 @@ pub(super) async fn list_board(
         let status = Resume::of(task, &colony, now).map_or_else(|| status.to_owned(), |resume| resume.label(now));
         let assignee = task.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
         let _ = write!(text, "\n- {} [{status}] P{} {assignee}: {}", task.id, task.priority, task.title);
+        if task.state == ants_proto::TaskState::Waiting
+            && let Some(marker) = task.wait.as_ref().and_then(ants_client::tasks::told_pull_blockers)
+        {
+            let _ = write!(text, " [{marker}]");
+        }
     }
     if shown.len() > MAX_LISTED {
         let _ = write!(text, "\n- and {} more", shown.len() - MAX_LISTED);
@@ -341,6 +346,11 @@ fn wait_lines(text: &mut String, task: &Task) {
         let state =
             wait.fired.as_ref().map_or_else(|| "armed".to_owned(), |f| format!("{:?}", f.outcome).to_lowercase());
         let _ = writeln!(text, "wait: {} ({state})", waited(&spec));
+        if task.state == ants_proto::TaskState::Waiting
+            && let Some(marker) = ants_client::tasks::told_pull_blockers(wait)
+        {
+            let _ = writeln!(text, "wait blocker: {marker}");
+        }
         if let Some(revision) = wait.revision.filter(|_| wait.is_armed()) {
             let _ = writeln!(text, "input wait revision: {revision}");
         }

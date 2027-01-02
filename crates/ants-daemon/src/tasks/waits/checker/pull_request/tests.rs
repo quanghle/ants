@@ -209,6 +209,48 @@ async fn a_pull_request_ready_by_the_first_check_wakes_the_ant_once_and_a_failur
 }
 
 #[tokio::test]
+async fn github_and_forgejo_told_blockers_mark_replacement_waits_and_a_new_check_clears_them() {
+    for url in ["https://github.com/o/r/pull/7", "https://forge.example/o/r/pulls/7"] {
+        let Some(fx) = Fixture::start().await else { return };
+        let forge = Arc::new(Forge::default());
+        let seen = |output: &str, act: &[&str]| json!({"output": output, "done": false, "state": "open", "act": act});
+        let failure = seen("o/r#7 is blocked:\n- checks failing: test", &["checks failing: test"]);
+        forge.answer("o/r#7", failure.clone());
+        let (task, fence, _) = fx.started("Fix a pull request", "m1").await;
+        let waits = || wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3));
+        park(&fx, &task, fence, waits()).await;
+        let history =
+            checked_with(&fx, &task, &BTreeMap::new(), through(&forge), |h| fired(h).is_some()).await.unwrap();
+        assert_eq!(history.task.wait.as_ref().unwrap().told_blockers, ["checks failing: test"]);
+        park(&fx, &task, fence, waits()).await;
+        let history = fx.task(&task).await;
+        assert_eq!(history.task.wait.as_ref().unwrap().told_blockers, ["checks failing: test"]);
+        let asked = forge.asked.locked().len();
+        let unchanged = async {
+            let mut checks = forge.checks.subscribe();
+            checks.wait_for(|checks| *checks > asked).await.unwrap();
+            quiet().await;
+            fx.task(&task).await
+        };
+        let history = checked_by(&fx, &BTreeMap::new(), through(&forge), unchanged).await;
+        assert!(history.task.wait.as_ref().unwrap().is_armed());
+        assert_eq!(history.task.wait.as_ref().unwrap().told_blockers, ["checks failing: test"]);
+        forge.answer("o/r#7", seen("o/r#7 is blocked:\n- checks running", &[]));
+        let history = checked_with(&fx, &task, &BTreeMap::new(), through(&forge), |h| {
+            h.task.wait.as_ref().is_some_and(|w| w.told_blockers.is_empty())
+        })
+        .await
+        .unwrap();
+        assert!(history.task.wait.as_ref().unwrap().told_blockers.is_empty());
+        assert!(history.task.wait.as_ref().unwrap().is_armed(), "a first check with no new act wakes nothing");
+        forge.answer("o/r#7", seen("o/r#7 is ready to merge", &["ready to merge"]));
+        let history =
+            checked_with(&fx, &task, &BTreeMap::new(), through(&forge), |h| fired(h).is_some()).await.unwrap();
+        assert!(history.task.wait.as_ref().unwrap().told_blockers.is_empty(), "ready to merge is not a blocker");
+    }
+}
+
+#[tokio::test]
 async fn a_url_of_no_forge_a_daemon_running_no_trails_or_no_trail_saved_can_never_fire_the_wait() {
     let Some(fx) = Fixture::start().await else { return };
     let forge = Arc::new(Forge::default());

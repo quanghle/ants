@@ -95,6 +95,7 @@ fn fired_review() -> (Task, ColonyEntry, ants_proto::WakeRecord) {
     let wait = Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
+        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Review,
         on: Some("head".to_owned()),

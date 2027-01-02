@@ -191,6 +191,7 @@ impl Rights<'_> {
             | TaskChange::AttemptTrailRun { .. }
             | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
+            | TaskChange::WaitMarked { .. }
             | TaskChange::WaitFired { .. } => return self.may_change_attempt(by, task, change, admin),
             _ if change.cuts_attempt() && by.ant().is_some() && by.ant() == live_ant => return Ok(()),
             TaskChange::InputSupplied { .. } => {

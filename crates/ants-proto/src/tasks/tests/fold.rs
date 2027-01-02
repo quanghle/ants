@@ -276,6 +276,53 @@ fn a_wait_set_on_a_waiting_task_replaces_the_armed_one_and_a_refused_one_leaves_
 }
 
 #[test]
+fn told_pull_request_blockers_follow_a_replacement_on_the_same_pull_and_attempt_only() {
+    let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
+    let mut active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 12;
+    let url = "https://github.com/o/r/pull/7";
+    let set = |minute, on: &str| {
+        let wait = WaitSpec { review_target: None, kind: WaitKind::PullRequest, on: Some(on.into()), deadline: at(50) };
+        fenced(event("sq-a", "dev-b", minute, TaskChange::WaitSet { wait }), 12)
+    };
+    let marked = |minute, blockers: &[&str]| {
+        fenced(
+            event(
+                "sq-a",
+                "dev-b",
+                minute,
+                TaskChange::WaitMarked { blockers: blockers.iter().map(|s| (*s).to_owned()).collect() },
+            ),
+            12,
+        )
+    };
+    let parked = Task::apply(Some(&active), &set(3, url)).unwrap();
+    let marked = Task::apply(Some(&parked), &marked(4, &["checks failing: test"])).unwrap();
+    let fired = fenced(
+        event(
+            "sq-a",
+            "dev-b",
+            5,
+            TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("told".into()), answered_by: None },
+        ),
+        12,
+    );
+    let fired = Task::apply(Some(&marked), &fired).unwrap();
+    let replacement = Task::apply(Some(&fired), &set(6, "https://GitHub.com/O/R/pull/7/files")).unwrap();
+    assert_eq!(replacement.wait.as_ref().unwrap().told_blockers, ["checks failing: test"]);
+    assert!(
+        Task::apply(Some(&replacement), &set(7, "https://github.com/o/r/pull/8"))
+            .unwrap()
+            .wait
+            .unwrap()
+            .told_blockers
+            .is_empty()
+    );
+    let stale = fenced(event("sq-a", "dev-b", 8, TaskChange::WaitMarked { blockers: vec!["other".into()] }), 11);
+    assert!(matches!(Task::apply(Some(&replacement), &stale), Err(TaskRefusal::Stale { .. })));
+}
+
+#[test]
 fn a_record_of_a_start_settles_its_fence_on_reading() {
     let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
     let start = started("dev-b", 2);

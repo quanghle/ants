@@ -20766,6 +20766,26 @@
             "type": "object"
           },
           {
+            "description": "The checker marks what the ant was told to clear on its armed pull request wait; empty clears the mark.",
+            "properties": {
+              "blockers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "op": {
+                "const": "wait_marked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "blockers"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The named person, a lead or the board's owner supplied the input requested by the armed wait of this revision.",
             "properties": {
               "input": {
@@ -27411,6 +27431,13 @@
             "description": "Blocking reviewers this round asks apart from policy, set by the keeper.",
             "items": {
               "$ref": "#/components/schemas/ForgeMember"
+            },
+            "type": "array"
+          },
+          "told_blockers": {
+            "description": "Pull request blockers the attempt's last wake told it to clear. Kept on a replacement wait on the same pull\nrequest; a check that sees a different state updates it. Empty means none known, not that none exist.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
