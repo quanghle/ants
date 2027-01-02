@@ -145,9 +145,8 @@ mod platform {
 
     fn failure(status: i32, key: &str, keychain: Option<&CFType>) -> Error {
         match status {
-            -128 => Error::Denied,
-            // Legacy ACL and keychain-lock failures overlap; inspect the keychain status before classifying.
-            -25308 | -25293 | -60007 => auth_failure(key, keychain, true),
+            // Cancellation can also report a legacy ACL or keychain lock; inspect the item before classifying.
+            -128 | -25308 | -25293 | -60007 => auth_failure(key, keychain, true),
             -60008 => auth_failure(key, keychain, false),
             -25291 | -25307 => Error::Unavailable,
             _ => Error::Unavailable,
@@ -202,6 +201,7 @@ mod platform {
         use super::*;
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        static TEST: Mutex<()> = Mutex::new(());
 
         #[derive(Clone, Default)]
         struct Progress(Arc<Mutex<&'static str>>);
@@ -319,6 +319,14 @@ mod platform {
                 assert_eq!(unsafe { SecKeychainLock(self.keychain.as_CFTypeRef().cast_mut().cast()) }, errSecSuccess);
                 interaction.restore().unwrap();
             }
+
+            fn state(&self) -> (OSStatus, u32) {
+                let mut status = 0;
+                // SAFETY: the fixture owns the keychain and status is a live output.
+                let result =
+                    unsafe { SecKeychainGetStatus(self.keychain.as_CFTypeRef().cast_mut().cast(), &mut status) };
+                (result, status)
+            }
         }
 
         impl Drop for Keychain {
@@ -339,11 +347,16 @@ mod platform {
 
         #[test]
         fn no_interaction_lookup_reads_and_bounds_legacy_locked_and_untrusted_items() {
+            let _test = TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            bounded(exercise_keychain);
+        }
+
+        fn bounded(exercise: impl FnOnce(&Progress) + Send + 'static) {
             let progress = Progress::default();
             let worker_progress = progress.clone();
             let (tx, rx) = mpsc::channel();
             let worker = std::thread::spawn(move || {
-                exercise_keychain(&worker_progress);
+                exercise(&worker_progress);
                 let _ = tx.send(());
             });
             let timeout = Duration::from_secs(30);
@@ -364,6 +377,8 @@ mod platform {
             progress.set("SecKeychainGetUserInteractionAllowed (initial)");
             // SAFETY: previous is a live Boolean output.
             assert_eq!(unsafe { SecKeychainGetUserInteractionAllowed(&mut previous) }, errSecSuccess);
+            assert_eq!(keychain.state().0, errSecSuccess);
+            assert_ne!(keychain.state().1 & 1, 0);
             progress.set("get_in (missing)");
             assert_eq!(get_in(&key, Some(&keychain.keychain)), Ok(None));
             keychain.add(&key, true);
@@ -372,11 +387,16 @@ mod platform {
             let denied = nkeys::KeyPair::new_user().public_key();
             keychain.add(&denied, false);
             progress.set("get_in (untrusted)");
+            raw_lookup("untrusted", &denied, &keychain);
             assert_eq!(get_in(&denied, Some(&keychain.keychain)), Err(Error::Denied));
             keychain.lock();
+            assert_eq!(keychain.state().0, errSecSuccess);
+            assert_eq!(keychain.state().1 & 1, 0);
             progress.set("get_in (locked)");
+            raw_lookup("locked trusted", &key, &keychain);
             assert_eq!(get_in(&key, Some(&keychain.keychain)), Err(Error::Locked));
             progress.set("get_in (locked untrusted)");
+            raw_lookup("locked untrusted", &denied, &keychain);
             assert_eq!(get_in(&denied, Some(&keychain.keychain)), Err(Error::Locked));
             let mut after = 0;
             // SAFETY: after is a live Boolean output.
@@ -397,6 +417,88 @@ mod platform {
             // SAFETY: after is a live Boolean output.
             assert_eq!(unsafe { SecKeychainGetUserInteractionAllowed(&mut after) }, errSecSuccess);
             assert_eq!(after, 0);
+        }
+
+        fn raw_lookup(label: &str, key: &str, keychain: &Keychain) -> (OSStatus, OSStatus, Option<OSStatus>) {
+            let lock = INTERACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut interaction = Interaction::disable(&lock).unwrap();
+            let mut data = std::ptr::null();
+            let query_data = query(key, Some(&keychain.keychain), false);
+            // SAFETY: the query and data output are live; the successful result is released below.
+            let data_status = unsafe { SecItemCopyMatching(query_data.as_concrete_TypeRef(), &mut data) };
+            if data_status == errSecSuccess && !data.is_null() {
+                // SAFETY: a successful lookup returned an owned data object.
+                unsafe { core_foundation::base::CFRelease(data) };
+            }
+            let mut item = std::ptr::null();
+            let query_reference = query(key, Some(&keychain.keychain), true);
+            // SAFETY: the query and item output are live; the successful result is released below.
+            let reference_status = unsafe { SecItemCopyMatching(query_reference.as_concrete_TypeRef(), &mut item) };
+            let mut item_keychain_status = None;
+            if reference_status == errSecSuccess && !item.is_null() {
+                let mut item_keychain = std::ptr::null_mut();
+                // SAFETY: the reference was returned by a successful lookup; the keychain output is live.
+                let status = unsafe { SecKeychainItemCopyKeychain(item.cast_mut().cast(), &mut item_keychain) };
+                item_keychain_status = Some(status);
+                if status == errSecSuccess && !item_keychain.is_null() {
+                    // SAFETY: a successful copy returned an owned keychain.
+                    unsafe { core_foundation::base::CFRelease(item_keychain.cast()) };
+                }
+                // SAFETY: a successful lookup returned an owned reference.
+                unsafe { core_foundation::base::CFRelease(item) };
+            }
+            interaction.restore().unwrap();
+            eprintln!(
+                "{label}: data={data_status}, reference={reference_status}, item_keychain={item_keychain_status:?}, keychain={:?}",
+                keychain.state()
+            );
+            (data_status, reference_status, item_keychain_status)
+        }
+
+        fn guarded_failure(status: OSStatus, key: &str, keychain: &Keychain) -> Error {
+            let lock = INTERACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut interaction = Interaction::disable(&lock).unwrap();
+            let result = failure(status, key, Some(&keychain.keychain));
+            interaction.restore().unwrap();
+            result
+        }
+
+        #[test]
+        fn canceled_lookup_uses_the_keychain_to_distinguish_locked_from_denied() {
+            let _test = TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            bounded(exercise_canceled);
+        }
+
+        fn exercise_canceled(progress: &Progress) {
+            let keychain = Keychain::new(progress);
+            let key = nkeys::KeyPair::new_user().public_key();
+            keychain.add(&key, true);
+            let denied = nkeys::KeyPair::new_user().public_key();
+            keychain.add(&denied, false);
+            assert_eq!(keychain.state().0, errSecSuccess);
+            assert_ne!(keychain.state().1 & 1, 0);
+            progress.set("raw_lookup (canceled trusted)");
+            assert_eq!(
+                raw_lookup("canceled trusted", &key, &keychain),
+                (errSecSuccess, errSecSuccess, Some(errSecSuccess))
+            );
+            progress.set("failure (canceled unlocked)");
+            assert_eq!(guarded_failure(-128, &key, &keychain), Error::Denied);
+            assert_eq!(guarded_failure(-128, &denied, &keychain), Error::Denied);
+            assert_eq!(guarded_failure(-128, "missing", &keychain), Error::Unavailable);
+            keychain.lock();
+            assert_eq!(keychain.state().0, errSecSuccess);
+            assert_eq!(keychain.state().1 & 1, 0);
+            progress.set("raw_lookup (canceled locked trusted)");
+            assert_eq!(raw_lookup("canceled locked trusted", &key, &keychain).1, errSecSuccess);
+            progress.set("failure (canceled locked)");
+            assert_eq!(guarded_failure(-128, &key, &keychain), Error::Locked);
+            assert_eq!(guarded_failure(-128, &denied, &keychain), Error::Locked);
+            assert_eq!(guarded_failure(-25308, "missing", &keychain), Error::Unavailable);
+            assert_eq!(guarded_failure(-60008, "missing", &keychain), Error::Unavailable);
+            assert_eq!(guarded_failure(-25291, &key, &keychain), Error::Unavailable);
+            assert_eq!(guarded_failure(-25307, &key, &keychain), Error::Unavailable);
+            assert_eq!(guarded_failure(-1, &key, &keychain), Error::Unavailable);
         }
     }
 }

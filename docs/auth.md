@@ -71,7 +71,8 @@ backend never prompts or launches login. Unlock the keychain or keyring separate
 Renew credentials with Ants; a new device or issuer under the same name needs fresh selection.
 A user JWT with a malformed or future `nbf` (not-before) claim is refused before a stored
 key is read. macOS disables legacy Keychain user interaction for the lookup and restores the previous process setting;
-a locked keychain reports locked when known, while ambiguous authorization failures are unavailable. Linux checks
+a locked keychain reports locked when known, even if Security reports user cancellation; a known unlocked keychain
+reports denied when access is refused, while ambiguous authorization failures are unavailable. Linux checks
 Secret Service collections before searching: if none is exposed it reports missing, and if all are locked it reports
 locked without searching or prompting. It reads through one noninteractive D-Bus connection without an external
 helper or an unlock or consent prompt. If an exact search finds no entry and a collection is locked, it reports locked
