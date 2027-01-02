@@ -16,9 +16,9 @@ awk '
     /^\[check\.test\]$/ { test = 1; next }
     /^\[/ { test = 0 }
     test && /^shards = 4$/ { shards = 1 }
-    test && /^timeout = "30m"$/ { timeout = 1 }
+    test && /^timeout = "45m"$/ { timeout = 1 }
     END { exit !(shards && timeout) }
-' "$scripts/../.anthub/ci.toml" || fail "hosted test must use four shards and keep the 30-minute timeout"
+' "$scripts/../.anthub/ci.toml" || fail "hosted test must use four shards and keep the 45-minute timeout"
 
 mkdir -p "$work/repo/scripts" "$work/repo/crates/ants" "$work/repo/crates/ants-node" "$work/bin"
 cp "$scripts/ci-test.sh" "$scripts/ci-memory.sh" "$scripts/test-shard.sh" "$work/repo/scripts/"

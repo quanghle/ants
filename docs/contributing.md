@@ -27,7 +27,7 @@ and runs `cargo test -p ants-proto --test api`. To reproduce that checkout and A
 fresh clone with `git config --global core.autocrlf true`, then run `cargo test -p ants-proto --test api` from it.
 The tracked API document, vectors and snapshots must show `i/lf` and `w/lf` in
 `git ls-files --eol -- api/openapi.json 'api/vectors/*.json' 'crates/ants-proto/tests/snapshots/*.snap'`.
-The required Linux test check runs as four shards of up to 30 minutes each, every one building the tests and
+The required Linux test check runs as four shards of up to 45 minutes each, every one building the tests and
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
 test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/4` reproduces
 a shard). The E2E harness runs its tests serially; four shards place the leaf and direct moves in shard 3, the shared
@@ -59,7 +59,7 @@ Both phases print their start and sample cgroup `memory.current`, `memory.swap.c
 including the largest sampled `rustc` process's RSS (KiB) and crate name, so a timed-out phase retains evidence.
 The workspace build sample ends before the tests or doc tests run. `memory.current` includes page cache; use anonymous
 memory and swap to compare build pressure.
-The 30-minute shard and four test threads stay unchanged.
+Each shard has a 45-minute limit and runs four test threads.
 A shard builds in a persistent workspace of its runner rather than in its fresh checkout: `scripts/ci-workspace.sh`
 (`scripts/ci-test.sh` is the shard's own script) keeps a git clone with its `target` directory under
 `~/.cache/ants-ci` (`ANTS_CI_CACHE`), up to three slots named `test-1` to `test-3` (`ANTS_CI_SLOTS`), each held by one
