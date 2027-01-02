@@ -1005,23 +1005,28 @@ mod tests {
     /// with what the signer did.
     async fn signing<T>(server: &Server, config: &Path, asking: impl Future<Output = T>) -> (T, Vec<(UserId, Event)>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let options = Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
-        let report = move |r: &AntRequest, e: &Event| drop(tx.send((r.name.clone(), e.clone())));
-        let team = server.dir().join("auth");
-        let serving = Box::pin(serve(&server.url, &team, None, &options, report, pending()));
-        let out = timeout(WAIT * 2, async {
-            tokio::select! {
-                r = serving => panic!("the signer stopped: {r:?}"),
-                out = asking => out,
-            }
-        })
-        .await
-        .unwrap();
+        let out = timeout(WAIT * 2, run_signer(server, config, tx, asking)).await.unwrap();
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
         (out, events)
+    }
+
+    async fn run_signer<T>(
+        server: &Server,
+        config: &Path,
+        tx: mpsc::UnboundedSender<(UserId, Event)>,
+        asking: impl Future<Output = T>,
+    ) -> T {
+        let options = Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
+        let report = move |r: &AntRequest, e: &Event| drop(tx.send((r.name.clone(), e.clone())));
+        let team = server.dir().join("auth");
+        let serving = Box::pin(serve(&server.url, &team, None, &options, report, pending()));
+        tokio::select! {
+            r = serving => panic!("the signer stopped: {r:?}"),
+            out = asking => out,
+        }
     }
 
     struct Manager {
@@ -1248,21 +1253,38 @@ mod tests {
         let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
         let lead = Manager::new(&server).await;
         let unanswered = Arc::new(tokio::sync::Notify::new());
+        const PHASE: Duration = Duration::from_secs(60);
+        let (tx, mut events) = mpsc::unbounded_channel();
         let asked = async {
-            // Wait for the signer to handle the failed publish before bringing the hub up.
-            unanswered.notified().await;
-            let stream = bus::ensure_stream(&js).await.unwrap();
-            crate::test_support::undecided_request(&stream).await;
+            timeout(PHASE, unanswered.notified()).await.expect("signer never left the failed publish unanswered");
+            let stream = timeout(PHASE, bus::ensure_stream(&js)).await.expect("hub stream creation timed out").unwrap();
+            let event = timeout(PHASE, events.recv()).await.expect("signer never reported the stored approval");
+            let Some((name, Event::Asked { id, .. })) = event else {
+                panic!("expected an approval request, got {event:?}");
+            };
+            assert_eq!(name, p("lead-a"));
+            (stream, id)
         };
         let user = KeyPair::new_user();
         let asking = async {
             tokio::select! {
-                answer = lead.ask_for("lead-a", "{}", &user, WAIT * 3) => panic!("answered: {answer:?}"),
-                () = asked => {}
+                answer = lead.ask_for("lead-a", "{}", &user, PHASE * 5) => panic!("answered: {answer:?}"),
+                stored = asked => stored,
             }
         };
-        let ((), events) = UNANSWERED.scope(unanswered.clone(), signing(&server, &config, Box::pin(asking))).await;
-        assert!(matches!(&events[..], [(_, Event::Asked { .. })]), "{events:?}");
+        let (stream, id) =
+            UNANSWERED.scope(unanswered.clone(), run_signer(&server, &config, tx, Box::pin(asking))).await;
+        timeout(PHASE, async {
+            let requests = crate::tools::requests(&stream).await.unwrap();
+            let [(_, request)] = requests.as_slice() else {
+                panic!("expected one stored approval, got {}", requests.len());
+            };
+            assert_eq!(request.id, id);
+            assert!(crate::tools::decision(&stream, request).await.unwrap().is_none());
+        })
+        .await
+        .expect("checking the stored approval timed out");
+        assert!(events.try_recv().is_err(), "unexpected additional signer event");
     }
 
     /// Behind a leaf node whose uplink the hub would refuse with one more ant, a request is refused at once, before
