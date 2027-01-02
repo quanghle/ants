@@ -176,7 +176,7 @@ async fn title_context(
     title: &ThreadTitle,
 ) -> ApiResult<(Option<(UserId, UserId)>, bool)> {
     let messages =
-        find_message(r.js, r.principal, None, Some(thread), MessageRange::default(), usize::MAX, MessageMode::Messages)
+        find_message(r.js, r.principal, None, Some(thread), MessageRange::default(), usize::MAX, MessageMode::Title)
             .await?;
     let mut parties = None;
     let mut suggested = false;

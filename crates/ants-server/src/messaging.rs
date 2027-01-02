@@ -33,6 +33,23 @@ use crate::{ApiResult, Body, decode, failure, json, listener_auth::Principal, qu
 mod metadata;
 mod search;
 
+const RECENT_MESSAGES: u64 = 256;
+
+pub(crate) fn newest_windows(head: u64) -> impl Iterator<Item = (u64, u64)> {
+    let mut end = head;
+    let mut size = RECENT_MESSAGES;
+    std::iter::from_fn(move || {
+        if end == 0 {
+            return None;
+        }
+        let start = end.saturating_sub(size - 1).max(1);
+        let window = (start, end);
+        end = start - 1;
+        size = size.saturating_mul(2);
+        Some(window)
+    })
+}
+
 pub(crate) async fn handle(
     route: &Route,
     path: &str,
@@ -496,27 +513,7 @@ async fn decision(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         decision.decision.get("verdict").cloned().ok_or_else(|| failure(ErrorCode::InvalidRequest))?,
     )
     .map_err(|_| failure(ErrorCode::InvalidRequest))?;
-    let mut found = None;
-    reading::read_back(
-        js,
-        "",
-        Reading::Gets,
-        subject::ALL_APPROVAL_REQUESTS,
-        DeliverPolicy::All,
-        |_, _, subject, payload| {
-            if let Ok(request) = serde_json::from_slice::<ApprovalRequest>(payload)
-                && request.id == id
-                && request.check_subject(subject).is_ok()
-            {
-                found = Some(request);
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        },
-    )
-    .await
-    .map_err(unavailable)?;
-    let request = found.ok_or_else(|| failure(ErrorCode::NotFound))?;
+    let request = approval_request(js, id).await?.ok_or_else(|| failure(ErrorCode::NotFound))?;
     if !matches!(principal.role, api::Role::Human | api::Role::Admin | api::Role::Web | api::Role::Server) {
         return Err(failure(ErrorCode::Forbidden));
     }
@@ -554,6 +551,30 @@ async fn decision(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         Err(e) => return Err(unavailable(e)),
     }
     json(api::Decision { id: id.to_string(), decision: serde_json::to_value(decision).map_err(unavailable)? })
+}
+
+async fn approval_request(js: &jetstream::Context, id: Uuid) -> ApiResult<Option<ApprovalRequest>> {
+    let mut found = None;
+    let start =
+        id_start(id).map(|at| DeliverPolicy::ByStartTime { start_time: std::time::SystemTime::from(at).into() });
+    for policy in [start, Some(DeliverPolicy::All)].into_iter().flatten() {
+        reading::read_back(js, "", Reading::Gets, subject::ALL_APPROVAL_REQUESTS, policy, |_, _, subject, payload| {
+            if let Ok(request) = serde_json::from_slice::<ApprovalRequest>(payload)
+                && request.id == id
+                && request.check_subject(subject).is_ok()
+            {
+                found = Some(request);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })
+        .await
+        .map_err(unavailable)?;
+        if found.is_some() {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 async fn queue(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
@@ -1166,10 +1187,24 @@ enum MessageMode {
     Inbox,
     InboxReplay,
     Messages,
+    Title,
     ThreadReplay,
     LatestThread,
     LatestInbox,
     LatestMessages,
+}
+
+pub(crate) fn thread_start(thread: &ThreadId) -> Option<DateTime<Utc>> {
+    thread.started_at().and_then(|at| at.checked_sub_signed(ants_client::client::threads::THREAD_START_SLACK))
+}
+
+fn id_start(id: Uuid) -> Option<DateTime<Utc>> {
+    if id.get_version_num() != 7 {
+        return None;
+    }
+    let (secs, nanos) = id.get_timestamp()?.to_unix();
+    DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+        .and_then(|at| at.checked_sub_signed(ants_client::client::threads::THREAD_START_SLACK))
 }
 
 fn message_filters(
@@ -1179,16 +1214,34 @@ fn message_filters(
     mode: MessageMode,
 ) -> Vec<String> {
     if let Some(thread) = thread {
+        if matches!(mode, MessageMode::Title) {
+            return vec![subject::ALL_INBOXES.to_owned()];
+        }
+        if principal.role != api::Role::Ant {
+            return vec![
+                subject::notes_of(thread),
+                subject::ALL_INBOXES.to_owned(),
+                subject::ALL_CHANNELS.to_owned(),
+                format!("ants.timeline.{thread}.*"),
+                subject::ALL_APPROVALS.to_owned(),
+                subject::DEAD_ALL.to_owned(),
+            ];
+        }
         vec![
             subject::notes_of(thread),
-            subject::ALL_INBOXES.to_owned(),
+            subject::inbox_of(&principal.user.id),
+            subject::inbox_from(&principal.user.id),
             subject::ALL_CHANNELS.to_owned(),
             format!("ants.timeline.{thread}.*"),
-            subject::ALL_APPROVALS.to_owned(),
-            subject::DEAD_ALL.to_owned(),
+            subject::approvals(&principal.user.id),
+            subject::approval_decisions_of(Some(&principal.user.id)),
+            subject::dead(&principal.user.id),
         ]
-    } else if id.is_some()
-        || principal.role == api::Role::Human
+    } else if matches!(mode, MessageMode::Inbox | MessageMode::InboxReplay | MessageMode::LatestInbox) {
+        vec![subject::inbox_of(principal.assistant_of.as_ref().unwrap_or(&principal.user.id))]
+    } else if id.is_some() {
+        vec![subject::ALL.to_owned()]
+    } else if principal.role == api::Role::Human
         || principal.role == api::Role::Admin
         || principal.role == api::Role::Web
         || principal.role == api::Role::Server
@@ -1234,6 +1287,12 @@ struct FoundMessage {
     body: serde_json::Value,
 }
 
+#[derive(Clone, Copy)]
+struct MessageTarget<'a> {
+    id: Option<Uuid>,
+    thread: Option<&'a ThreadId>,
+}
+
 impl MessageRange {
     fn through(after: Option<u64>, head: u64) -> Self {
         Self { after, through: Some(head) }
@@ -1250,6 +1309,11 @@ async fn find_message(
     mode: MessageMode,
 ) -> ApiResult<Vec<FoundMessage>> {
     let MessageRange { after, through } = range;
+    if matches!(mode, MessageMode::Inbox | MessageMode::InboxReplay | MessageMode::LatestInbox)
+        || (id.is_none() && thread.is_none() && matches!(mode, MessageMode::LatestMessages))
+    {
+        return newest_scoped(js, principal, after, through, limit, mode).await;
+    }
     let last = if let Some(last) = through {
         last
     } else {
@@ -1257,27 +1321,117 @@ async fn find_message(
             .await
             .map_err(|e| unavailable(format!("finding the last ANTS stream sequence: {e:#}")))?
     };
+    let last = if after.is_some()
+        && ((thread.is_some() && !matches!(mode, MessageMode::ThreadReplay)) || matches!(mode, MessageMode::Inbox))
+    {
+        last.min(after.unwrap_or_default().saturating_sub(1))
+    } else {
+        last
+    };
+    if last == 0 {
+        return Ok(Vec::new());
+    }
+    if after.is_none()
+        && (thread.is_some() || matches!(mode, MessageMode::Inbox | MessageMode::LatestInbox))
+        && !matches!(mode, MessageMode::ThreadReplay | MessageMode::InboxReplay | MessageMode::Title)
+        && last > RECENT_MESSAGES
+    {
+        let start = last - RECENT_MESSAGES + 1;
+        let recent = find_message_window(
+            js,
+            principal,
+            MessageTarget { id, thread },
+            Some(DeliverPolicy::ByStartSequence { start_sequence: start }),
+            last,
+            limit,
+            mode,
+        )
+        .await?;
+        if recent.len() == limit {
+            return Ok(recent);
+        }
+    }
+    let start = if let Some(id) = id {
+        id_start(id).map(|at| DeliverPolicy::ByStartTime { start_time: std::time::SystemTime::from(at).into() })
+    } else if let Some(thread) = thread.filter(|_| !matches!(mode, MessageMode::ThreadReplay)) {
+        thread_start(thread).map(|at| DeliverPolicy::ByStartTime { start_time: std::time::SystemTime::from(at).into() })
+    } else if matches!(mode, MessageMode::Inbox) {
+        None
+    } else {
+        after.map(|seq| DeliverPolicy::ByStartSequence { start_sequence: seq.saturating_add(1) })
+    };
+    let mut found = find_message_window(js, principal, MessageTarget { id, thread }, start, last, limit, mode).await?;
+    if found.is_empty()
+        && start.is_some()
+        && (id.is_some() || (thread.is_some() && !matches!(mode, MessageMode::ThreadReplay)))
+    {
+        found = find_message_window(js, principal, MessageTarget { id, thread }, None, last, limit, mode).await?;
+    }
+    Ok(found)
+}
+
+async fn newest_scoped(
+    js: &jetstream::Context,
+    principal: &Principal,
+    after: Option<u64>,
+    through: Option<u64>,
+    limit: usize,
+    mode: MessageMode,
+) -> ApiResult<Vec<FoundMessage>> {
+    let head = if let Some(head) = through {
+        head
+    } else {
+        reading::last_sequence(js, "", Reading::Gets, STREAM).await.map_err(unavailable)?
+    };
+    let target = MessageTarget { id: None, thread: None };
+    if matches!(mode, MessageMode::InboxReplay) {
+        let start = after.map(|seq| DeliverPolicy::ByStartSequence { start_sequence: seq.saturating_add(1) });
+        return find_message_window(js, principal, target, start, head, limit, mode).await;
+    }
+    let head = if matches!(mode, MessageMode::Inbox) {
+        after.map_or(head, |seq| head.min(seq.saturating_sub(1)))
+    } else {
+        head
+    };
+    let mut found = Vec::new();
+    for (start, end) in newest_windows(head) {
+        let window = find_message_window(
+            js,
+            principal,
+            target,
+            Some(DeliverPolicy::ByStartSequence { start_sequence: start }),
+            end,
+            limit,
+            mode,
+        )
+        .await?;
+        found.extend(window);
+        if found.len() >= limit {
+            break;
+        }
+    }
+    Ok(message_page(found, None, limit, mode))
+}
+
+async fn find_message_window(
+    js: &jetstream::Context,
+    principal: &Principal,
+    target: MessageTarget<'_>,
+    start: Option<DeliverPolicy>,
+    last: u64,
+    limit: usize,
+    mode: MessageMode,
+) -> ApiResult<Vec<FoundMessage>> {
+    let MessageTarget { id, thread } = target;
     let mut found = Vec::<FoundMessage>::new();
     let mut decisions = BTreeMap::new();
     for filter in message_filters(principal, id, thread, mode) {
         reading::read_back_until(
             js,
             &filter,
-            if (thread.is_some() && !matches!(mode, MessageMode::ThreadReplay)) || matches!(mode, MessageMode::Inbox) {
-                DeliverPolicy::All
-            } else {
-                after.map_or(DeliverPolicy::All, |seq| DeliverPolicy::ByStartSequence {
-                    start_sequence: seq.saturating_add(1),
-                })
-            },
+            start.unwrap_or(DeliverPolicy::All),
             last,
             |seq, stored_at, subject, payload| {
-                if ((thread.is_some() && !matches!(mode, MessageMode::ThreadReplay))
-                    || matches!(mode, MessageMode::Inbox))
-                    && after.is_some_and(|after| seq >= after)
-                {
-                    return ControlFlow::Continue(());
-                }
                 if !can_read(principal, subject) || found.iter().any(|message| message.rev == seq) {
                     return ControlFlow::Continue(());
                 }
@@ -1299,7 +1453,8 @@ async fn find_message(
                     }
                 }
                 if matches!(mode, MessageMode::Inbox | MessageMode::InboxReplay | MessageMode::LatestInbox)
-                    && subject::parse_inbox(subject).is_none_or(|(to, _)| to != principal.user.id)
+                    && subject::parse_inbox(subject)
+                        .is_none_or(|(to, _)| to != *principal.assistant_of.as_ref().unwrap_or(&principal.user.id))
                 {
                     return ControlFlow::Continue(());
                 }
@@ -1794,25 +1949,35 @@ async fn channel_snapshot(
     head: u64,
 ) -> ApiResult<(api::EntityKind, Vec<api::Entity>, u64)> {
     let mut entries = Vec::new();
-    reading::read_back_until(
-        js,
-        subject::ALL_CHANNELS,
-        after
-            .map_or(DeliverPolicy::All, |seq| DeliverPolicy::ByStartSequence { start_sequence: seq.saturating_add(1) }),
-        head,
-        |rev, _, subject, payload| {
-            if subject::parse_chan(subject).is_some_and(|(id, _)| id == *channel)
-                && can_read(principal, subject)
-                && let Some((message, body)) = stored_message(payload, subject)
-                && let Some(entity) = message_entity(FoundMessage { rev, subject: subject.to_owned(), message, body })
-            {
-                entries.push(entity);
-            }
-            ControlFlow::Continue(())
-        },
-    )
-    .await
-    .map_err(unavailable)?;
+    let windows =
+        if let Some(after) = after { vec![(after.saturating_add(1), head)] } else { newest_windows(head).collect() };
+    for (start, end) in windows {
+        if start > end {
+            continue;
+        }
+        reading::read_back_until(
+            js,
+            &subject::chan_room(channel),
+            DeliverPolicy::ByStartSequence { start_sequence: start },
+            end,
+            |rev, _, subject, payload| {
+                if subject::parse_chan(subject).is_some_and(|(id, _)| id == *channel)
+                    && can_read(principal, subject)
+                    && let Some((message, body)) = stored_message(payload, subject)
+                    && let Some(entity) =
+                        message_entity(FoundMessage { rev, subject: subject.to_owned(), message, body })
+                {
+                    entries.push(entity);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        if after.is_none() && entries.len() >= 100 {
+            break;
+        }
+    }
     entries.sort_by_key(|entity| entity.rev);
     if after.is_none() && entries.len() > 100 {
         entries.drain(..entries.len() - 100);
@@ -2722,6 +2887,7 @@ async fn lookup(kv: &DirectKv, key: &str, colony: &crate::state::Colony) -> ApiR
     if colony.home_lookup_failure() {
         return Ok(api::Lookup::Unavailable { key: key.into() });
     }
+
     let _ = colony;
     Ok(match kv.lookup_last(key).await {
         Ok((Lookup::Value(value), revision)) => {
@@ -2730,4 +2896,17 @@ async fn lookup(kv: &DirectKv, key: &str, colony: &crate::state::Colony) -> ApiR
         Ok((Lookup::NoValue, revision)) => api::Lookup::Absent { key: key.into(), revision },
         _ => api::Lookup::Unavailable { key: key.into() },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_start_bounds_allow_sender_clock_skew() {
+        let id = Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1_700_000_000, 0));
+        let timestamp = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(id_start(id), timestamp.checked_sub_signed(ants_client::client::threads::THREAD_START_SLACK));
+        assert!(id_start(Uuid::nil()).is_none());
+    }
 }

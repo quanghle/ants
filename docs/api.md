@@ -194,9 +194,9 @@ belongs on the subject: a duplicated field of another variant cannot change the 
 decodes as the subject's variant. The same validation applies to channel snapshots and aggregate `GET …/messages`;
 forged records are absent both live and after reconnect. `GET …/messages/search` and `GET …/threads` use this validation
 for stored messages too; rejected rows do not appear in search pages, consume their limit or contribute to thread listings.
-An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A
-message write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the
-first successful response for repeated writes with the same key and bytes; a changed body returns
+An inbox is confined to its authenticated recipient (an assistant reads its human's inbox); human, admin, web and
+assistant reads may traverse the colony. A message write pins its sender to the authenticated principal and its id to
+`Idempotency-Key`. The service keeps the first successful response for repeated writes with the same key and bytes; a changed body returns
 `409 idempotency_conflict`.
 Thread history, snapshots, replay and live delivery include an approval decision only when a valid request stored
 earlier for the same ant belongs to that thread, even if the request was stored before the cursor; a missing request,

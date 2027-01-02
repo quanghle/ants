@@ -656,7 +656,26 @@ pub(crate) async fn history(
     limit: usize,
 ) -> Result<ants_proto::api::Page<ants_proto::api::SequencedMessage>> {
     let head = head(js, Source::Messages).await?;
-    let mut rows = Rows::open(js, Source::Messages, 0, head.pos).await?;
+    if before.is_none() && after.is_none() && (scope.as_str() == "messages" || scope.as_str().starts_with("channel:")) {
+        return newest_history(js, scope, principal, limit, head.pos).await;
+    }
+    let (filter, at) = match scope.as_str().split_once(':') {
+        Some(("channel", id)) => (ants_proto::subject::chan_room(&id.parse()?), Position::all()),
+        Some(("inbox", id)) => (ants_proto::subject::inbox_of(&id.parse()?), Position::all()),
+        Some(("thread", id)) => {
+            let thread = id.parse::<ants_proto::ThreadId>()?;
+            let at = crate::messaging::thread_start(&thread).map_or_else(Position::all, Position::since);
+            (ants_proto::subject::ALL.to_owned(), at)
+        }
+        _ => (ants_proto::subject::ALL.to_owned(), Position::all()),
+    };
+    let mut rows = Rows {
+        gets: match js.filter(|_| head.pos != 0) {
+            Some(js) => Some(Gets::open(js, ants_proto::STREAM, filter, at).await?),
+            None => None,
+        },
+        head: head.pos,
+    };
     let mut page = VecDeque::new();
     let mut found = before.is_none() && after.is_none();
     let mut requests = ApprovalRequests::default();
@@ -705,6 +724,65 @@ pub(crate) async fn history(
     } else {
         None
     };
+    Ok(ants_proto::api::Page {
+        items: page
+            .into_iter()
+            .map(|(_, seq, message, stored_at)| ants_proto::api::SequencedMessage {
+                message,
+                seq,
+                stored_at: Some(stored_at),
+            })
+            .collect(),
+        next_cursor,
+    })
+}
+
+async fn newest_history(
+    js: Option<&jetstream::Context>,
+    scope: &Scope,
+    principal: &Principal,
+    limit: usize,
+    head: u64,
+) -> Result<ants_proto::api::Page<ants_proto::api::SequencedMessage>> {
+    let Some(js) = js else {
+        return Ok(ants_proto::api::Page { items: Vec::new(), next_cursor: None });
+    };
+    let filter = if let Some(("channel", id)) = scope.as_str().split_once(':') {
+        ants_proto::subject::chan_room(&id.parse()?)
+    } else {
+        ants_proto::subject::ALL.to_owned()
+    };
+    let mut page = VecDeque::new();
+    let mut requests = ApprovalRequests::default();
+    for (start, end) in crate::messaging::newest_windows(head) {
+        let mut rows = Rows {
+            gets: Some(Gets::open(js, ants_proto::STREAM, filter.clone(), Position::from_seq(start)).await?),
+            head: end,
+        };
+        while let Some(row) = rows.next().await? {
+            let Some(entity) =
+                scoped_entity(Some(js), scope, Source::Messages, &row, principal, &mut requests, Some(head)).await?
+            else {
+                continue;
+            };
+            let Ok(body) = serde_json::from_slice::<Message>(&row.payload) else { continue };
+            page.push_back((entity.key, entity.rev, body, row.stored_at));
+        }
+        if page.len() > limit {
+            break;
+        }
+    }
+    let more = page.len() > limit;
+    let mut newest = page.into_iter().collect::<Vec<_>>();
+    newest.sort_by_key(|(_, seq, _, _)| *seq);
+    if more {
+        page = newest.into_iter().rev().take(limit + 1).collect();
+        page.make_contiguous().reverse();
+        page.pop_front();
+    } else {
+        page = newest.into();
+    }
+    let next_cursor = more.then(|| page.front().map(|(key, _, _, _)| key.clone())).flatten();
     Ok(ants_proto::api::Page {
         items: page
             .into_iter()

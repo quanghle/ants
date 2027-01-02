@@ -3125,6 +3125,88 @@ async fn assert_unanswered(
     assert!(!read().await.unwrap().items.iter().any(|item| item["id"] == envelope.id.to_string()));
 }
 
+async fn send_timeout_proxy(
+    proxy: tokio::net::TcpListener,
+    address: std::net::SocketAddr,
+    sent: tokio::sync::mpsc::UnboundedSender<(String, Vec<u8>)>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        while let Some(result) = connections.try_join_next() {
+            result.unwrap();
+        }
+        let (mut input, _) = proxy.accept().await.unwrap();
+        let (sent, first) = (sent.clone(), first.clone());
+        connections.spawn(async move {
+            let mut output = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                input.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let headers = String::from_utf8(head.clone()).unwrap();
+            let header = |key: &str| {
+                headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case(key).then(|| value.trim().to_owned())
+                })
+            };
+            let length = header("content-length").map_or(0, |value| value.parse::<usize>().unwrap());
+            let mut body = vec![0; length];
+            input.read_exact(&mut body).await.unwrap();
+            output.write_all(&head).await.unwrap();
+            output.write_all(&body).await.unwrap();
+            let message = headers.starts_with("POST ")
+                && headers.lines().next().unwrap().split_whitespace().nth(1).unwrap().ends_with("/messages");
+            if message {
+                sent.send((header("idempotency-key").unwrap(), body)).unwrap();
+            }
+            if message && first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    output.read_exact(&mut byte).await.unwrap();
+                    response.push(byte[0]);
+                }
+                assert!(response.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&response));
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            } else {
+                let _ = tokio::io::copy_bidirectional(&mut input, &mut output).await;
+            }
+        });
+    }
+}
+
+fn cli_ask(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    thread: &ants_proto::ThreadId,
+) -> impl Fn() -> Command + use<> {
+    let (file, thread_id) = (creds.to_owned(), thread.to_string());
+    move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ants"));
+        command.args(["--server", &format!("http://{address}"), "--creds", file.to_str().unwrap(), "ask", "@dev-a"]);
+        command.args(["--thread", &thread_id, "--wait", "--timeout", "1s", "--", "- item", "--wait"]);
+        command
+    }
+}
+
+async fn subject_count(js: &async_nats::jetstream::Context, subject: &str) -> usize {
+    use ants_daemon::bus::relayed::{Gets, Got};
+    let mut gets = Gets::open(js, ants_proto::STREAM, subject, ants_client::requests::Position::all()).await.unwrap();
+    let mut count = 0;
+    loop {
+        match gets.next().await.unwrap() {
+            Got::Stored(_) => count += 1,
+            Got::More => {}
+            Got::End => return count,
+            Got::Relayed { .. } => panic!("unexpected relayed message"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
@@ -3147,14 +3229,11 @@ async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply()
     let old =
         ants_proto::Envelope::on_thread(thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "old");
     js.publish(old.subject(), serde_json::to_vec(&old).unwrap().into()).await.unwrap().await.unwrap();
-    let file = user_creds.clone();
-    let thread_id = thread.to_string();
-    let args = move || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ants"));
-        command.args(["--server", &format!("http://{address}"), "--creds", file.to_str().unwrap(), "ask", "@dev-a"]);
-        command.args(["--thread", &thread_id, "--wait", "--timeout", "1s", "--", "- item", "--wait"]);
-        command
-    };
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let proxy = tokio::spawn(send_timeout_proxy(proxy, address, sent_tx));
+    let args = cli_ask(proxy_address, &user_creds, &thread);
     let command = args();
     let output = tokio::task::spawn_blocking(move || {
         let mut command = command;
@@ -3166,6 +3245,9 @@ async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply()
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains("old"), "{stdout}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("no reply on thread"), "{stdout}");
+    let initial = sent_rx.recv().await.unwrap();
+    let retry = sent_rx.recv().await.unwrap();
+    assert_eq!(initial, retry);
     let stored = js
         .get_stream(ants_proto::STREAM)
         .await
@@ -3175,6 +3257,7 @@ async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply()
         .unwrap();
     let sent: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
     assert_eq!(sent.text, "- item --wait");
+    assert_eq!(subject_count(&js, "ants.inbox.dev-a.alice").await, 1);
     let command = args();
     let waiting = tokio::task::spawn_blocking(move || {
         let mut command = command;
@@ -3202,6 +3285,8 @@ async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply()
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("new reply") && !stdout.contains("old"), "{stdout}");
+    assert_eq!(stdout.matches("new reply").count(), 1, "{stdout}");
+    assert_ne!(initial.0, sent_rx.recv().await.unwrap().0);
     assert_ne!(sent.id, fresh.id);
     let kv = js.get_key_value(ants_proto::READ_BUCKET).await.unwrap();
     let marker = kv.guarded_get("alice").await.unwrap().unwrap();
@@ -3214,6 +3299,7 @@ async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply()
         .await
         .unwrap();
     assert!(marker.is_read(ants_proto::LogSeq::of_stream(fresh.sequence)));
+    proxy.abort();
     listener.abort();
     ants_test_support::remove_scratch(&dir);
 }

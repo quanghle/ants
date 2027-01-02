@@ -1631,6 +1631,290 @@ async fn publish_raw(js: &async_nats::jetstream::Context, subject: String, body:
 }
 
 #[tokio::test]
+async fn messaging_latest_snapshots_keep_recent_and_older_matching_messages() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let alice: UserId = "alice".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let thread = ThreadId::generate();
+    let older = Envelope::on_thread(thread.clone(), ant.clone(), alice.clone(), "older");
+    let older_seq = publish(&js, older.subject(), &older).await;
+    for _ in 0..260 {
+        let noise = Envelope::on_thread(ThreadId::generate(), bob.clone(), ant.clone(), "noise");
+        publish(&js, noise.subject(), &noise).await;
+    }
+    let recent = Envelope::on_thread(thread.clone(), ant.clone(), alice.clone(), "recent");
+    let recent_seq = publish(&js, recent.subject(), &recent).await;
+    let path = f.path(&format!("/threads/{thread}/messages?limit=5"));
+    let (status, _, page) = call(&f, "GET", &path, &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["id"], recent.id.to_string());
+    assert_eq!(page["items"][1]["id"], older.id.to_string());
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let path = f.path(&format!("/threads/{thread}/messages?limit=5&after={cursor}"));
+    let (status, _, page) = call(&f, "GET", &path, &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page["items"].as_array().unwrap().is_empty());
+    let who = principal(&f, &human, &jwt);
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    for scope in [format!("thread:{thread}"), "inbox:alice".to_owned()] {
+        let scopes = [api::Scope::new(&scope).unwrap()];
+        let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, None).await.unwrap();
+        let (_, _, frame) = messaging_frame(&frames[0]);
+        assert_eq!(
+            frame["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entity| entity["rev"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [older_seq, recent_seq],
+            "{scope}: {frame}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn messaging_full_recent_pages_do_not_lose_the_older_cursor() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let alice: UserId = "alice".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let thread = ThreadId::generate();
+    let older = Envelope::on_thread(thread.clone(), ant.clone(), alice.clone(), "older");
+    publish(&js, older.subject(), &older).await;
+    let channel_thread = ThreadId::generate();
+    let channel = "ops".parse().unwrap();
+    let channel_older = ChannelPost::on_thread(channel, channel_thread.clone(), alice.clone(), "channel older");
+    publish(&js, channel_older.subject(), &channel_older).await;
+    for _ in 0..260 {
+        publish_raw(&js, "ants.noise".to_owned(), "{}".to_owned()).await;
+    }
+    let mut recent = Vec::new();
+    let mut channel_recent = Vec::new();
+    let mut aggregate = Vec::new();
+    for i in 0..5 {
+        let item = Envelope::on_thread(thread.clone(), ant.clone(), alice.clone(), format!("recent {i}"));
+        publish(&js, item.subject(), &item).await;
+        recent.push(item.id);
+        aggregate.push(item.id);
+        let item = ChannelPost::on_thread(
+            "ops".parse().unwrap(),
+            channel_thread.clone(),
+            alice.clone(),
+            format!("channel {i}"),
+        );
+        publish(&js, item.subject(), &item).await;
+        channel_recent.push(item.id);
+        aggregate.push(item.id);
+    }
+    let mut aggregate_expected = aggregate.clone();
+    aggregate_expected.insert(0, older.id);
+    aggregate_expected.insert(1, channel_older.id);
+    for (path, mut expected) in [
+        (
+            f.path(&format!("/threads/{thread}/messages?limit=5")),
+            recent.iter().rev().copied().chain([older.id]).collect::<Vec<_>>(),
+        ),
+        (f.path("/inbox?limit=5"), recent.iter().rev().copied().chain([older.id]).collect::<Vec<_>>()),
+        (
+            f.path("/channels/ops/messages?limit=5"),
+            channel_recent.iter().copied().chain([channel_older.id]).collect::<Vec<_>>(),
+        ),
+        (f.path("/messages?limit=5"), aggregate_expected),
+    ] {
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let target = cursor.as_ref().map_or_else(|| path.clone(), |cursor| format!("{path}&cursor={cursor}"));
+            let (status, _, page) = call(&f, "GET", &target, &jwt, &human, b"", None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let ids = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| Uuid::parse_str(item["id"].as_str().unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            assert!(ids.len() <= 5);
+            all.extend(ids);
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if page["items"].as_array().unwrap().is_empty() {
+                assert!(cursor.is_none(), "{target}: {page}");
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(all.len(), expected.len(), "{path}: {all:?}");
+        if path.contains("/channels/") || path.ends_with("/messages?limit=5") && !path.contains("/threads/") {
+            all.sort();
+            expected.sort();
+        }
+        assert_eq!(all, expected, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn messaging_quiet_thread_replay_does_not_return_old_entities() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let thread = ThreadId::generate();
+    let old = Envelope::on_thread(thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "old");
+    publish(&js, old.subject(), &old).await;
+    let who = principal(&f, &human, &jwt);
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let scopes = [api::Scope::new(format!("thread:{thread}")).unwrap()];
+    let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, None).await.unwrap();
+    let (cursor, _, _) = messaging_frame(&frames[0]);
+    for _ in 0..3 {
+        let noise =
+            Envelope::on_thread(ThreadId::generate(), "bob".parse().unwrap(), "dev-a".parse().unwrap(), "noise");
+        publish(&js, noise.subject(), &noise).await;
+    }
+    let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, cursor.as_deref()).await.unwrap();
+    assert!(frames.is_empty(), "{frames:?}");
+}
+
+#[tokio::test]
+async fn messaging_old_active_and_opaque_threads_keep_all_matching_messages() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let old: ThreadId =
+        Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1_700_000_000, 0)).to_string().parse().unwrap();
+    let opaque: ThreadId = "digest-ganondorf".parse().unwrap();
+    let mut cases = Vec::new();
+    for thread in [old, opaque] {
+        let older = Envelope::on_thread(thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "older");
+        publish(&js, older.subject(), &older).await;
+        cases.push((thread, older.id));
+    }
+    for _ in 0..260 {
+        publish_raw(&js, "ants.noise".to_owned(), "{}".to_owned()).await;
+    }
+    for (thread, older) in cases {
+        let recent = Envelope::on_thread(thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "recent");
+        publish(&js, recent.subject(), &recent).await;
+        let path = f.path(&format!("/threads/{thread}/messages?limit=5"));
+        let (status, _, page) = call(&f, "GET", &path, &jwt, &human, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"][0]["id"], recent.id.to_string());
+        assert_eq!(page["items"][1]["id"], older.to_string());
+    }
+}
+
+#[tokio::test]
+async fn messaging_assistant_inbox_and_keeper_thread_reads_keep_their_scope() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let assistant = KeyPair::new_user();
+    let assistant_jwt = f.jwt(&assistant, "pa", "assistant");
+    let keeper = KeyPair::new_user();
+    let keeper_jwt = f.jwt(&keeper, "keeper", "keeper");
+    let alice: UserId = "alice".parse().unwrap();
+    let pa: UserId = "pa".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let carol: UserId = "carol".parse().unwrap();
+    let thread = ThreadId::generate();
+    let human_message = Envelope::on_thread(thread.clone(), bob.clone(), alice.clone(), "human inbox");
+    let assistant_message = Envelope::on_thread(thread.clone(), bob.clone(), pa.clone(), "assistant inbox");
+    let foreign = Envelope::on_thread(thread.clone(), bob, carol, "foreign thread message");
+    for message in [&human_message, &assistant_message, &foreign] {
+        publish(&js, message.subject(), message).await;
+    }
+    let (status, _, page) = call(&f, "GET", &f.path("/inbox?limit=5"), &assistant_jwt, &assistant, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], human_message.id.to_string());
+    let path = f.path(&format!("/threads/{thread}/messages?limit=5"));
+    for (key, jwt) in [(&assistant, &assistant_jwt), (&keeper, &keeper_jwt)] {
+        let (status, _, page) = call(&f, "GET", &path, jwt, key, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page["items"].as_array().unwrap().iter().any(|item| item["id"] == foreign.id.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn messaging_repeated_approval_ids_keep_the_first_publication() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let ant: UserId = "dev-a".parse().unwrap();
+    let thread = ThreadId::generate();
+    let mut request = ants_proto::ApprovalRequest::new(
+        ant,
+        thread.clone(),
+        ants_proto::ToolCall::default(),
+        vec![ants_proto::Verdict::AllowOnce],
+        Duration::from_secs(60),
+    );
+    let ahead = u64::try_from((chrono::Utc::now() + chrono::Duration::minutes(2)).timestamp()).unwrap();
+    request.id = Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, ahead, 0));
+    publish(&js, request.subject(), &request).await;
+    let mut duplicate = request.clone();
+    duplicate.thread_id = ThreadId::generate();
+    duplicate.options = vec![ants_proto::Verdict::Reject];
+    publish(&js, duplicate.subject(), &duplicate).await;
+    let (status, _, value) =
+        call(&f, "GET", &f.path(&format!("/messages/{}", request.id)), &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["thread_id"], thread.to_string());
+    let decision = request.decide(ants_proto::Verdict::AllowOnce);
+    let body = serde_json::to_vec(&api::Decision {
+        id: request.id.to_string(),
+        decision: serde_json::to_value(decision).unwrap(),
+    })
+    .unwrap();
+    let (status, _, value) =
+        call(&f, "POST", &f.path(&format!("/tool-requests/{}/decision", request.id)), &jwt, &human, &body, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+}
+
+#[tokio::test]
+async fn messaging_channel_and_aggregate_history_use_disjoint_newest_windows() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let channel = "ops".parse().unwrap();
+    let alice: UserId = "alice".parse().unwrap();
+    let thread = ThreadId::generate();
+    let older = ChannelPost::on_thread(channel, thread.clone(), alice.clone(), "older");
+    publish(&js, older.subject(), &older).await;
+    for _ in 0..300 {
+        let noise = Envelope::new("bob".parse().unwrap(), "dev-a".parse().unwrap(), "noise");
+        publish(&js, noise.subject(), &noise).await;
+    }
+    let recent = ChannelPost::on_thread("ops".parse().unwrap(), thread, alice, "recent");
+    publish(&js, recent.subject(), &recent).await;
+    for path in [f.path("/channels/ops/messages?limit=5"), f.path("/messages?limit=5")] {
+        let (status, _, page) = call(&f, "GET", &path, &jwt, &human, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page["items"].as_array().unwrap().iter().any(|item| item["id"] == recent.id.to_string()));
+    }
+    let (status, _, page) = call(&f, "GET", &f.path("/channels/ops/messages?limit=5"), &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["id"], older.id.to_string());
+    assert_eq!(page["items"][1]["id"], recent.id.to_string());
+}
+
+#[tokio::test]
 async fn messaging_duplicate_json_keys_are_absent_from_every_channel_and_aggregate_surface() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let mut f = Fixture::new().await;

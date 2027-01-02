@@ -3594,14 +3594,10 @@ async fn summary_history(
         if page.items.is_empty() {
             break;
         }
-        let count = page.items.len();
         for item in page.items {
             if let Some(entry) = summary_entry(item)? {
                 entries.push(entry);
             }
-        }
-        if count < SUMMARY_HISTORY_LIMIT {
-            break;
         }
         let Some(next) = page.next_cursor else { break };
         anyhow::ensure!(seen.insert(next.clone()), "thread summary history repeated a cursor");
@@ -4365,32 +4361,22 @@ async fn send_envelope(
     attachments: Vec<(ants_proto::Attachment, Vec<u8>)>,
     json: bool,
 ) -> Result<ants_client::client::Sent> {
-    match client.send_with_attachments(send.clone(), attachments.clone()).await {
-        Ok(sent) => Ok(sent),
-        Err(error) if matches!(&error.kind, ants_client::error::ErrorKind::Api(api) if retryable(api)) => {
-            match client.send_with_attachments(send.clone(), attachments).await {
-                Ok(sent) => Ok(sent),
-                Err(error) => {
-                    if json {
-                        output(serde_json::json!({"thread":send.thread,"message":send.id,"outcome":"unknown"}))?;
-                    } else {
-                        println!(
-                            "thread {}\nmessage {}",
-                            send.thread.as_ref().context("send has no thread")?,
-                            send.id.context("send has no id")?
-                        );
-                    }
-                    eprintln!(
-                        "send outcome unknown; check thread {} for message {} before sending again",
-                        send.thread.context("send has no thread")?,
-                        send.id.context("send has no id")?
-                    );
-                    Err(error.into())
-                }
-            }
-        }
-        Err(error) => Err(error.into()),
-    }
+    let unaddressed = if send.to.is_none() {
+        let assistant = client.assistant_checked().await?;
+        Some(ants_client::sending::unaddressed(&client.session().human, assistant))
+    } else {
+        None
+    };
+    let to = send
+        .to
+        .clone()
+        .or_else(|| unaddressed.as_ref().map(|recipient| recipient.to.clone()))
+        .context("send has no recipient")?;
+    let mut envelope = ants_client::sending::compose(&client.session().human, to, send)?;
+    envelope.attachments = attachments.iter().map(|(attachment, _)| attachment.clone()).collect();
+    let mut sent = send_prepared(client, envelope, attachments, json).await?;
+    sent.unaddressed = unaddressed;
+    Ok(sent)
 }
 
 async fn wait_for_reply(
