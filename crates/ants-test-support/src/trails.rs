@@ -53,6 +53,8 @@ pub fn trail_run(conductor: &UserId, trail: Option<&str>, state: RunState, at: D
         started_at: at,
         updated_at: at,
         ended_at,
+        last_end_at: ended_at,
+        rated_at: None,
         stopped_at: None,
     }
 }

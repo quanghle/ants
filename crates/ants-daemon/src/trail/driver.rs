@@ -323,6 +323,7 @@ impl Trails {
             book.header.state = state;
             book.header.navigation = None;
             book.header.ended_at = Some(Utc::now());
+            book.header.last_end_at = book.header.ended_at;
             fit_end(&mut book.header);
         }
         self.close(slot).await

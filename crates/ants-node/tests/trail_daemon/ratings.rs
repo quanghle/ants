@@ -459,6 +459,81 @@ async fn rate_trail_rates_the_saved_trails_a_run_took_and_find_trails_ranks_them
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[tokio::test]
+async fn same_turn_navigation_and_rating_suppress_both_wakes_including_inline_runs() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-rating-inline-wakes");
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let human = ants_test_support::human();
+    let asked = Envelope::new(human.clone(), ant("lead"), "navigate and rate").with_owner(Some(human));
+    let (client, _turn) = handling(&mcp, &asked).await;
+    let (ok, text) = run_trail(&client, json!({"goal": "Find a saved trail"})).await;
+    assert!(ok, "{text}");
+    let run = started(&text);
+    let wake = lead.wake().await;
+    assert!(!lead.trails.take(&wake).await.unwrap());
+    let (ok, text) = call(&client, "navigate", json!({"action": "finish", "reason": "done"})).await;
+    assert!(ok, "{text}");
+    assert!(lead.trails.take(&wake).await.unwrap(), "the navigator already finished on this thread");
+    let invited = lead.invitation_of(&run).await;
+    assert!(!lead.trails.take(&invited).await.unwrap(), "an ended and unrated conductor still wakes");
+    let (ok, text) = rate(&client, &run, "worked", "test queued trail ratings", "done").await;
+    assert!(ok, "{text}");
+    assert!(lead.trails.take(&invited).await.unwrap(), "the conductor rated on the same thread");
+    assert!(lead.header(&run).await.rated_at.is_some());
+
+    let script = "meta = {\"name\": \"inline\", \"description\": \"inline\", \"phases\": []}\n1\n";
+    let (ok, text) = run_trail(&client, json!({"script": script, "wait": true})).await;
+    assert!(ok, "{text}");
+    let inline = ended_run(&text);
+    let (ok, text) = rate(&client, &inline, "worked", "test queued inline ratings", "done").await;
+    assert!(ok && text.contains("ran an inline script"), "{text}");
+    assert!(lead.header(&inline).await.rated_at.is_some(), "an inline run stores its rating too");
+    let again = rate(&client, &inline, "partly", "test queued inline ratings", "revised").await;
+    assert!(again.0, "{}", again.1);
+    assert!(lead.trails.take(&invited).await.unwrap(), "the earlier run remains rated");
+    drop(lead);
+    let restarted = conductor(&server, &ants_binary(), Vec::new()).await;
+    assert!(restarted.trails.invites(&invited).await);
+    assert!(restarted.trails.take(&invited).await.unwrap(), "a restart still recognizes the already-rated invitation");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_resumed_run_gives_up_the_previous_invitation_and_invites_again_at_its_new_end() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let limits = TrailLimits { steps: 1, ..TrailLimits::default() };
+    let run = lead.start("await agent(\"first\", ant=\"dev\")\nawait agent(\"second\", ant=\"dev\")\n", limits).await;
+    let first = lead.step().await;
+    assert!(lead.reply(&first, "one").await);
+    assert!(matches!(lead.ended(&run).await, RunState::Failed { limit: Some(RunLimit::Steps), .. }));
+    let old = lead.invitation_of(&run).await;
+    let old_end = lead.header(&run).await.ended_at.unwrap();
+    assert!(!lead.trails.take(&old).await.unwrap(), "the failed run is not yet rated");
+    lead.trails
+        .rate(&lead.header(&run).await, RatingOutcome::Failed, "test resume ratings", "at the limit")
+        .await
+        .unwrap();
+    assert!(lead.trails.take(&old).await.unwrap());
+
+    let raised = TrailLimits { steps: 2, ..limits };
+    lead.trails.resume(&run, &ants_test_support::human(), Some(raised)).await.unwrap();
+    let header = lead.header(&run).await;
+    assert_eq!((header.ended_at, header.last_end_at, header.rated_at), (None, Some(old_end), None));
+    assert!(lead.trails.take(&old).await.unwrap(), "the old end is no longer current after resume");
+    let second = lead.step().await;
+    assert_eq!(second.text, "second");
+    assert!(lead.reply(&second, "two").await);
+    assert_eq!(lead.ended(&run).await, RunState::Done { result: json!("two") });
+    let new = lead.invitation_of(&run).await;
+    assert_ne!(old.id, new.id);
+    assert!(!lead.trails.take(&new).await.unwrap(), "the new end still needs a rating");
+}
+
 /// On a thread a webhook started, `lead` rates only the run reporting on it, `first` being another of its runs, which
 /// the trusted `client` rates, and while handling the invitation to rate one of the runs reporting there, only that
 /// one; `find_trails` reads from there all the same.

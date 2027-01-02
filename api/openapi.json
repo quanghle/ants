@@ -26640,6 +26640,14 @@
             },
             "type": "array"
           },
+          "last_end_at": {
+            "description": "The latest end across resumes, to recognize its queued rating invitation even after `ended_at` is cleared.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "limits": {
             "$ref": "#/components/schemas/TrailLimits"
           },
@@ -26682,6 +26690,14 @@
           },
           "phase": {
             "description": "The phase the script reported last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rated_at": {
+            "description": "When the conductor last successfully rated this run, including an inline run with no saved trail; cleared on\nresume so that a later end invites another rating.",
+            "format": "date-time",
             "type": [
               "string",
               "null"

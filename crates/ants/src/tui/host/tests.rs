@@ -6009,6 +6009,8 @@ fn work_run(n: u8) -> ants_proto::TrailRun {
         started_at: Utc::now(),
         updated_at: Utc::now(),
         ended_at: None,
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
     }
 }

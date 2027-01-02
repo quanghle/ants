@@ -1314,6 +1314,8 @@ fn run_record(run: RunId, now: DateTime<Utc>) -> ants_proto::TrailRun {
         started_at: now,
         updated_at: now,
         ended_at: None,
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
     }
 }

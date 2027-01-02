@@ -126,6 +126,8 @@ impl Trails {
             started_at: now,
             updated_at: now,
             ended_at: None,
+            last_end_at: None,
+            rated_at: None,
             stopped_at: None,
         };
         let run = header.run.clone();
@@ -459,6 +461,7 @@ impl Trails {
         header.state = RunState::Running;
         header.stopped_at = None;
         header.ended_at = None;
+        header.rated_at = None;
         header.updated_at = Utc::now();
         // Its navigator is woken anew, the wake before the stop given up with its steps.
         if let Some(navigation) = header.navigation.as_mut() {

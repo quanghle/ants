@@ -263,6 +263,8 @@ fn header(conductor: &str, trail: &str, thread: &ThreadId, phase: Option<&str>, 
         started_at: at(secs),
         updated_at: at(secs),
         ended_at: None,
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
     }
 }

@@ -193,6 +193,13 @@ pub struct TrailRun {
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// The latest end across resumes, to recognize its queued rating invitation even after `ended_at` is cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_end_at: Option<DateTime<Utc>>,
+    /// When the conductor last successfully rated this run, including an inline run with no saved trail; cleared on
+    /// resume so that a later end invites another rating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rated_at: Option<DateTime<Utc>>,
     /// When the run was last stopped, while it is stopped or has run out of its wall time stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<DateTime<Utc>>,

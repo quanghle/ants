@@ -22,6 +22,21 @@ fn older_run_headers_default_to_narrowing_and_the_untrusted_task_flag_is_explici
 }
 
 #[test]
+fn run_rating_and_latest_end_evidence_are_optional_and_round_trip() {
+    let mut value = serde_json::to_value(routed_run()).unwrap();
+    assert!(value.get("rated_at").is_none() && value.get("last_end_at").is_none());
+    let old: TrailRun = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!((old.rated_at, old.last_end_at), (None, None));
+    value["rated_at"] = serde_json::to_value(at(8)).unwrap();
+    value["last_end_at"] = serde_json::to_value(at(7)).unwrap();
+    let rated: TrailRun = serde_json::from_value(value).unwrap();
+    assert_eq!((rated.rated_at, rated.last_end_at), (Some(at(8)), Some(at(7))));
+    let stored = serde_json::to_value(rated).unwrap();
+    assert_eq!(stored["rated_at"], serde_json::to_value(at(8)).unwrap());
+    assert_eq!(stored["last_end_at"], serde_json::to_value(at(7)).unwrap());
+}
+
+#[test]
 fn trail_child_runs() {
     let child = TrailRun {
         run: "019a7d2e-0000-7000-8000-000000000007".parse().unwrap(),
@@ -60,6 +75,8 @@ fn trail_child_runs() {
         started_at: at(4),
         updated_at: at(5),
         ended_at: None,
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
     };
     snap("trail_run_child", &child);
@@ -204,6 +221,8 @@ fn routed_run() -> TrailRun {
         started_at: at(0),
         updated_at: at(9),
         ended_at: Some(at(9)),
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
     }
 }

@@ -54,6 +54,8 @@ fn record(conductor: &UserId, trail: Option<&str>, state: RunState, started: chr
         steps: 2,
         turns: 7,
         ended_at: None,
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
         ..trail_run(conductor, trail, state, started)
     }

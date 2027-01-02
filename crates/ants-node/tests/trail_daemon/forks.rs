@@ -229,6 +229,7 @@ async fn the_navigator_works_a_freehand_place_and_leaves_it_at_an_outcome_it_dec
     assert_eq!(header.route.len(), 2, "the goto entered the freehand place");
     assert_eq!(header.route[1].at.as_deref(), Some("answer"));
     assert_eq!(header.navigation.as_ref().map(|navigation| navigation.kind), Some(NavigationKind::Freehand));
+    assert!(!lead.trails.take(&woken).await.unwrap(), "the freehand navigator still waits");
 
     let finish = Navigate { state: Some(json!("a feature")), ..navigate(&run, NavigateAction::Finish, "answered") };
     let refused = answer_now(&lead.trails, &ant("lead"), finish.clone()).await.unwrap_err();
@@ -243,6 +244,7 @@ async fn the_navigator_works_a_freehand_place_and_leaves_it_at_an_outcome_it_dec
     );
     assert_eq!(lead.result(&run).await, json!("a feature"));
     assert_eq!(lead.header(&run).await.route[1].outcome.as_deref(), Some("answered"));
+    assert!(lead.trails.take(&woken).await.unwrap(), "a queued freehand wake does not prompt after finishing");
 
     let answer = r#"meta = {"name": "answer", "description": "Answers", "phases": [], "waypoints": {"answer": {"description": "Answers", "freehand": "Answer it."}}}
 "#;

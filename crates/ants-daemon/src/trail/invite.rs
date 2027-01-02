@@ -103,20 +103,30 @@ impl Trails {
     /// Whether `message` is an invitation this conductor's daemon sent to rate the run it names
     /// ([`Envelope::rating_of`]): from the conductor to itself, on the run's thread, under the id of the run's end.
     pub async fn invites(&self, message: &Envelope) -> bool {
-        let Some(run) = &message.rating_of else { return false };
+        match self.invitation_run(message).await {
+            Ok(header) => header.is_some(),
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "reading the run a rating invitation names");
+                false
+            }
+        }
+    }
+
+    /// The run of a genuine invitation from the conductor to itself, even if it has since been rated or resumed.
+    pub(super) async fn invitation_run(&self, message: &Envelope) -> anyhow::Result<Option<TrailRun>> {
+        let Some(run) = &message.rating_of else { return Ok(None) };
         let ant = &self.inner.ant;
         if message.from != *ant || message.to != *ant {
-            return false;
+            return Ok(None);
         }
         let header = match self.run(run).await {
-            Ok(Some(header)) => header,
-            Ok(None) => return false,
-            Err(e) => {
-                tracing::warn!(%run, error = e, "reading the run a rating invitation names");
-                return false;
-            }
+            Ok(header) => header,
+            Err(e) => anyhow::bail!("reading the run {run} a rating invitation names: {e}"),
         };
-        header.thread == message.thread_id && header.ended_at.is_some_and(|at| invitation_id(run, at) == message.id)
+        Ok(header.filter(|header| {
+            header.thread == message.thread_id
+                && header.ended_at.or(header.last_end_at).is_some_and(|at| invitation_id(run, at) == message.id)
+        }))
     }
 
     async fn live_task(&self, thread: &ants_proto::ThreadId) -> anyhow::Result<bool> {

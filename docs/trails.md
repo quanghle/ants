@@ -624,7 +624,10 @@ status event on the run's thread ([The run thread](#the-run-thread)).
 
 The conductor's daemon wakes the navigator once, with a message on the run's thread naming the run (`navigates` in the
 envelope, [architecture.md](architecture/stores.md#daemon-notices)); its id derives from the run and the time the navigator
-was asked, so a daemon restarted before or after sending it sends it once. The message holds:
+was asked, so a daemon restarted before or after sending it sends it once. A queued wake to the conductor itself
+prompts only while that exact navigation is still current: if the conductor finished, moved on or was asked again
+after a detour, the old wake is acked without a prompt. A wake from another conductor still prompts its navigator.
+The message holds:
 
 - the run's journey, at most 4 KiB however long its route: its start and input, its route with each move's outcome,
   mover and reason (the latest legs kept), its latest three detours with their results, the state the next place
@@ -954,7 +957,10 @@ A run reports on the thread it started with, as its conductor:
   daemon restarted in between sends it again as the same message, which the bus keeps once. For a run on an untrusted
   thread the message is narrowed as the run's steps are, the default webhook rules letting `rate_trail` through; it
   names the run it invites a rating of, so its turn lets `rate_trail` through whatever rules narrow the thread, a
-  webhook's own `allow` included ([Trust](#trust)).
+  webhook's own `allow` included ([Trust](#trust)). A genuine queued invitation prompts only while the run is ended
+  and unrated: once the conductor successfully rates it, even in the turn that started it, the invitation is acked
+  without another prompt. This holds for inline runs and runs whose saved trail was removed too; a resume starts a
+  new rating invitation when the run ends again.
 
 `ants trail runs` lists the runs of every conductor, or `--ant CONDUCTOR`'s, each with the trail it started (its route
 once it went on by `goto()`); `ants trail show RUN` prints a run (its id or a unique start of one): state, phase,

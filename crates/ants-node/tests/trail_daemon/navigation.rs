@@ -47,6 +47,32 @@ async fn a_fork_wakes_its_navigator_once_across_restarts() {
 }
 
 #[tokio::test]
+async fn a_detour_asks_again_and_only_its_latest_navigation_wake_is_current() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-navigation-current");
+    write_triage(&dir);
+    save(&dir, "check", &[], None, "1\n");
+    let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
+    let (run, _) = start_triage(&mut lead, "bug").await;
+    let first = lead.wake().await;
+    assert!(!lead.trails.take(&first).await.unwrap(), "the current navigator still gets its wake");
+    let forged = Envelope { id: ants_proto::Uuid::now_v7(), ..first.clone() };
+    assert!(!lead.trails.take(&forged).await.unwrap(), "a forged wake is not silently taken");
+    let detour = Navigate { trail: Some("check".parse().unwrap()), ..navigate(&run, NavigateAction::Detour, "check") };
+    answer_now(&lead.trails, &ant("lead"), detour).await.unwrap();
+    let second = lead.wake().await;
+    assert_eq!(second.navigates.as_ref().unwrap().run, run);
+    assert_ne!(first.navigates.as_ref().unwrap().since, second.navigates.as_ref().unwrap().since);
+    assert!(lead.trails.take(&first).await.unwrap(), "the earlier navigation no longer prompts");
+    assert!(!lead.trails.take(&second).await.unwrap(), "the detour asks the navigator again");
+    answer_now(&lead.trails, &ant("lead"), navigate(&run, NavigateAction::Finish, "done")).await.unwrap();
+    assert!(lead.trails.take(&second).await.unwrap(), "the finished navigator is not prompted");
+    assert!(lead.trails.take(&first).await.unwrap(), "nor is the earlier wake prompted");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;

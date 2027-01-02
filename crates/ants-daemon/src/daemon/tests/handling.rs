@@ -21,6 +21,139 @@ fn prepare_blocker(recipient: &UserId, generation: u64, line: &str) -> ants_prot
 }
 
 #[tokio::test]
+async fn queued_own_navigator_wakes_prompt_only_the_navigation_still_current() {
+    use ants_proto::{Navigate, NavigateAction, TrailLimits, TrailSource};
+
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let outbox: crate::mcp::Outbox = Arc::new(move |message| {
+        let tx = tx.clone();
+        Box::pin(async move { tx.send(message).map_err(|e| anyhow::anyhow!("{e}")) })
+    });
+    let trails = bus.conduct_with(outbox).await;
+    let driving = tokio::spawn({
+        let trails = trails.clone();
+        async move { trails.serve().await }
+    });
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let (hold, _) = bus.send(&thread, "hold: current turn").await;
+    let start = |thread| crate::trail::StartRun {
+        trail: TrailSource::Goal("Find a saved trail".to_owned()),
+        args: serde_json::Value::Null,
+        owner: Some(ants_test_support::human()),
+        origin: ants_proto::provider::Origin {
+            by: ants_proto::provider::Starter::Human { user: ants_test_support::human() },
+            channel: None,
+        },
+        untrusted_task: false,
+        thread,
+        limits: TrailLimits::default(),
+        spends_from: None,
+        work_branch: None,
+    };
+    let stale = trails.start(start(thread.clone())).await.unwrap();
+    let stale_wake = loop {
+        let message = sent.recv().await.unwrap();
+        if message.navigates.as_ref().is_some_and(|wake| wake.run == stale) {
+            break message;
+        }
+    };
+    let current_thread = ThreadId::generate();
+    let current = trails.start(start(current_thread.clone())).await.unwrap();
+    let current_wake = loop {
+        let message = sent.recv().await.unwrap();
+        if message.navigates.as_ref().is_some_and(|wake| wake.run == current) {
+            break message;
+        }
+    };
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the turn holding the queued wakes", || log.locked().prompted == 1).await;
+        let publish =
+            async |message: &Envelope| bus::publish_json(&bus.js, message.subject(), message, None).await.unwrap();
+        let stale_seq = publish(&stale_wake).await;
+        let since = stale_wake.navigates.as_ref().unwrap().since;
+        trails
+            .navigate(
+                &bus.dev,
+                Navigate {
+                    run: stale.clone(),
+                    since,
+                    action: NavigateAction::Finish,
+                    trail: None,
+                    at: None,
+                    state: None,
+                    outcome: None,
+                    reason: "finished in the starting turn".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        gate.add_permits(1);
+        bus.until_acked(stale_seq).await;
+        assert_eq!(log.locked().prompted, 1, "the stale wake was acked without a prompt");
+        assert!(log.locked().prompts.iter().any(|prompt| prompt.contains("hold: current turn")));
+        assert!(!log.locked().prompts.iter().any(|prompt| prompt.contains(&stale.to_string())));
+        let current_seq = publish(&current_wake).await;
+        until("the current navigator's prompt", || log.locked().prompted == 2).await;
+        gate.add_permits(1);
+        bus.until_acked(current_seq).await;
+        assert!(log.locked().prompts.iter().any(|prompt| prompt.contains(&current.to_string())));
+        assert_eq!(hold.thread_id, thread);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    driving.abort();
+    let _ = driving.await;
+}
+
+#[tokio::test]
+async fn queued_rating_invitations_prompt_ended_unrated_runs_but_not_rated_runs() {
+    use ants_proto::{RatingOutcome, RunState, TrailRun};
+
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let trails = bus.conduct().await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let (hold, _) = bus.send(&thread, "hold: current turn").await;
+    let now = chrono::Utc::now();
+    let run = |thread| TrailRun {
+        thread,
+        ..ants_test_support::trail_run(&bus.dev, None, RunState::Done { result: serde_json::Value::Null }, now)
+    };
+    let (rated, unrated) = (run(thread.clone()), run(ThreadId::generate()));
+    let runs = bus.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    for run in [&rated, &unrated] {
+        runs.put(run.key(), serde_json::to_vec(run).unwrap().into()).await.unwrap();
+    }
+    let invitation = |run| crate::trail::invitation(&bus.dev, run, Some(false)).unwrap();
+    let (rated_wake, unrated_wake) = (invitation(&rated), invitation(&unrated));
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the turn holding the rating invitations", || log.locked().prompted == 1).await;
+        let publish =
+            async |message: &Envelope| bus::publish_json(&bus.js, message.subject(), message, None).await.unwrap();
+        let rated_seq = publish(&rated_wake).await;
+        trails.rate(&rated, RatingOutcome::Worked, "test queued ratings", "it worked").await.unwrap();
+        gate.add_permits(1);
+        bus.until_acked(rated_seq).await;
+        assert_eq!(log.locked().prompted, 1, "a rating made in the starting turn suppresses its queued invitation");
+        let unrated_seq = publish(&unrated_wake).await;
+        until("the unrated conductor's prompt", || log.locked().prompted == 2).await;
+        gate.add_permits(1);
+        bus.until_acked(unrated_seq).await;
+        assert!(log.locked().prompts.iter().any(|prompt| prompt.contains(&unrated.run.to_string())));
+        assert!(!log.locked().prompts.iter().any(|prompt| prompt.contains(&rated.run.to_string())));
+        assert_eq!(hold.thread_id, thread);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[tokio::test]
 async fn blocker_digest_uses_keeper_text_and_recovers_settlement_before_ack() {
     use ants_proto::{Requester, TaskOp, TaskOutcome, TaskRequest};
 

@@ -28,6 +28,14 @@ impl Trails {
         if message.notice == Some(ants_proto::NoticeKind::Navigate) {
             return self.take_navigate(message).await;
         }
+        if self.stale_navigation(message).await? {
+            return Ok(true);
+        }
+        if let Some(header) = self.invitation_run(message).await?
+            && (header.rated_at.is_some() || !header.finished() || header.state.expired_stopped())
+        {
+            return Ok(true);
+        }
         let step = locked(&self.inner.threads).get(&message.thread_id).cloned();
         let answerer = self.answerer(message);
         let run = match step {

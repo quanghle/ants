@@ -193,10 +193,39 @@ impl Trails {
                 saved_from,
             });
         }
+        self.holding(&run.run, true, self.record_rating(run, at))
+            .await
+            .expect("waited for the run's changes")
+            .map_err(|e| format!("storing the run's rating: {e:#}"))?;
         if let Err(e) = self.credit(run, outcome, CreditSource::Own, Some(task), Some(why)).await {
             tracing::warn!(run = %run.run, error = e, "crediting a rated run on the trail map");
         }
         Ok(Rated { trails: rated, unsaved })
+    }
+
+    /// Remember a successful rating at run level, even when no saved trail was rated. Serialize the update with the
+    /// slot's writes so that an ending pass cannot overwrite it.
+    async fn record_rating(&self, run: &TrailRun, at: chrono::DateTime<Utc>) -> Result<()> {
+        let slot = super::locked(&self.inner.runs).get(&run.run).cloned();
+        if let Some(slot) = slot {
+            let _held = slot.writes.lock().await;
+            let mut header = slot.header();
+            if !same_rating_generation(&header, run) || header.rated_at.is_some_and(|earlier| earlier >= at) {
+                return Ok(());
+            }
+            header.rated_at = Some(at);
+            self.inner.store.put_header(&header).await?;
+            slot.book().header.rated_at = Some(at);
+        } else {
+            let mut header =
+                self.inner.store.header(&run.run).await?.with_context(|| format!("no run {} to rate", run.run))?;
+            if !same_rating_generation(&header, run) || header.rated_at.is_some_and(|earlier| earlier >= at) {
+                return Ok(());
+            }
+            header.rated_at = Some(at);
+            self.inner.store.put_header(&header).await?;
+        }
+        Ok(())
     }
 
     /// The saved trails for `task`, ranked as a search on `thread` ranks them ([`Finder`]), at most `limit`.
@@ -247,6 +276,17 @@ impl Trails {
         });
         found.truncate(limit);
         Ok(found)
+    }
+}
+
+/// Whether `header` still stands at the end or stop `rated` was read at, rather than a resume or later end.
+fn same_rating_generation(header: &TrailRun, rated: &TrailRun) -> bool {
+    if rated.ended_at.is_some() {
+        header.ended_at == rated.ended_at
+    } else if rated.stopped_at.is_some() {
+        header.stopped_at == rated.stopped_at
+    } else {
+        true
     }
 }
 

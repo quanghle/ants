@@ -38,6 +38,38 @@ use super::{Slot, Trails, driver, invite, locked};
 const MAX_RESULT_NOTE: usize = 2000;
 
 impl Trails {
+    /// Whether `message` is a genuine wake sent by this conductor to itself for a navigation it no longer waits
+    /// on. The id proves the claimed `since`; an old wake can still name a navigation after a detour or resume.
+    pub(super) async fn stale_navigation(&self, message: &Envelope) -> Result<bool> {
+        let Some(wake) = &message.navigates else { return Ok(false) };
+        let ant = &self.inner.ant;
+        if message.from != *ant
+            || message.to != *ant
+            || message.id != invite::end_id("trail-navigation", &wake.run, wake.since)
+        {
+            return Ok(false);
+        }
+        let header = match self.run(&wake.run).await {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(false),
+            Err(e) => anyhow::bail!("reading the run {} a navigator wake names: {e}", wake.run),
+        };
+        if header.thread != message.thread_id {
+            return Ok(false);
+        }
+        if header.finished() || matches!(header.state, RunState::Stopped { .. }) {
+            return Ok(true);
+        }
+        let Some(navigation) = header.navigation.as_ref().filter(|navigation| navigation.navigator == *ant) else {
+            return Ok(true);
+        };
+        if navigation.since != wake.since {
+            return Ok(true);
+        }
+        let place = usize::try_from(navigation.leg).ok().and_then(|leg| header.route.get(leg)).and_then(leg_place);
+        Ok(navigation.kind != wake.kind || place != wake.place)
+    }
+
     /// Who navigates the runs this conductor conducts now: the colony's navigator when the colony's settings name an
     /// ant that a live colony entry serves, else the conductor itself.
     pub(super) async fn navigator(&self) -> UserId {

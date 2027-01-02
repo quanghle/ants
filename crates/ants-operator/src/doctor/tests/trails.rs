@@ -31,6 +31,8 @@ fn record(conductor: &str, state: RunState, hours: i64, now: DateTime<Utc>) -> T
         turns: 7,
         updated_at: now - TimeDelta::minutes(30),
         ended_at: None,
+        last_end_at: None,
+        rated_at: None,
         stopped_at: None,
         ..trail_run(&p(conductor), Some("deploy"), state, started)
     }
