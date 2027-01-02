@@ -246,7 +246,11 @@ impl Keeper {
                 MilestoneOp::RemoveTasks { .. } | MilestoneOp::Leave { .. } | MilestoneOp::ResolveDisarm { .. }
             )
         );
-        let forge = if reads_forge { BusForge::read(&self.stores.tasks).await? } else { BusForge::default() };
+        let forge = if reads_forge {
+            BusForge::read(&self.forge_cache, &self.stores.tasks).await?
+        } else {
+            BusForge::default()
+        };
         for _ in 0..TRIES {
             let now = Utc::now();
             let decided = loop {

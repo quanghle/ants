@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::forge::{
@@ -26,6 +27,7 @@ use crate::tasks::reviews::ReviewHead;
 use crate::tasks::waits::checker::pull_request::waited_on;
 
 mod blockers;
+mod cache;
 pub(super) mod canonical;
 pub(super) mod evidence;
 pub(in crate::tasks::keeper) mod first_review;
@@ -33,6 +35,7 @@ pub(crate) mod stacks;
 mod state;
 mod waits;
 
+pub(in crate::tasks::keeper) use cache::Cache;
 pub(super) use state::ReviewRead;
 
 /// How the forge's announcement `meta.<source>` stands, as `ants doctor` reads it.
@@ -66,26 +69,20 @@ pub async fn announcement(js: &jetstream::Context, domain: Option<&JsDomain>) ->
     Ok(Some(Announcement { source: source.to_owned(), base_url: meta.base_url.clone(), age }))
 }
 
-/// The bus forge's state as a milestone decision reads it (`docs/design/milestones.md` §6.1 rule 4): read whole when
-/// the decision needs it, none on a colony whose forge keeps no state.
+/// The bus forge's state as a milestone decision reads it (`docs/design/milestones.md` §6.1 rule 4), none on a
+/// colony whose forge keeps no state.
 #[derive(Default)]
-pub(super) struct BusForge(Option<state::State>);
+pub(super) struct BusForge(Option<Arc<state::State>>);
 
 impl BusForge {
-    /// The state of [`FORGE_STATE_BUCKET`], read whole, beside the bucket of `tasks`.
-    pub(super) async fn read(tasks: &DirectKv) -> Result<Self> {
-        let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
-        if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
-            return Ok(Self(None));
-        }
-        let mut state = state::State::default();
-        state.refresh(&kv).await?;
-        Ok(Self(Some(state)))
+    /// The keeper's shared state of [`FORGE_STATE_BUCKET`], beside the bucket of `tasks`.
+    pub(super) async fn read(cache: &Cache, tasks: &DirectKv) -> Result<Self> {
+        Ok(Self(cache.read(tasks).await?))
     }
 
     /// The view of it a decision at `now`, the NATS server's time, judges freshness by.
     pub(super) fn view(&self, now: DateTime<Utc>) -> evidence::ForgeView<'_> {
-        evidence::ForgeView::new(self.0.as_ref(), now)
+        evidence::ForgeView::new(self.0.as_deref(), now)
     }
 }
 
@@ -302,6 +299,7 @@ fn wake_target<'a>(
 }
 
 pub(super) async fn wake_evidence(
+    cache: &Cache,
     tasks: &DirectKv,
     task: &Task,
     children: &[Task],
@@ -310,11 +308,7 @@ pub(super) async fn wake_evidence(
     moved: bool,
 ) -> Result<WakeEvidence> {
     let Some(wait) = task.wait.as_ref() else { return Ok(WakeEvidence::default()) };
-    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
-    let mut state = state::State::default();
-    if !matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
-        state.refresh(&kv).await?;
-    }
+    let state = cache.read(tasks).await?.unwrap_or_default();
     let (source, meta, target) = match wake_target(&state, url, Utc::now()) {
         Ok(Some(target)) => target,
         Ok(None) => return Ok(WakeEvidence::default()),
@@ -437,6 +431,7 @@ async fn linked_since(tasks: &DirectKv, task: &TaskId, url: &str) -> Result<Opti
 /// ([`waits::told_blockers`]), so no blocker changes to wake it before its deadline. None of a pull request off the
 /// forge or not in its state, or with nothing told still standing.
 pub(super) async fn parks_silently(
+    cache: &Cache,
     tasks: &DirectKv,
     url: &str,
     told: &str,
@@ -445,24 +440,13 @@ pub(super) async fn parks_silently(
     if told.is_empty() || ForgePullUrl::parse(url).is_none() {
         return Ok(None);
     }
-    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
-    if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
-        return Ok(None);
-    }
-    let mut state = state::State::default();
-    state.refresh_metas(&kv).await?;
+    let Some(state) = cache.read(tasks).await? else { return Ok(None) };
     let Some((_, meta)) = state.active() else { return Ok(None) };
     let Some(target) = canonical::linked_pull(url, &meta.base_url) else { return Ok(None) };
     if !target.origin.eq_ignore_ascii_case(&meta.base_url) {
         return Ok(None);
     }
-    state.refresh_renames(&kv).await?;
-    let account = state.resolve_account(&target.account).to_owned();
-    let key = ants_proto::forge::ForgeKey::pull(&account, &target.repo, target.number)?.to_string();
-    if let Some(bytes) = kv.get(&key).await? {
-        state.take(&key, Some(&bytes), Utc::now());
-    }
-    let Some(pull) = state.pull(&account, &target.repo, target.number) else { return Ok(None) };
+    let Some(pull) = state.pull(&target.account, &target.repo, target.number) else { return Ok(None) };
     let redactor = crate::secrets::redact::Redactor::off().with_process_env();
     let blockers = waits::told_blockers(
         pull,
@@ -473,13 +457,7 @@ pub(super) async fn parks_silently(
     if blockers.is_empty() {
         return Ok(None);
     }
-    let pull = pull.clone();
-    for entry in kv.entries_after(&format!("run.{account}.{}.*", target.repo), 0).await? {
-        if let crate::records::direct_kv::Entry::Put { key, value, at, .. } = entry {
-            state.take(&key, value.as_deref(), at.into());
-        }
-    }
-    let running: Vec<&str> = state.running(&pull).into_iter().map(|run| run.url.as_str()).collect();
+    let running: Vec<&str> = state.running(pull).into_iter().map(|run| run.url.as_str()).collect();
     let listed: String = blockers.iter().map(|b| format!("\n- {b}")).collect();
     let instead = match running.as_slice() {
         [] => "with `ci_run` on the check run of a rerun, or with `time`".to_owned(),

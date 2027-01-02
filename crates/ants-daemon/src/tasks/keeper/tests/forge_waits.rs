@@ -2622,6 +2622,38 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
 }
 
 #[tokio::test]
+async fn a_failed_daily_forge_rebuild_keeps_old_state_and_fires_no_wait() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    let (task, fence) = colony.task("Keep an expired key until a complete rebuild").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    let kv = crate::records::direct_kv::DirectKv::whole(&colony.js, None, FORGE_STATE_BUCKET).await.unwrap();
+    let value = pull_value("s1", 7, "open", &[("waiting for review", false)], json!([]));
+    kv.put_for("pull.quang.ants.7", serde_json::to_vec(&value).unwrap(), Duration::from_secs(10)).await.unwrap();
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
+    announce(&colony.js, "s1", colony.covered_after(&task).await).await;
+    colony.stays_waiting(&task).await;
+    assert!(colony.keeper.forge_cache.has_pull("quang", "ants", 7).await);
+    timeout(Duration::from_secs(15), async {
+        while kv.get("pull.quang.ants.7").await.unwrap().is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    colony.keeper.forge_cache.fail_rebuild();
+    colony.keeper.forge_cache.due().await;
+    colony.stays_waiting(&task).await;
+    assert!(colony.task_now(&task).await.wait.unwrap().is_armed());
+    colony.keeper.forge_cache.due().await;
+    colony.judged().await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::CannotFire);
+    assert!(output.contains("no longer on the forge"), "{output}");
+}
+
+#[tokio::test]
 async fn the_newest_announcement_and_the_tasks_parked_on_the_forge_are_what_the_doctor_reads() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

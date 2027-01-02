@@ -441,6 +441,7 @@ requests and reads while it waits for stores. A raced judgment is retried from t
 The lock order is `state` or `repair` before `queue`; never await a lock while a future that can hold `queue` is not
 being polled. The bus service polls its request/read loop and its periodic repair loop independently. The repair loop
 recomputes its wake after each repair and observes stored deferrals separately from forge notifications.
+The forge state's lock is innermost: it may be taken while holding `state` or `repair`, and no other lock is taken under it.
 
 1. **`KV_ants_forge_state` watch (`watch_all`):** ordered KV watch delivering every put, delete, and purge on
    `meta.*`, `rename.*`, `pull.*`, and `run.*` (ignoring `clock.*`). On watch drop/reconnect, re-open the watch and run a full
@@ -727,9 +728,13 @@ cache of the bucket and the server's clock, `waits.rs`: the judgments). Where it
 
 - **The wait's time:** the wait's own NATS timestamp is approximated by the stored time of the last record of the task's
   key. A later append to the task only delays a `cannot_fire`, never brings it forward.
-- **Watching:** the bucket's `watch` is a wake signal only; each pass reads the state again by batched direct gets
-  (`DirectKv::entries_after`), so a missed or doubled delivery changes nothing. A pass also runs at each append of the
-  keeper and every 60 s.
+- **Watching:** the bucket's `watch` is a wake signal only; each pass refreshes the keeper's one forge state from its
+  last sequence (`DirectKv::entries_after`), so a missed or doubled delivery changes nothing. A pass also runs at each
+  append of the keeper and every 60 s.
+- **One state:** the wait engine and every read of the whole forge state share it, each refreshing it first; a failed
+  refresh fails the caller. It is read from zero when the stream's `created` differs or its last sequence is below the
+  state's. As expiry leaves no delete marker, the engine also rebuilds it every 24 h beside the old one and swaps it in
+  only when complete. Until then a finished item may outlive its key.
 - **Dedup of content:** the hash of a wait's judgment is kept in memory per wait round; after a restart the first
   judgment wakes only for news the attempt was not told of, as the ant's own checker does.
 - **`deny_delete`:** `true`; a purge of one key by rollup marker works with it and without `$JS.API.STREAM.PURGE`

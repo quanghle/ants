@@ -118,7 +118,7 @@ async fn remove_all(keeper: &Keeper, m: &MilestoneId, tasks: &[TaskId], exclusio
     view.catch_up(&stores.tasks).await.unwrap();
     let boards = stores.boards().await.unwrap().into_iter().map(|b| (b.prefix.clone(), b)).collect();
     let humans = Humans::whole([ants_test_support::human()]);
-    let forge = BusForge::read(&stores.tasks).await.unwrap();
+    let forge = BusForge::read(&super::super::forge::Cache::default(), &stores.tasks).await.unwrap();
     let directory = forest();
     let world = World {
         view: &view,
@@ -745,7 +745,7 @@ async fn a_landing_the_bus_shows_without_its_commit_learns_it_from_the_task_s_li
 /// the change recorded.
 async fn record_one_watch_write(stores: &Stores) -> MilestoneChange {
     let view = view_of(stores).await;
-    let forge = BusForge::read(&stores.tasks).await.unwrap();
+    let forge = BusForge::read(&super::super::forge::Cache::default(), &stores.tasks).await.unwrap();
     let now = stores.tasks.server_now().await.unwrap();
     let (id, put) = watches::next_watch_write(&view, &forge.view(now)).expect("a watched pull request to record");
     assert!(stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await.unwrap());

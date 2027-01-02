@@ -29,6 +29,7 @@
 //!   whose repair was raced judges no wait, as its view of the links is stale; a refused one is warned of.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::forge::{
@@ -172,7 +173,7 @@ pub(super) fn asked(state: &State, set: &ants_proto::TaskSet, target: &Target, p
 /// The keeper's judgment of the waits and reviews on the forge's state.
 pub(super) struct Engine {
     kv: DirectKv,
-    state: State,
+    state: Arc<State>,
     session: String,
     view: crate::tasks::view::View,
     /// What each pull request a wait followed stood at when last judged, held while the wait is armed.
@@ -237,7 +238,7 @@ pub(super) async fn serve(keeper: &Keeper, js: &jetstream::Context, domain: Opti
 async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) -> Result<()> {
     let mut engine = Engine {
         kv: DirectKv::whole(js, domain, FORGE_STATE_BUCKET).await?,
-        state: State::default(),
+        state: Arc::default(),
         session: uuid::Uuid::now_v7().to_string(),
         view: crate::tasks::view::View::default(),
         seen: BTreeMap::new(),
@@ -278,6 +279,10 @@ impl Engine {
         let mut view = std::mem::take(&mut self.view);
         let result = self.pass_view(keeper, js, &mut view).await;
         self.view = view;
+        self.state = Arc::default();
+        if let Err(error) = keeper.forge_cache.rebuild_if_due(&self.kv).await {
+            tracing::warn!(error = format!("{error:#}"), "rebuilding the keeper's forge state");
+        }
         result
     }
 
@@ -289,7 +294,7 @@ impl Engine {
     ) -> Result<bool> {
         #[cfg(test)]
         let mut stage = Stage::new();
-        self.state.refresh(&self.kv).await?;
+        self.state = keeper.forge_cache.read(&self.kv).await?.unwrap_or_default();
         keeper.set_forge(self.state.active().map(|(_, meta)| meta.base_url.clone()));
         #[cfg(test)]
         stage.mark("refresh");
@@ -458,7 +463,7 @@ impl Engine {
             }
         } else {
             match &target {
-                Target::Pull(pull) => match self.state.pull(&pull.account, &pull.repo, pull.number).cloned() {
+                Target::Pull(pull) => match self.state.pull_shared(&pull.account, &pull.repo, pull.number) {
                     Some(pull) => {
                         let requested = asked(&self.state, &view.set, &target, &pull);
                         if pull.state != ForgePullState::Open || !pull.blockers.iter().any(ForgeBlocker::is_transient) {
@@ -487,7 +492,7 @@ impl Engine {
                         Self::gone(keeper, &task, &meta, clock, &target, why).await?
                     }
                 },
-                Target::Run(run) => match self.state.run(&run.account, &run.repo, &run.run_id).cloned() {
+                Target::Run(run) => match self.state.run_shared(&run.account, &run.repo, &run.run_id) {
                     Some(run) => self.on_run(&run),
                     None => {
                         let why = format!("check run {url} is no longer on the forge (pruned or unknown)");

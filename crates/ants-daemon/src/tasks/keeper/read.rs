@@ -170,12 +170,14 @@ impl Keeper {
         };
         let world = match &request.op {
             TaskReadOp::RemovalPreview { .. } => {
-                Some((self.directory().await?, BusForge::read(&self.stores.tasks).await?))
+                Some((self.directory().await?, BusForge::read(&self.forge_cache, &self.stores.tasks).await?))
             }
             _ => None,
         };
         let stacks = match &request.op {
-            TaskReadOp::ResultStacks { urls } => Some(super::forge::stacks::read(&self.stores.tasks, urls).await?),
+            TaskReadOp::ResultStacks { urls } => {
+                Some(super::forge::stacks::read_cached(&self.forge_cache, &self.stores.tasks, urls).await?)
+            }
             _ => None,
         };
         if let TaskReadOp::ReviewBlockers { board: Some(board), .. } = &request.op

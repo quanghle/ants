@@ -136,7 +136,7 @@ async fn proxy(server: &str, latency: Duration) -> (String, tokio::task::JoinHan
 pub(super) async fn engine(js: &jetstream::Context) -> Engine {
     Engine {
         kv: DirectKv::whole(js, None, FORGE_STATE_BUCKET).await.unwrap(),
-        state: State::default(),
+        state: std::sync::Arc::default(),
         session: "load".into(),
         view: crate::tasks::view::View::default(),
         seen: BTreeMap::new(),

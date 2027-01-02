@@ -62,7 +62,7 @@ impl Keeper {
             boards: self.stores.boards().await?.into_iter().map(|b| (b.prefix.clone(), b)).collect(),
             directory: self.directory().await?,
             humans: Humans::default(),
-            forge: BusForge::read(&self.stores.tasks).await?,
+            forge: BusForge::read(&self.forge_cache, &self.stores.tasks).await?,
         }))
     }
 }

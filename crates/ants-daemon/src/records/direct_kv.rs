@@ -61,6 +61,14 @@ pub struct DirectKv {
     past: Option<Past>,
 }
 
+/// The stream identity, cursor and server clock from the same `STREAM.INFO` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamHead {
+    pub created: SystemTime,
+    pub last: u64,
+    pub now: chrono::DateTime<chrono::Utc>,
+}
+
 /// How a read finds a key's last message its writer put, past those a stream relayed.
 #[derive(Clone)]
 enum Past {
@@ -137,6 +145,29 @@ impl DirectKv {
     /// The JetStream context it reads through.
     pub(crate) fn js(&self) -> &jetstream::Context {
         &self.js
+    }
+
+    /// The stream's identity, last sequence and server time, or none if the bucket is gone.
+    pub(crate) async fn head(&self) -> Result<Option<StreamHead>> {
+        #[derive(serde::Deserialize)]
+        struct Info {
+            created: chrono::DateTime<chrono::Utc>,
+            state: State,
+            ts: chrono::DateTime<chrono::Utc>,
+        }
+        #[derive(serde::Deserialize)]
+        struct State {
+            last_seq: u64,
+        }
+        let subject = format!("STREAM.INFO.{}", subject::kv_stream(&self.bucket));
+        let answer: Response<Info> = self.js.request(subject, &serde_json::json!({})).await?;
+        match answer {
+            Response::Ok(info) => {
+                Ok(Some(StreamHead { created: info.created.into(), last: info.state.last_seq, now: info.ts }))
+            }
+            Response::Err { error } if error.code() == 404 => Ok(None),
+            Response::Err { error } => Err(error.into()),
+        }
     }
 
     /// The server clock from the stream's info, if these credentials can ask for it.

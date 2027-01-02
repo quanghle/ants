@@ -8,6 +8,7 @@
 //! of an announcement is judged against is the server's too ([`crate::bus::server_now`]).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[cfg(doc)]
 use ants_proto::FORGE_STATE_BUCKET;
@@ -50,38 +51,39 @@ pub(super) struct Meta {
 }
 
 /// What the keeper read of the bucket: each kind of key, as of the stream sequence [`State::upto`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct State {
     upto: u64,
     aliases: u64,
     metas: BTreeMap<String, Meta>,
     renames: BTreeMap<String, ForgeRename>,
-    pulls: BTreeMap<(String, String, u64), (ForgePull, u64)>,
-    runs: BTreeMap<(String, String, String), ForgeRun>,
+    pulls: BTreeMap<(String, String, u64), (Arc<ForgePull>, u64)>,
+    runs: BTreeMap<(String, String, String), Arc<ForgeRun>>,
 }
 
 impl State {
-    /// Take what the bucket stored after the sequence the state is of. Whether it changed, or why the bucket cannot be
-    /// read (it has not been created, as on a colony with no forge).
-    pub async fn refresh(&mut self, kv: &DirectKv) -> Result<bool> {
-        let entries = kv.entries_after(">", self.upto).await?;
+    /// Take what the bucket stored after the sequence the state is of.
+    pub(super) fn apply(&mut self, entries: Vec<Entry>) -> bool {
         let mut changed = false;
+        let upto = entries.iter().map(Entry::seq).max().unwrap_or(self.upto).max(self.upto);
         for entry in entries {
-            self.upto = self.upto.max(entry.seq());
             if let Entry::Put { seq, key, value, at } = entry {
                 changed |= self.take_at(&key, value.as_deref(), at.into(), seq);
             }
         }
-        // TTL expiry leaves no delete marker. Reconcile cached aliases with the live keys.
-        if !self.renames.is_empty() {
-            changed |= self.refresh_renames(kv).await?;
-        }
-        Ok(changed)
+        self.upto = upto;
+        changed
+    }
+
+    pub(super) fn advance(&mut self, last: u64) {
+        self.upto = self.upto.max(last);
     }
 
     /// Take the announcements `meta.<source>` of the bucket alone.
     pub async fn refresh_metas(&mut self, kv: &DirectKv) -> Result<()> {
-        for entry in kv.entries_after("meta.*", 0).await? {
+        let entries = kv.entries_after("meta.*", 0).await?;
+        self.metas.clear();
+        for entry in entries {
             if let Entry::Put { key, value, at, .. } = entry {
                 self.take(&key, value.as_deref(), at.into());
             }
@@ -128,9 +130,13 @@ impl State {
                 if let Some(pull) = pull {
                     let key = (account, repo, number);
                     let old = self.pulls.get(&key);
-                    if old.is_some_and(|(old, _)| old == &pull) && seq == 0 {
+                    if old.is_some_and(|(old, _)| old.as_ref() == &pull) && seq == 0 {
                         return false;
                     }
+                    let pull = match old {
+                        Some((old, _)) if old.as_ref() == &pull => Arc::clone(old),
+                        _ => Arc::new(pull),
+                    };
                     self.pulls.insert(key, (pull, seq));
                     true
                 } else {
@@ -142,6 +148,13 @@ impl State {
                     Some(ForgeValue::Run(run)) => Some(*run),
                     _ => None,
                 };
+                let run = run.map(|run| {
+                    self.runs
+                        .get(&(account.clone(), repo.clone(), run_id.clone()))
+                        .filter(|old| old.as_ref() == &run)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(run))
+                });
                 replace(&mut self.runs, (account, repo, run_id), run)
             }
             (ForgeKey::Rename { old }, value) => {
@@ -197,10 +210,30 @@ impl State {
     }
 
     pub(super) async fn refresh_renames(&mut self, kv: &DirectKv) -> Result<bool> {
-        Ok(self.replace_renames(kv.entries_after("rename.*", 0).await?))
+        let entries = kv.entries_after("rename.*", 0).await?;
+        Ok(self.replace_renames(entries))
     }
 
-    fn replace_renames(&mut self, entries: Vec<Entry>) -> bool {
+    pub(super) fn has_renames(&self) -> bool {
+        !self.renames.is_empty()
+    }
+
+    pub(super) fn renames_match(&self, entries: &[Entry]) -> bool {
+        let mut found = BTreeMap::new();
+        for entry in entries {
+            let Entry::Put { key, value, .. } = entry else { continue };
+            let Ok(ForgeKey::Rename { old }) = ForgeKey::parse(key) else { continue };
+            let value = value.as_deref().and_then(|v| ForgeKey::rename(&old).ok()?.read(v).ok());
+            if let Some(ForgeValue::Rename(rename)) = value {
+                found.insert(old, rename);
+            } else {
+                found.remove(&old);
+            }
+        }
+        found == self.renames
+    }
+
+    pub(super) fn replace_renames(&mut self, entries: Vec<Entry>) -> bool {
         let previous = std::mem::take(&mut self.renames);
         for entry in entries {
             if let Entry::Put { seq, key, value, at } = entry {
@@ -235,7 +268,13 @@ impl State {
     pub fn pull(&self, account: &str, repo: &str, number: u64) -> Option<&ForgePull> {
         let (source, _) = self.active()?;
         let (pull, _) = self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number))?;
-        (pull.source == source).then_some(pull)
+        (pull.source == source).then_some(pull.as_ref())
+    }
+
+    pub(super) fn pull_shared(&self, account: &str, repo: &str, number: u64) -> Option<Arc<ForgePull>> {
+        let (source, _) = self.active()?;
+        let (pull, _) = self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number))?;
+        (pull.source == source).then(|| Arc::clone(pull))
     }
 
     pub(super) fn pull_revision(&self, account: &str, repo: &str, number: u64) -> u64 {
@@ -291,6 +330,7 @@ impl State {
             .values()
             .filter(|run| run.source == source && run.repo == pull.repo && run.pull == Some(pull.pull))
             .filter(|run| !run.state.ended() && !pull.head.is_empty() && run.sha.eq_ignore_ascii_case(&pull.head))
+            .map(AsRef::as_ref)
             .collect()
     }
 
@@ -298,7 +338,12 @@ impl State {
     pub fn run(&self, account: &str, repo: &str, run_id: &str) -> Option<&ForgeRun> {
         let (source, _) = self.active()?;
         let run = self.runs.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), run_id.to_owned()))?;
-        (run.source == source).then_some(run)
+        (run.source == source).then_some(run.as_ref())
+    }
+
+    pub(super) fn run_shared(&self, account: &str, repo: &str, run_id: &str) -> Option<Arc<ForgeRun>> {
+        self.run(account, repo, run_id)?;
+        self.runs.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), run_id.to_owned())).cloned()
     }
 }
 

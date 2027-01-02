@@ -126,7 +126,7 @@ impl Keeper {
         {
             return Ok(());
         }
-        let forge = BusForge::read(&self.stores.tasks).await?;
+        let forge = BusForge::read(&self.forge_cache, &self.stores.tasks).await?;
         let now = self.stores.tasks.server_now().await?;
         self.reconcile_watches(view, &forge.view(now)).await
     }

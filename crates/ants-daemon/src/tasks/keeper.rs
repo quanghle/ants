@@ -83,6 +83,8 @@ pub struct Keeper {
     queue_dirty: std::sync::atomic::AtomicBool,
     /// Signalled as a change is stored, for the judgment of the waits on the forge to look at the log again.
     forge_wake: Notify,
+    /// The forge snapshot shared by reads and the waits engine, separate from the task view's lock.
+    forge_cache: forge::Cache,
     #[cfg(test)]
     forge_judged: Notify,
     /// The origin the colony's forge announced, once the keeper read it.
@@ -183,6 +185,7 @@ impl Keeper {
             queue: Mutex::default(),
             queue_dirty: std::sync::atomic::AtomicBool::new(false),
             forge_wake: Notify::new(),
+            forge_cache: forge::Cache::default(),
             #[cfg(test)]
             forge_judged: Notify::new(),
             forge_origin: std::sync::Mutex::default(),
@@ -898,7 +901,7 @@ impl Keeper {
             .zip(target.as_deref())
             .is_some_and(|(old, new)| !ants_proto::same_review_pull(old, new));
         let evidence = if let (Some(url), Some(head)) = (target.as_deref(), wait.on.as_deref()) {
-            forge::wake_evidence(&self.stores.tasks, task, &children, url, head, moved).await?
+            forge::wake_evidence(&self.forge_cache, &self.stores.tasks, task, &children, url, head, moved).await?
         } else {
             forge::WakeEvidence::default()
         };
@@ -949,7 +952,7 @@ impl Keeper {
         };
         let Some(history) = self.stores.task(&task.id).await? else { return Ok(Ok(())) };
         let Some(told) = told_before(&history, wait.fence, &url) else { return Ok(Ok(())) };
-        let why = forge::parks_silently(&self.stores.tasks, &url, told, &view.set).await?;
+        let why = forge::parks_silently(&self.forge_cache, &self.stores.tasks, &url, told, &view.set).await?;
         Ok(why.map_or(Ok(()), |why| Err(TaskRefusal::Invalid { why })))
     }
 

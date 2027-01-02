@@ -149,6 +149,36 @@ async fn an_apply_its_preview_no_longer_matches_is_refused_naming_what_moved() {
 }
 
 #[tokio::test]
+async fn removal_previews_and_milestone_changes_can_read_the_forge_together() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let (m, merged) = merged_in_scope(&keeper).await;
+    let other = super::milestones::task_on(&keeper, "sq", "Other").await;
+    let link = Link::PullRequest {
+        url: "https://github.com/acme/app/pull/8".to_owned(),
+        number: Some(8),
+        merged: Some(ants_proto::MergedPull {
+            head: None,
+            merge: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        }),
+    };
+    applied(Some(answer(&keeper, &change(&human(), &other, TaskChange::Linked { link })).await));
+    let scope =
+        MilestoneOp::ScopeAdd { milestone: m.clone(), tasks: vec![other.clone()], blocker: false, reason: None };
+    milestone_applied(answer(&keeper, &ms(&ant("dev-a"), scope)).await);
+    let TaskReadOutcome::RemovalPreview(previewed) = read(&keeper, preview(&m, &other)).await else { panic!() };
+    let change = removal(&m, &other, previewed.preview_digest, &["Revert"]);
+    let (previewed, changed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(read(&keeper, preview(&m, &merged)), answer(&keeper, &change))
+    })
+    .await
+    .expect("a removal preview and a milestone change deadlocked");
+    assert!(matches!(previewed, TaskReadOutcome::RemovalPreview(_)), "{previewed:?}");
+    assert!(matches!(changed, TaskOutcome::MilestoneApplied { .. }), "{changed:?}");
+}
+
+#[tokio::test]
 async fn bugs_have_the_same_rank_in_why_scoped_rows_and_queue_and_never_a_focus_hold() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;
