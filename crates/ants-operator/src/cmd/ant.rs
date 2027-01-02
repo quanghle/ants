@@ -46,27 +46,27 @@ pub(crate) enum AntCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Add the ant NAME on MACHINE by admin order: its daemon generates the ant's key, has `ants signer` sign it on
+    /// Add the ant NAME on MACHINE by admin order: its daemon generates the ant's key, has `ants-server signer` sign it on
     /// the order, writes its credentials, appends its `[[ant]]` table with the settings given and starts it. Paths
     /// are MACHINE's; the workdir defaults to the ant's home, ~/.ants/agents/NAME there. Needs a human device's admin
-    /// credentials, and `ants signer` running.
+    /// credentials, and `ants-server signer` running.
     Add(orders::add::Args),
     /// Clone SRC as the new ant NEW by admin order, on SRC's machine: its daemon pauses SRC until its prompts end,
     /// copies its home, its `[[ant]]` table with the settings given over it, the escalation chain with it, and each
     /// thread's session (forked when the harness can, else starting over from the thread's history), history and
-    /// worktree (on the branch ants/NEW/THREAD, with its uncommitted changes), has `ants signer` sign NEW's key on the
+    /// worktree (on the branch ants/NEW/THREAD, with its uncommitted changes), has `ants-server signer` sign NEW's key on the
     /// order, starts NEW and resumes SRC. Not copied: queued messages, channel memberships, references and spend
     /// counters. Paths are the machine's; the home defaults to ~/.ants/agents/NEW there. Needs a human device's admin
-    /// credentials, and `ants signer` running.
+    /// credentials, and `ants-server signer` running.
     Clone(orders::clone::Args),
     /// Move ANT to the machine --to names by admin order, sent to both machines' daemons: once ANT is idle, holding no
-    /// live attempt at a task, its machine stops it and hands its home to the other, which has `ants signer` sign a new
+    /// live attempt at a task, its machine stops it and hands its home to the other, which has `ants-server signer` sign a new
     /// key on the order and starts it with its settings, those given over them, as a plain `[[ant]]`. ANT keeps its name,
     /// team, channels, tasks and memories; its worktrees stay behind, those with uncommitted changes or commits on no
     /// remote named. Not idle within 2 minutes, or failing before the other machine took it, ANT stays where it is.
     /// Paths are those of the machine moved to; the workdir defaults to the same path there, when it holds a checkout of
     /// the same origin. Given again while the move is under way, waits for it. Needs a human device's admin
-    /// credentials, and `ants signer` running.
+    /// credentials, and `ants-server signer` running.
     Move(orders::moves::Args),
     /// List the moves of ants between machines in progress: how far each machine is, and what holds it up. Needs a
     /// human's credentials.
@@ -76,8 +76,8 @@ pub(crate) enum AntCommand {
         json: bool,
     },
     /// Retire ANT by admin order, templated or not: its machine's daemon removes its `[[ant]]` table, which stops
-    /// it, has `ants signer` revoke its key on the order and deletes its credentials; its home stays. Needs a human
-    /// device's admin credentials, and `ants signer` running.
+    /// it, has `ants-server signer` revoke its key on the order and deletes its credentials; its home stays. Needs a human
+    /// device's admin credentials, and `ants-server signer` running.
     Retire {
         #[arg(add = ArgValueCandidates::new(completions::ants))]
         ant: UserId,
@@ -257,7 +257,7 @@ pub(crate) enum AntCommand {
         #[arg(long)]
         no_provider: bool,
     },
-    /// Import an ant from a file `ants ant export` wrote, as `ants add` adds one: create its identity record on this
+    /// Import an ant from a file `ants ant export` wrote, as `ants-node add` adds one: create its identity record on this
     /// bus, refused when an ant there holds its name or its id, list it in the config file with the exported settings
     /// (the flags given win), give it a new key and restore its memories into its empty home, with no tasks. Harness
     /// memory files are left out, with a warning, when the ant runs another harness here. The part of a provider the

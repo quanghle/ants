@@ -149,7 +149,7 @@ fn stuck_runs_name_the_command_resuming_or_stopping_each() {
                 ),
                 vec![
                     format!("start the daemon serving dev-gone; `ants trail stop {}` needs it too", unconducted.run),
-                    "for a retired or revoked dev-gone: `ants auth revoke dev-gone` where the account key is ends its \
+                    "for a retired or revoked dev-gone: `ants-server auth revoke dev-gone` where the account key is ends its \
                      runs"
                         .to_owned()
                 ]
@@ -282,7 +282,7 @@ async fn the_runs_check_reads_every_conductor_s_runs_with_a_human_s_credentials(
     let human = |ants: &[&str]| Connected { js: js.clone(), rights: rights.clone(), colony: Ok(colony(ants, now)) };
 
     let unread = check_runs(Some(&human(&["dev-a"])), now).await;
-    assert_eq!(unread[0].status, Status::Skip, "no bucket before `ants init`: {unread:#?}");
+    assert_eq!(unread[0].status, Status::Skip, "no bucket before `ants-server init`: {unread:#?}");
     hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
     let served = human(&["dev-a", "dev-b"]);
     assert_eq!(shown(&check_runs(Some(&served), now).await), [(Status::Ok, "no runs of trails".to_owned(), vec![])]);

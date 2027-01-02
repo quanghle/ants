@@ -592,7 +592,7 @@ async fn buckets_made_on_first_use_are_made_as_ants_init_makes_them() {
     let team = server.dir().join("auth");
     crate::credentials::revoke::revoke(&team, None, &[nkeys::KeyPair::new_user().public_key()]).unwrap();
     let refused = crate::people::devices::record_revocations(&server.url, None, &team).await.unwrap_err();
-    assert!(format!("{refused:#}").contains("`ants init`"), "{refused:#}");
+    assert!(format!("{refused:#}").contains("`ants-server init`"), "{refused:#}");
 
     let creds = server.creds_as(&alice, Role::Human);
     let (_, js) = bus::connect(&server.url, Some(&creds), None, &alice, "test").await.unwrap();

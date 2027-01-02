@@ -1,7 +1,7 @@
-//! `ants add`: list an ant in the machine's config file and give it credentials, its user NKey generated
+//! `ants-node add`: list an ant in the machine's config file and give it credentials, its user NKey generated
 //! here and its seed kept here, in a file or, with `--store-key`, in the OS credential store only ([`keys`]). The
-//! account key signs the public key elsewhere: out of band with `ants auth user NAME --public-key` and `--jwt`, or
-//! over NATS with `--enroll` and `ants enroll approve`. Over NATS, a machine without host credentials asks for its
+//! account key signs the public key elsewhere: out of band with `ants-server auth user NAME --public-key` and `--jwt`, or
+//! over NATS with `--enroll` and `ants-server enroll approve`. Over NATS, a machine without host credentials asks for its
 //! own too ([`HostPlan`]).
 
 use std::io::Read as _;
@@ -42,18 +42,18 @@ pub struct AddArgs {
     /// authenticates at the server, unless none answers. A seed already waiting in <name>.nk moves into the store.
     #[arg(long)]
     pub store_key: bool,
-    /// Complete the credentials with the user JWT `ants auth user NAME --public-key ...` printed: the JWT, a file
+    /// Complete the credentials with the user JWT `ants-server auth user NAME --public-key ...` printed: the JWT, a file
     /// holding it, or `-` to read it from stdin.
     #[arg(long, value_name = "JWT", conflicts_with = "enroll")]
     pub jwt: Option<String>,
-    /// Ask for the credentials over NATS with these enrollment credentials (`ants auth enroll NAME`), and wait for
-    /// `ants enroll approve NAME` on the machine holding the account key.
+    /// Ask for the credentials over NATS with these enrollment credentials (`ants-server auth enroll NAME`), and wait for
+    /// `ants-server enroll approve NAME` on the machine holding the account key.
     #[arg(long, value_name = "CREDS")]
     pub enroll: Option<PathBuf>,
     /// Server to send the enrollment request to (default: --nats, the machine's leaf node or the hub).
     #[arg(long, value_name = "URL", requires = "enroll")]
     pub hub: Option<String>,
-    /// Configuration of the machine's leaf node, from `ants leaf config` (default: ~/.config/ants/leaf.conf, when it
+    /// Configuration of the machine's leaf node, from `ants-node leaf config` (default: ~/.config/ants/leaf.conf, when it
     /// exists): the approval also renews its uplink credentials to carry the ant.
     #[arg(long, value_name = "FILE", requires = "enroll")]
     pub leaf_config: Option<PathBuf>,
@@ -61,7 +61,7 @@ pub struct AddArgs {
     pub options: AntOptions,
 }
 
-/// Run `ants add` with the global `--nats` and `--js-domain`, refusing a name a team or a human holds when the server
+/// Run `ants-node add` with the global `--nats` and `--js-domain`, refusing a name a team or a human holds when the server
 /// answers within a few seconds ([`check_name_free`]).
 pub async fn add(conn: &Connection<'_>, args: AddArgs) -> Result<()> {
     check_name_free(conn, &args.name).await?;
@@ -70,7 +70,7 @@ pub async fn add(conn: &Connection<'_>, args: AddArgs) -> Result<()> {
 
 /// Refuse `name` for a new ant when a team or a human of the bus holds it, as ants, humans and teams share names,
 /// read with the CLI's credentials; when the server cannot be reached within a few seconds, the name goes unchecked:
-/// `ants auth user` checks it again as it issues the ant's credentials.
+/// `ants-server auth user` checks it again as it issues the ant's credentials.
 async fn check_name_free(conn: &Connection<'_>, name: &UserId) -> Result<()> {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
     let connected = async { conn.nats()?.connect_only("ants-add").await };
@@ -130,7 +130,7 @@ pub(crate) struct Listing {
     leaf_config: PathBuf,
 }
 
-/// Check `ants add` of `args` before anything is written: the ant's new entry, from `base` with the flags' settings
+/// Check `ants-node add` of `args` before anything is written: the ant's new entry, from `base` with the flags' settings
 /// in place of its own, unless the config file lists it already, and where its credentials go.
 pub(crate) fn listing(args: &AddArgs, base: Ant, nats: &str, js_domain: Option<&JsDomain>) -> Result<Listing> {
     let name = &args.name;
@@ -189,10 +189,10 @@ pub(crate) async fn credentials(args: &AddArgs, listing: &Listing, nats: &str, s
         None => println!(
             "public key of {name}: {public_key}\n\
              complete its credentials, either:\n  \
-             out of band: run `ants auth user {name} --public-key {public_key}` where the account key is, then \
-             `ants add {name} --jwt <JWT>` here\n  \
-             over NATS: run `ants auth enroll {name}` where the account key is, copy the file here, run \
-             `ants add {name} --enroll <FILE>` and approve with `ants enroll approve {name}` there"
+             out of band: run `ants-server auth user {name} --public-key {public_key}` where the account key is, then \
+             `ants-node add {name} --jwt <JWT>` here\n  \
+             over NATS: run `ants-server auth enroll {name}` where the account key is, copy the file here, run \
+             `ants-node add {name} --enroll <FILE>` and approve with `ants-server enroll approve {name}` there"
         ),
     }
     Ok(())
@@ -273,7 +273,7 @@ async fn enrolled(
     };
     let host_creds = host.as_ref().map_or_default(|(h, _)| format!(" and the host credentials of {}", h.machine));
     eprintln!(
-        "asking for the credentials of {name} ({public_key}){host_creds}{through}; approve with `ants enroll approve \
+        "asking for the credentials of {name} ({public_key}){host_creds}{through}; approve with `ants-server enroll approve \
          {name}`"
     );
     let stop = async {
@@ -293,7 +293,7 @@ async fn enrolled(
                 println!("host credentials of {} in {}", host.machine, out.display());
             }
             None => println!(
-                "host credentials of {} not granted; issue them with `ants auth host {}` on the machine holding the \
+                "host credentials of {} not granted; issue them with `ants-server auth host {}` on the machine holding the \
                  account key if this machine needs them",
                 host.machine, host.machine
             ),
@@ -304,7 +304,7 @@ async fn enrolled(
     Ok((approval.jwt, uplink))
 }
 
-/// Whether `ants add --enroll` asks for the machine's host credentials too.
+/// Whether `ants-node add --enroll` asks for the machine's host credentials too.
 #[derive(Debug, PartialEq, Eq)]
 enum HostPlan {
     /// The machine has some.
@@ -364,7 +364,7 @@ async fn complete(args: &AddArgs, out: &Path, jwt: &str, key: &UserKey<'_>, url:
             Err(e) => {
                 if args.enroll.is_some() {
                     eprintln!(
-                        "the approved user JWT of {name}, to complete the credentials with `ants add {name} --jwt \
+                        "the approved user JWT of {name}, to complete the credentials with `ants-node add {name} --jwt \
                          JWT` once the failure below is fixed: {jwt}"
                     );
                 }
@@ -387,8 +387,8 @@ fn tell_completed(name: &UserId, out: &Path, uplink: Option<&Uplink>, path: &Pat
     println!("credentials of {name} in {}", out.display());
     match uplink {
         Some((true, leaf, _)) => println!(
-            "uplink credentials of {} renewed in {} to carry {name}, which later `ants auth leaf {}` and \
-             `ants leaf outbox {}` runs keep",
+            "uplink credentials of {} renewed in {} to carry {name}, which later `ants-server auth leaf {}` and \
+             `ants-node leaf outbox {}` runs keep",
             leaf.machine,
             leaf.creds.display(),
             leaf.machine,
@@ -396,14 +396,14 @@ fn tell_completed(name: &UserId, out: &Path, uplink: Option<&Uplink>, path: &Pat
         ),
         Some((false, leaf, _)) => println!(
             "{} changed while waiting and were left as they are: add {name} to the uplink with \
-             `ants auth leaf {} --add-ant {name}` on the machine holding the account key",
+             `ants-server auth leaf {} --add-ant {name}` on the machine holding the account key",
             leaf.creds.display(),
             leaf.machine
         ),
         None => println!(
             "behind a leaf node the request did not name (--leaf-config), add {name} to the uplink: \
-             `ants auth leaf MACHINE --add-ant {name}` on the machine holding the account key, then \
-             `ants leaf outbox MACHINE --add-ant {name}`"
+             `ants-server auth leaf MACHINE --add-ant {name}` on the machine holding the account key, then \
+             `ants-node leaf outbox MACHINE --add-ant {name}`"
         ),
     }
     let mut services = Services::active();
@@ -411,7 +411,7 @@ fn tell_completed(name: &UserId, out: &Path, uplink: Option<&Uplink>, path: &Pat
         Outcome::Done(command) => println!("daemon reloaded to serve {name} ({command})"),
         Outcome::NotRunning => println!("the daemon service is not running; it serves {name} once started"),
         outcome => println!(
-            "{}serve {name}: reload `ants daemon` with SIGHUP, or its service ({}); the ants it serves carry on",
+            "{}serve {name}: reload `ants-node daemon` with SIGHUP, or its service ({}); the ants it serves carry on",
             failure(outcome),
             crate::service::manual_for(Service::Daemon, Action::Reload, crate::service::active_colony())
         ),
@@ -505,7 +505,7 @@ fn wait_stored(path: &Path, user: &KeyPair, store: &dyn Store, write: fn(&Path, 
     })
 }
 
-/// The key waiting at `path`: its seed, or, from `ants add --store-key`, the public key of a seed in `store`. Returns
+/// The key waiting at `path`: its seed, or, from `ants-node add --store-key`, the public key of a seed in `store`. Returns
 /// whether its seed is in `store`.
 fn read_waiting(path: &Path, store: &dyn Store) -> Result<(KeyPair, bool)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -520,7 +520,7 @@ fn read_waiting(path: &Path, store: &dyn Store) -> Result<(KeyPair, bool)> {
         })?
         .with_context(|| {
             format!(
-                "the OS credential store holds no seed for {key}, which {} names: delete that file and run `ants add` \
+                "the OS credential store holds no seed for {key}, which {} names: delete that file and run `ants-node add` \
                  again for a new key",
                 path.display()
             )

@@ -142,7 +142,7 @@ pub struct Setup {
     pub nats_conf: Option<PathBuf>,
     /// Whether to start each harness for an ACP handshake.
     pub harnesses: bool,
-    /// The auth directory of `ants auth`, whose system account key, when it is there, asks the hub how it keeps
+    /// The auth directory of `ants-server auth`, whose system account key, when it is there, asks the hub how it keeps
     /// pushed accounts.
     pub team: PathBuf,
     /// The config file of `ants webhook serve`, checked when it is there.
@@ -214,7 +214,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     let identity = check_cli_creds(setup, now, &mut checks);
     let leaf = Leaf::read(&setup.leaf_config);
     let ants = loaded.as_ref().map_or_default(|l| l.ants.as_slice());
-    // The nats-server configuration `ants daemon` runs itself, from `[nats_server]`.
+    // The nats-server configuration `ants-node daemon` runs itself, from `[nats_server]`.
     let managed = loaded.as_ref().and_then(|l| l.nats_server.as_ref()).map(|n| n.config.as_path());
     let reach = reach(setup, identity.as_ref(), leaf.as_ref().and_then(|l| l.as_ref().ok()), managed);
     let ants_checked = async {
@@ -347,7 +347,7 @@ fn check_config(path: &Path, checks: &mut Vec<Check>) -> Option<config::Loaded> 
                 .map(|left| {
                     format!(
                         "; the built-in {name}, without credentials at {} here, is left to another machine, unless \
-                         served with credentials kept elsewhere: ants daemon --config {} --ant {name} --creds CREDS",
+                         served with credentials kept elsewhere: ants-node daemon --config {} --ant {name} --creds CREDS",
                         left.creds.display(),
                         path.display(),
                         name = left.ant.name,
@@ -375,14 +375,15 @@ fn check_config(path: &Path, checks: &mut Vec<Check>) -> Option<config::Loaded> 
             Some(loaded)
         }
         Err(e) => {
-            let mut fix = vec![format!("correct {}; `ants daemon --config {0}` refuses it as it is", path.display())];
+            let mut fix =
+                vec![format!("correct {}; `ants-node daemon --config {0}` refuses it as it is", path.display())];
             if harness::Unset::caused(&e) {
                 let builtin = Harnesses::builtin().names().collect::<Vec<_>>().join(", ");
                 fix.insert(
                     0,
                     format!(
                         "add `harness = \"NAME\"` at the top of {}, NAME a built-in harness ({builtin}) or a \
-                         [harnesses.NAME] table; `ants setup` lists the ones installed here",
+                         [harnesses.NAME] table; `ants-node setup` lists the ones installed here",
                         path.display()
                     ),
                 );

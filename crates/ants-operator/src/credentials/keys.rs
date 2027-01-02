@@ -7,10 +7,10 @@
 //! ([`creds::load`]). A seed leaves a file only once stored, read back, and proven by authenticating at the server
 //! with the file as it is to be; the file is then replaced at once, and a failure on the way deletes what was stored
 //! and leaves the file as it was. Renewal ([`replace`]) keeps the new seed where the earlier one was. New credentials
-//! of `ants add --store-key` and `ants auth user|channel-manager --store-key` put their seed in the store at once
+//! of `ants add --store-key` and `ants-server auth user|channel-manager --store-key` put their seed in the store at once
 //! ([`write_new_stored`]), never in a file.
 //!
-//! Leaf node uplink credentials stay in their file, which nats-server reads; so do the account keys of `ants auth`.
+//! Leaf node uplink credentials stay in their file, which nats-server reads; so do the account keys of `ants-server auth`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ pub async fn replace(
 }
 
 /// Write new credentials of `jwt` for `user` to `path` with the seed in `store`, never in a file, as `ants add` and
-/// `ants auth --store-key` do: stored (unless there already), read back, and the file written naming it once it
+/// `ants-server auth --store-key` do: stored (unless there already), read back, and the file written naming it once it
 /// authenticates at `url`, or unproven when no server answers there ([`Proven::Unreached`]). A failure deletes the seed
 /// when it was not stored before and leaves `path` as it was.
 pub async fn write_new_stored(
@@ -217,7 +217,7 @@ pub fn write_http_stored(path: &Path, jwt: &str, user: &KeyPair, xkey: &XKey, st
     result
 }
 
-/// Write the new credentials of `jwt` for `user`, and a human's encryption key `xkey`, that `ants auth --store-key`
+/// Write the new credentials of `jwt` for `user`, and a human's encryption key `xkey`, that `ants-server auth --store-key`
 /// issued to `path`, with the seeds in the OS credential store ([`write_new_stored`]), warning when no server answered
 /// at `url` to prove them.
 pub async fn issue_stored(path: &Path, jwt: &str, user: &KeyPair, xkey: Option<&XKey>, url: &str) -> Result<()> {

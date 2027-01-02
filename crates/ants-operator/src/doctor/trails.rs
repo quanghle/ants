@@ -127,7 +127,7 @@ pub(super) async fn check_map(connected: Option<&Connected>, now: DateTime<Utc>)
     };
     match tokio::time::timeout(NETWORK_TIMEOUT * 2, read).await {
         Ok(Ok((map, places))) => marks(&map, &places),
-        Ok(Err(e)) => vec![Check::warn(MAP, format!("unread: {e:#}"), vec!["ants init".to_owned()])],
+        Ok(Err(e)) => vec![Check::warn(MAP, format!("unread: {e:#}"), vec!["ants-server init".to_owned()])],
         Err(_) => vec![Check::warn(MAP, "not read within 10s", Vec::new())],
     }
 }
@@ -371,7 +371,7 @@ impl Seen<'_> {
                 let fixes = vec![
                     format!("start the daemon serving {}; `ants trail stop {}` needs it too", run.conductor, run.run),
                     format!(
-                        "for a retired or revoked {0}: `ants auth revoke {0}` where the account key is ends its runs",
+                        "for a retired or revoked {0}: `ants-server auth revoke {0}` where the account key is ends its runs",
                         run.conductor
                     ),
                 ];

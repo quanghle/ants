@@ -1,4 +1,4 @@
-//! `ants leaf config`: the nats-server configuration of a machine's leaf node.
+//! `ants-node leaf config`: the nats-server configuration of a machine's leaf node.
 //!
 //! Every ants process on a machine connects to its leaf node on localhost; the leaf alone reaches the hub, through one
 //! uplink: the hub's leafnode port over TCP (`nats-leaf://`, `tls://`, also through `devtunnel connect`) or its
@@ -6,24 +6,24 @@
 //! reloads the leaf, through its service when one runs the file ([`take`]); nothing else on the machine changes.
 //!
 //! Clients reach the hub's JetStream through the hub's domain. The leaf runs a JetStream of its own, in a domain named
-//! after the machine, only to keep the machine's outbox (`ants leaf outbox`) while the uplink is down; the hub sources
+//! after the machine, only to keep the machine's outbox (`ants-node leaf outbox`) while the uplink is down; the hub sources
 //! it from there. It trusts the bus's operator through the same `server.conf` as the hub, so it checks local clients
-//! against their own credentials, and its uplink carries the credentials of `ants auth leaf`.
+//! against their own credentials, and its uplink carries the credentials of `ants-server auth leaf`.
 //!
 //! JetStream lives in the team's store account, on the leaf as on the hub, so a second uplink, to the same hub URLs,
-//! joins the leaf's store account to the hub's with the store account credentials `ants auth leaf` writes beside the
+//! joins the leaf's store account to the hub's with the store account credentials `ants-server auth leaf` writes beside the
 //! uplink's: it carries only the hub's sourcing of the outbox, in the machine's domain, so a client's request to the
 //! hub's domain takes the first uplink alone.
 //!
 //! A third uplink joins the leaf's system account to the hub's with the system account
-//! credentials `ants auth leaf` writes beside the uplink's: allowed only to hear updates of the bus's account and
-//! answer them, it brings the leaf every account `ants auth push` sends the hub, revocations included. The leaf keeps
+//! credentials `ants-server auth leaf` writes beside the uplink's: allowed only to hear updates of the bus's account and
+//! answer them, it brings the leaf every account `ants-server auth push` sends the hub, revocations included. The leaf keeps
 //! accounts in a `full` resolver of its own, so the last one pushed outlives restarts with an older `server.conf`.
 //! That resolver also asks the hub's, if the hub runs a `full` one, for its accounts every [`RESOLVER_SYNC`], so a leaf
 //! offline during a push catches up once it reconnects.
 //!
 //! A colony on a shared cluster ([`Leaf::shared`]) has no system account of the hub's to join, so its leaf node has
-//! two uplinks, the bus's and the store's, and trusts the leaf-server.conf `ants auth leaf` writes in place of the
+//! two uplinks, the bus's and the store's, and trusts the leaf-server.conf `ants-server auth leaf` writes in place of the
 //! hub's `server.conf`: an operator and system account of its own that sign the colony's two accounts, revocations
 //! included, kept in the memory resolver of that file. A revocation reaches the leaf node by copying the new file
 //! there and reloading it ([`SHARED_REVOCATION`]).
@@ -115,16 +115,16 @@ pub struct Leaf<'a> {
     pub hub_domain: Option<&'a JsDomain>,
     /// Hub URLs of the one remote, all of one scheme.
     pub uplinks: &'a [String],
-    /// Uplink credentials from `ants auth leaf`.
+    /// Uplink credentials from `ants-server auth leaf`.
     pub creds: &'a Path,
-    /// System account credentials from `ants auth leaf`, for the third uplink bringing the hub's account updates;
+    /// System account credentials from `ants-server auth leaf`, for the third uplink bringing the hub's account updates;
     /// defaults to `leaf-<machine>.system.creds` beside [`Leaf::creds`] when `None`. Not used when [`Leaf::shared`].
     pub system_creds: Option<&'a Path>,
     /// A colony on a shared cluster: no third uplink to the hub's system account, which the colony cannot reach, and
     /// [`Leaf::server_conf`] is the colony's own leaf-server.conf.
     pub shared: bool,
-    /// The team's `server.conf` from `ants auth init`, or, when [`Leaf::shared`], the `leaf-server.conf` of
-    /// `ants auth leaf`.
+    /// The team's `server.conf` from `ants-server auth init`, or, when [`Leaf::shared`], the `leaf-server.conf` of
+    /// `ants-server auth leaf`.
     pub server_conf: &'a Path,
     /// CA of a hub certificate the platform does not trust (`tls://` and `wss://` only).
     pub ca_file: Option<&'a Path>,
@@ -152,7 +152,7 @@ pub fn write(leaf: &Leaf, out: &Path) -> Result<()> {
     let seed = store_seed(&out)?;
     let account = seed.parent().context("no directory for the store account")?;
     fs::create_dir_all(account).with_context(|| format!("creating {}", account.display()))?;
-    fs::write(&seed, "Has the leaf node load the store account before its uplinks (`ants leaf config`).\n")
+    fs::write(&seed, "Has the leaf node load the store account before its uplinks (`ants-node leaf config`).\n")
         .with_context(|| format!("writing {}", seed.display()))
 }
 
@@ -264,7 +264,7 @@ pub fn switch(old: Option<&str>, new: &str) -> Action {
 /// `apply` doing it on its service ([`crate::service::Services::apply`]), and says what came of it or how to do it by
 /// hand.
 ///
-/// A reload keeps the connection of a remote left as it was, on the user it connected as, though `ants auth leaf` may
+/// A reload keeps the connection of a remote left as it was, on the user it connected as, though `ants-server auth leaf` may
 /// have reissued its credentials in place since: so each remote whose credentials path `old` names as it is takes
 /// another spelling of it first ([`reconnect_reissued`]), and connects again with the credentials its file holds now.
 pub fn take(out: &Path, old: Option<&str>, new: &str, apply: impl FnOnce(Action) -> Outcome) -> String {
@@ -322,7 +322,7 @@ pub fn take(out: &Path, old: Option<&str>, new: &str, apply: impl FnOnce(Action)
 /// returns what came of it, or how to do it by hand.
 pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> Result<String> {
     if respell_credentials(path, |at, _| at == 0)? == 0 {
-        bail!("{}: no credentials (written by `ants leaf config`?)", path.display());
+        bail!("{}: no credentials (written by `ants-node leaf config`?)", path.display());
     }
     Ok(match apply(Action::Reload) {
         Outcome::Done(command) => {
@@ -344,7 +344,7 @@ pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> R
 }
 
 /// Have the leaf node of the configuration at `path`, as [`write()`] writes it, connect again each uplink whose
-/// credentials file is one of `reissued`, to send the credentials `ants auth leaf` just reissued in place: a reload of
+/// credentials file is one of `reissued`, to send the credentials `ants-server auth leaf` just reissued in place: a reload of
 /// an unchanged configuration keeps the uplinks on the users they connected as, so each such remote's credentials
 /// path takes another spelling of the same file, as in [`reconnect_uplink`]. Errs when the configuration does not read
 /// or no remote uses any of `reissued`. `apply` reloads the leaf node's service; returns what came of it, or how to do
@@ -492,7 +492,7 @@ fn render(leaf: &Leaf, dir: &Path) -> Result<String> {
     let remotes = remotes(leaf, &uplinks, secure, &accounts)?;
     let resolver = match accounts.system {
         Some(_) => format!(
-            "# Keeps the bus's account as last pushed (`ants auth push`, through the hub and the system account's uplink)\n\
+            "# Keeps the bus's account as last pushed (`ants-server auth push`, through the hub and the system account's uplink)\n\
              # across restarts and reloads, even with an older server.conf, and every {RESOLVER_SYNC} asks a hub with a full\n\
              # resolver for a newer one, missed while the uplink was down.\n\
              resolver {{ type: full, dir: {jwt}, interval: {sync} }}\n",
@@ -506,8 +506,8 @@ fn render(leaf: &Leaf, dir: &Path) -> Result<String> {
         ),
     };
     Ok(format!(
-        "# Written by `ants leaf config {machine}`: the leaf node every ants process on {machine} connects to, and its\n\
-         # uplink to the hub. To switch the uplink, run `ants leaf config` again: it reloads the leaf (SIGHUP).\n\
+        "# Written by `ants-node leaf config {machine}`: the leaf node every ants process on {machine} connects to, and its\n\
+         # uplink to the hub. To switch the uplink, run `ants-node leaf config` again: it reloads the leaf (SIGHUP).\n\
          server_name: {name}\n\
          listen: {listen}\n\
          # Notices a dead uplink in about a minute, and keeps proxies with idle timeouts from dropping it.\n\
@@ -542,10 +542,10 @@ impl Accounts {
     /// The credentials `leaf` names for uplinks of `scheme`, each checked to be for an account the bus's server.conf
     /// trusts, the system account's for the system account.
     fn read(leaf: &Leaf, scheme: Scheme) -> Result<Self> {
-        let creds = existing(leaf.creds, "uplink credentials (`ants auth leaf` writes them)")?;
+        let creds = existing(leaf.creds, "uplink credentials (`ants-server auth leaf` writes them)")?;
         let account = leaf_account(&creds, scheme)?;
         let what = if leaf.shared {
-            "leaf-server.conf (`ants auth leaf` writes it; copy it from the auth directory)"
+            "leaf-server.conf (`ants-server auth leaf` writes it; copy it from the auth directory)"
         } else {
             "server.conf (copy it from the auth directory)"
         };
@@ -553,7 +553,7 @@ impl Accounts {
         let trust = fs::read_to_string(&server_conf).with_context(|| format!("reading {}", server_conf.display()))?;
         if leaf.shared && !crate::auth::is_leaf_server_conf(&trust) {
             bail!(
-                "{} is not the leaf-server.conf of a colony on a shared cluster (`ants auth leaf` writes it)",
+                "{} is not the leaf-server.conf of a colony on a shared cluster (`ants-server auth leaf` writes it)",
                 server_conf.display()
             );
         }
@@ -569,7 +569,7 @@ impl Accounts {
         }
         let store = existing(
             &crate::auth::leaf_store_creds(&creds),
-            "store account credentials (`ants auth leaf` writes them)",
+            "store account credentials (`ants-server auth leaf` writes them)",
         )?;
         let store_account = leaf_account(&store, scheme)?;
         if store_account == account || !trust.contains(&store_account) {
@@ -579,7 +579,7 @@ impl Accounts {
             return Ok(Self { creds, account, store: (store, store_account), server_conf, system: None });
         }
         let system_path = leaf.system_creds.map_or_else(|| crate::auth::leaf_system_creds(&creds), Path::to_path_buf);
-        let system = existing(&system_path, "system account credentials (`ants auth leaf` writes them)")?;
+        let system = existing(&system_path, "system account credentials (`ants-server auth leaf` writes them)")?;
         let system_account = leaf_account(&system, scheme)?;
         if !trust
             .lines()
@@ -718,7 +718,7 @@ fn check_proxy(proxy: &str) -> Result<()> {
     Ok(())
 }
 
-/// The team account of leaf uplink credentials, after checking they are ones (from `ants auth leaf`) that `scheme`
+/// The team account of leaf uplink credentials, after checking they are ones (from `ants-server auth leaf`) that `scheme`
 /// can use.
 fn leaf_account(creds: &Path, scheme: Scheme) -> Result<String> {
     let text = fs::read_to_string(creds).with_context(|| format!("reading {}", creds.display()))?;
@@ -736,7 +736,7 @@ fn leaf_account(creds: &Path, scheme: Scheme) -> Result<String> {
     let needed = if matches!(scheme, Scheme::Ws | Scheme::Wss) { "LEAFNODE_WS" } else { "LEAFNODE" };
     let types = claims["nats"]["allowed_connection_types"].as_array();
     if !types.is_some_and(|types| types.iter().any(|t| t == needed)) {
-        bail!("{} are not leaf uplink credentials; issue them with `ants auth leaf`", creds.display());
+        bail!("{} are not leaf uplink credentials; issue them with `ants-server auth leaf`", creds.display());
     }
     claims["nats"]["issuer_account"]
         .as_str()

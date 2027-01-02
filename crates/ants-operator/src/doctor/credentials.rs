@@ -38,7 +38,7 @@ pub(super) fn check_cli_creds(setup: &Setup, now: u64, checks: &mut Vec<Check>) 
         }
         Err(e) => {
             let fix = format!(
-                "ants auth user HUMAN --human on the machine holding the account keys, then name the file in \
+                "ants-server auth user HUMAN --human on the machine holding the account keys, then name the file in \
                  `creds` of [cli] in {}",
                 setup.config.display()
             );
@@ -58,7 +58,7 @@ fn web_creds(check: &str, path: &Path, finding: &creds::Finding, config: &Path) 
         path.display()
     );
     let fix = format!(
-        "`ants login --server URL` here, or `ants auth user {} --human` on the machine holding the account keys, then \
+        "`ants login --server URL` here, or `ants-server auth user {} --human` on the machine holding the account keys, then \
          name the file in `creds` of [cli] in {}",
         finding.name,
         config.display()
@@ -182,7 +182,7 @@ pub(super) fn check_revocations(team: &Path, now: u64) -> Vec<Check> {
     };
     let fix = || {
         vec![
-            "expired revocations leave with the next `ants auth revoke` or `ants auth push`; for the rest, issue the \
+            "expired revocations leave with the next `ants-server auth revoke` or `ants-server auth push`; for the rest, issue the \
              live credentials that never expire again and rotate to a new colony account"
                 .to_owned(),
         ]
@@ -208,7 +208,7 @@ pub(super) fn check_revocations(team: &Path, now: u64) -> Vec<Check> {
         .collect()
 }
 
-/// Whether a backup of `ants auth backup` holds the account keys of `team` and every key issued and revoked since
+/// Whether a backup of `ants-server auth backup` holds the account keys of `team` and every key issued and revoked since
 /// ([`backup::state`]); none without account keys.
 pub(super) fn check_backup(team: &Path) -> Option<Check> {
     if !auth::holds_colony(team) {
@@ -219,7 +219,7 @@ pub(super) fn check_backup(team: &Path) -> Option<Check> {
         Ok(default) if default == team => String::new(),
         _ => format!(" --dir {}", team.display()),
     };
-    let fix = vec![format!("ants auth backup FILE{dir}, then keep FILE off this machine")];
+    let fix = vec![format!("ants-server auth backup FILE{dir}, then keep FILE off this machine")];
     let last = |record: &backup::Record| format!("{} ({})", creds::time(record.at), record.file.display());
     Some(match backup::state(team) {
         Err(e) => Check::warn(check, format!("{e:#}"), fix),

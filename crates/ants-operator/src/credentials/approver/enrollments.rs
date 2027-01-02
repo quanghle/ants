@@ -43,7 +43,7 @@ impl HostApproved {
         match self {
             Self::Granted(machine) => format!("host credentials of {machine} granted"),
             Self::Refused(machine, why) => format!(
-                "host credentials of {machine} not granted: {why}; issue them with `ants auth host {machine}` if \
+                "host credentials of {machine} not granted: {why}; issue them with `ants-server auth host {machine}` if \
                  the machine needs them"
             ),
         }
@@ -114,7 +114,7 @@ impl Approver {
                         tracing::warn!("{e}");
                         continue;
                     }
-                    // `ants signer` answers those carrying an admin's order, with no human asked.
+                    // `ants-server signer` answers those carrying an admin's order, with no human asked.
                     if request.order.is_some() {
                         continue;
                     }
@@ -166,7 +166,7 @@ impl Approver {
     /// Sign the credentials `ant` asks for, with the account key in `dir`, for the hub's JetStream domain if it
     /// has one, and send them. `public_key` picks the request when several machines ask for the ant. A request
     /// through a leaf node also gets the leaf's uplink credentials renewed to carry the ant, the ant kept among the
-    /// leaf's members in `dir`, for later `ants auth leaf` runs, and admitted into the hub's stream from the leaf's
+    /// leaf's members in `dir`, for later `ants-server auth leaf` runs, and admitted into the hub's stream from the leaf's
     /// outbox, if the hub sources it; uplink credentials the hub would refuse fail the approval before anything is
     /// signed or recorded. Host credentials the request asks for too are granted when they pass the checks of
     /// [`Approver::approve_with`].
@@ -260,7 +260,7 @@ impl Approver {
         }
         if let Some(other) = live.iter().find(|i| i.name == name && i.kind == Kind::Host && i.key != key) {
             bail!(
-                "the bus holds live host credentials of {machine} (key {}); revoke them first with `ants auth \
+                "the bus holds live host credentials of {machine} (key {}); revoke them first with `ants-server auth \
                  revoke --key {}` if the machine lost them",
                 other.key,
                 other.key
@@ -270,7 +270,7 @@ impl Approver {
     }
 
     /// Sign the credentials webhook `webhook` asks for (`ants webhook add --enroll`), with the rights
-    /// `ants auth user --webhook` gives for `destinations`, and send them, as [`Approver::approve`] does. Returns the
+    /// `ants-server auth user --webhook` gives for `destinations`, and send them, as [`Approver::approve`] does. Returns the
     /// public key approved.
     pub async fn approve_webhook(
         &self,
@@ -334,7 +334,7 @@ impl Approver {
         let heard = self.pending(Some(ant)).await?;
         if heard.is_empty() {
             bail!(
-                "no enrollment request for {ant} heard in {}s; run `ants add {ant} --enroll ...` on its \
+                "no enrollment request for {ant} heard in {}s; run `ants-node add {ant} --enroll ...` on its \
                  machine and leave it waiting",
                 self.listen.as_secs()
             );

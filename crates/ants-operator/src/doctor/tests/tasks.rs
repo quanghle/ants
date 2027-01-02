@@ -248,7 +248,7 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     let none = named(&checks, "ant dev-a task changes")[0];
     assert_eq!(none.status, Status::Warn, "{none}");
     assert!(none.detail.starts_with("nothing answers the ant's task changes"), "{none}");
-    assert_eq!(none.fix, ["ants-server serve with [server] colony, nats and creds (issue ants auth server)"]);
+    assert_eq!(none.fix, ["ants-server serve with [server] colony, nats and creds (issue ants-server auth server)"]);
 
     // Credentials that may not ask the keeper as the ant are told apart, renewing them the fix.
     let mut lacking = loaded.ants[0].clone();

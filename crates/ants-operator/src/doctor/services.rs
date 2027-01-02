@@ -122,18 +122,18 @@ fn check_managed(setup: &Setup, services: &mut Services, check: &str, conf: &Pat
     let shown = conf.display();
     let table = format!("[nats_server] of {config}");
     if !conf.exists() {
-        let fix = format!("write {shown} (`ants leaf config`), or correct config in {table}");
+        let fix = format!("write {shown} (`ants-node leaf config`), or correct config in {table}");
         return Check::fail(check, format!("no {shown}, the configuration {table} names"), vec![fix]);
     }
     if let State::Running | State::Stopped(_) = services.state(Service::Nats, conf) {
         let mut fix: Vec<String> = services.removal(Service::Nats).into_iter().collect();
         fix.push(format!("or remove {table}"));
         let detail =
-            format!("two owners of {shown}: an ants-nats service runs it, and `ants daemon` too, from {table}");
+            format!("two owners of {shown}: an ants-nats service runs it, and `ants-node daemon` too, from {table}");
         return Check::fail(check, detail, fix);
     }
     let install = format!("scripts/install-units.sh --managed-nats --config {config}");
-    let managed = format!("{shown} is run by `ants daemon` ({table})");
+    let managed = format!("{shown} is run by `ants-node daemon` ({table})");
     match services.state(Service::Daemon, &setup.config) {
         State::Running => Check::ok(check, format!("{managed}, whose service runs")),
         State::Stopped(start) => Check::fail(check, format!("{managed}, whose service is not running"), vec![start]),
@@ -156,11 +156,11 @@ pub(super) fn start_server(setup: &Setup, conf: &Path, managed: Option<&Path>) -
         return match Services::active().state(Service::Daemon, &setup.config) {
             State::Stopped(start) => start,
             State::Running => format!(
-                "the log of `ants daemon` tells why the nats-server of [nats_server] in {config} is down \
+                "the log of `ants-node daemon` tells why the nats-server of [nats_server] in {config} is down \
                  (~/Library/Logs/ants/daemon.log on macOS, journalctl --user -u ants-daemon on Linux)"
             ),
             _ => format!(
-                "ants daemon --config {config} starts it ([nats_server]), or scripts/install-units.sh --managed-nats \
+                "ants-node daemon --config {config} starts it ([nats_server]), or scripts/install-units.sh --managed-nats \
                  to run the daemon as a service"
             ),
         };
@@ -178,7 +178,7 @@ pub(super) async fn check_webhooks(path: &Path) -> Vec<Check> {
         return Vec::new();
     }
     let shown = path.display();
-    let refused = || format!("correct {shown}; `ants webhook serve --config {shown}` refuses it as it is");
+    let refused = || format!("correct {shown}; `ants-server webhook serve --config {shown}` refuses it as it is");
     let outline = match webhook::outline(path) {
         Ok(outline) => outline,
         Err(e) => return vec![Check::fail("webhooks", format!("{e:#}"), vec![refused()])],
@@ -203,7 +203,8 @@ pub(super) async fn check_webhooks(path: &Path) -> Vec<Check> {
         checks.push(Check::ok("webhook secrets", format!("{files} secret files of {shown}, each with mode 0600")));
     }
     for (what, var) in &unset {
-        let detail = format!("{what}: {var} is not set here; only the environment of `ants webhook serve` may hold it");
+        let detail =
+            format!("{what}: {var} is not set here; only the environment of `ants-server webhook serve` may hold it");
         checks.push(Check::warn("webhook secrets", detail, vec![format!("export {var}, or name a secret_file")]));
     }
     if checks.iter().any(|c| c.status != Status::Ok) {
@@ -218,7 +219,7 @@ pub(super) async fn check_webhooks(path: &Path) -> Vec<Check> {
                     _ => Check::ok(
                         "webhooks",
                         format!(
-                            "{shown} lists {hooks} webhooks and notifies {}; `ants webhook notify-test HUMAN` tries \
+                            "{shown} lists {hooks} webhooks and notifies {}; `ants-server webhook notify-test HUMAN` tries \
                              each sink",
                             humans.join(", ")
                         ),
@@ -312,14 +313,16 @@ async fn check_public_url(public_url: &str) -> Check {
     let check = "public_url";
     let url = format!("{}{}", public_url.trim_end_matches('/'), notify::APPROVAL_PATH);
     let fix = || {
-        vec![format!("route {public_url} to `ants webhook serve` (its listen address and path), or correct public_url")]
+        vec![format!(
+            "route {public_url} to `ants-server webhook serve` (its listen address and path), or correct public_url"
+        )]
     };
     match notify::probe_links(public_url, NETWORK_TIMEOUT).await {
         Ok((StatusCode::BAD_REQUEST, page)) if page.contains("The link is incomplete.") => {
-            Check::ok(check, format!("{url} answers as `ants webhook serve` does"))
+            Check::ok(check, format!("{url} answers as `ants-server webhook serve` does"))
         }
         Ok((status, _)) => {
-            Check::warn(check, format!("{url} answered {status}, not as `ants webhook serve` does"), fix())
+            Check::warn(check, format!("{url} answered {status}, not as `ants-server webhook serve` does"), fix())
         }
         Err(e) => Check::warn(check, format!("{url}: {e:#}; approval links from notices may not open"), fix()),
     }

@@ -62,7 +62,7 @@ pub(crate) async fn run(conn: &Connection<'_>, command: WebhookCommand) -> Resul
     }
 }
 
-/// `ants webhook serve`.
+/// `ants-server webhook serve`.
 async fn serve(
     conn: &Connection<'_>,
     config: Option<PathBuf>,
@@ -122,7 +122,7 @@ async fn serve(
     }
 }
 
-/// `ants webhook notify-test`.
+/// `ants-server webhook notify-test`.
 async fn notify_test(human: UserId, config: Option<PathBuf>) -> Result<()> {
     let path = match config {
         Some(path) => path,

@@ -1,9 +1,9 @@
 //! Asking for enrollment over NATS: a new ant's machine asks for its credentials with enrollment credentials from
-//! `ants auth enroll` ([`request`]), and `ants enroll` on the machine holding the account key lists, approves or
+//! `ants-server auth enroll` ([`request`]), and `ants-server enroll` on the machine holding the account key lists, approves or
 //! rejects what it hears ([`Approver`]).
 //!
 //! Requests are core NATS messages and stored nowhere: the asking machine repeats its request every
-//! [`ants_proto::ENROLL_REPEAT`] until an answer comes or its enrollment credentials expire, and `ants enroll`
+//! [`ants_proto::ENROLL_REPEAT`] until an answer comes or its enrollment credentials expire, and `ants-server enroll`
 //! listens for [`LISTEN`](crate::credentials::approver::LISTEN), long enough to hear every machine still asking.
 //!
 //! A machine behind a leaf node asks through the leaf's uplink, which carries enrollment requests and their answers
@@ -134,7 +134,7 @@ pub async fn request(
                 return Err(expired());
             }
             bail!(
-                "the NATS server refused the enrollment credentials {} ({refusal}); issue new ones with `ants auth \
+                "the NATS server refused the enrollment credentials {} ({refusal}); issue new ones with `ants-server auth \
                  enroll`",
                 creds.display()
             )
@@ -149,11 +149,18 @@ fn check_enrollment(jwt: &str, creds: &Path, ant: &UserId) -> Result<(auth::Clai
     let enrollment = auth::verified(jwt).with_context(|| format!("enrollment credentials {}", creds.display()))?;
     let name = ants_proto::enrollment_user(ant);
     if enrollment.name != name {
-        bail!("{} are the credentials of {}, not {name} (`ants auth enroll {ant}`)", creds.display(), enrollment.name);
+        bail!(
+            "{} are the credentials of {}, not {name} (`ants-server auth enroll {ant}`)",
+            creds.display(),
+            enrollment.name
+        );
     }
     let Some(exp) = enrollment.exp else { return Ok((enrollment, None)) };
     let left = exp.checked_sub(auth::now()?).filter(|left| *left > 0).with_context(|| {
-        format!("the enrollment credentials {} have expired; issue new ones with `ants auth enroll`", creds.display())
+        format!(
+            "the enrollment credentials {} have expired; issue new ones with `ants-server auth enroll`",
+            creds.display()
+        )
     })?;
     Ok((enrollment, Some(Duration::from_secs(left))))
 }

@@ -516,7 +516,7 @@ mod tests {
                      {at} (in 2m)."
                 ),
                 "dev-h: harness copilot failing to start for 5m (copilot: not found); messages to dev-h wait, \
-                 spending no attempts. Run `ants harness check --harness copilot` on m1."
+                 spending no attempts. Run `ants-node harness check --harness copilot` on m1."
                     .to_owned(),
             ]
         );

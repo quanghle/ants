@@ -1,4 +1,4 @@
-//! What `ants auth issued`, `ants auth devices`, `ants auth admin list` and `ants auth revoked` print of the registry
+//! What `ants-server auth issued`, `ants-server auth devices`, `ants-server auth admin list` and `ants-server auth revoked` print of the registry
 //! of issued keys and the revocations.
 
 use std::fs;
@@ -13,7 +13,7 @@ use super::issued::{Issued, Kind, latest_lines};
 use super::revoke::revoked;
 use crate::auth;
 
-/// One key of the registry, as `ants auth issued` lists it.
+/// One key of the registry, as `ants-server auth issued` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Listed {
     /// Its latest line in [`ISSUED`](super::issued::ISSUED).
@@ -61,33 +61,33 @@ pub fn listing(dir: &Path, now: u64) -> Result<Vec<Listed>> {
 }
 
 /// The command renewing `issued` when no `.creds` file tells more: placeholders stand for a webhook's destinations
-/// and the hub's JetStream domain; `ants auth leaf` takes a leaf node's members from the registry.
+/// and the hub's JetStream domain; `ants-server auth leaf` takes a leaf node's members from the registry.
 fn renew_without_file(issued: &Issued) -> Vec<String> {
     let name = &issued.name;
     let domain = "[--js-domain DOMAIN]";
     vec![match issued.kind {
         Kind::Ant if let Some(builtin) = ants_proto::BuiltinAnt::from_id(name) => {
-            format!("ants auth builtin {} {domain}", builtin.name())
+            format!("ants-server auth builtin {} {domain}", builtin.name())
         }
-        Kind::Ant => format!("ants auth user {name} {domain}"),
-        Kind::Human if issued.admin => format!("ants auth user {name} --human --admin {domain}"),
-        Kind::Human if issued.web => format!("ants auth user {name} --human --web --public-key KEY {domain}"),
-        Kind::Human => format!("ants auth user {name} --human {domain}"),
-        Kind::Webhook => format!("ants auth user {name} --webhook --to ANT... --channel CHANNEL... {domain}"),
+        Kind::Ant => format!("ants-server auth user {name} {domain}"),
+        Kind::Human if issued.admin => format!("ants-server auth user {name} --human --admin {domain}"),
+        Kind::Human if issued.web => format!("ants-server auth user {name} --human --web --public-key KEY {domain}"),
+        Kind::Human => format!("ants-server auth user {name} --human {domain}"),
+        Kind::Webhook => format!("ants-server auth user {name} --webhook --to ANT... --channel CHANNEL... {domain}"),
         Kind::Leaf | Kind::LeafStore | Kind::LeafSystem => {
-            format!("ants auth leaf {} {domain}", name.trim_prefix("leaf-"))
+            format!("ants-server auth leaf {} {domain}", name.trim_prefix("leaf-"))
         }
-        Kind::ChannelManager => format!("ants auth channel-manager {domain}"),
-        Kind::Keeper => format!("ants auth keeper {domain}"),
-        Kind::Server => format!("ants auth server {domain}"),
-        Kind::Host => format!("ants auth host {} {domain}", name.trim_prefix("host-")),
-        Kind::Observer => format!("ants auth user {name} --observer {domain}"),
-        Kind::Forge => format!("ants auth user {name} --forge {domain}"),
-        Kind::Enrollment => format!("ants auth enroll {}", name.trim_prefix("enroll-")),
-        Kind::Bootstrap => "ants auth bootstrap".to_owned(),
+        Kind::ChannelManager => format!("ants-server auth channel-manager {domain}"),
+        Kind::Keeper => format!("ants-server auth keeper {domain}"),
+        Kind::Server => format!("ants-server auth server {domain}"),
+        Kind::Host => format!("ants-server auth host {} {domain}", name.trim_prefix("host-")),
+        Kind::Observer => format!("ants-server auth user {name} --observer {domain}"),
+        Kind::Forge => format!("ants-server auth user {name} --forge {domain}"),
+        Kind::Enrollment => format!("ants-server auth enroll {}", name.trim_prefix("enroll-")),
+        Kind::Bootstrap => "ants-server auth bootstrap".to_owned(),
         Kind::Assistant => {
             let of = issued.assistant_of.as_ref().map_or_else(|| "HUMAN".to_owned(), ToString::to_string);
-            format!("ants auth user {name} --assistant-of {of} {domain}")
+            format!("ants-server auth user {name} --assistant-of {of} {domain}")
         }
     }]
 }
@@ -284,8 +284,8 @@ mod tests {
             summary,
             [
                 ("dev-a", true, true, false, vec![]),
-                ("dev-a", false, true, false, vec!["ants auth user dev-a".to_owned()]),
-                ("dev-b", false, false, true, vec!["ants auth user dev-b [--js-domain DOMAIN]".to_owned()]),
+                ("dev-a", false, true, false, vec!["ants-server auth user dev-a".to_owned()]),
+                ("dev-b", false, false, true, vec!["ants-server auth user dev-b [--js-domain DOMAIN]".to_owned()]),
                 ("dev-c", false, false, false, vec![]),
                 ("enroll-dev-d", false, false, true, vec![]),
             ]

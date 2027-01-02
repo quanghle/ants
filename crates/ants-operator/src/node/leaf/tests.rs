@@ -89,7 +89,7 @@ fn rejects_what_would_not_make_a_working_local_leaf() {
     assert!(text.contains(&js), "{text}");
     let conf = dir.join("leaf.conf");
     write(&leaf(&wss, &creds, &server_conf), &conf).unwrap();
-    assert_eq!(read_uplink(&conf).unwrap(), (M1.clone(), normalize(&creds).unwrap()), "as `ants add` reads it");
+    assert_eq!(read_uplink(&conf).unwrap(), (M1.clone(), normalize(&creds).unwrap()), "as `ants-node add` reads it");
     let hub: JsDomain = "m1".parse().unwrap();
     let taken = Leaf { hub_domain: Some(&hub), ..leaf(&wss, &creds, &server_conf) };
     assert!(err(taken).contains("hub's JetStream domain"));
@@ -638,7 +638,7 @@ fn three_uplinks(name: &str) -> (PathBuf, PathBuf, [String; 3]) {
     (dir, conf, creds)
 }
 
-/// `ants auth leaf` reissues the credentials of all three uplinks in place: each remote using one of them is respelled,
+/// `ants-server auth leaf` reissues the credentials of all three uplinks in place: each remote using one of them is respelled,
 /// so a reload connects it again, and the others are left as they are.
 #[test]
 fn reissued_uplink_credentials_respell_every_remote_using_them() {
@@ -678,7 +678,7 @@ fn reissued_uplink_credentials_respell_every_remote_using_them() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// `ants leaf config` run again over an unchanged configuration, as after `ants auth leaf` reissued the uplinks'
+/// `ants leaf config` run again over an unchanged configuration, as after `ants-server auth leaf` reissued the uplinks'
 /// credentials in place: a reload alone would keep the uplinks on their old users, so every kept remote is respelled.
 #[test]
 fn taking_an_unchanged_configuration_connects_its_uplinks_again() {

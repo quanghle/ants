@@ -143,13 +143,13 @@ async fn a_bridge_must_answer_and_take_the_token_of_its_file() {
     let unopened =
         format!("{url} answers but opens no connection to the hub's leafnode port: 502 Bad Gateway upstream");
     assert!(pipe.status == Status::Fail && pipe.detail.starts_with(&unopened), "{pipe}");
-    let hub = "on the hub, start nats-server, whose leafnodes listen where `ants bridge serve --upstream` points \
+    let hub = "on the hub, start nats-server, whose leafnodes listen where `ants-server bridge serve --upstream` points \
                (127.0.0.1:7422 by default); `ants doctor` there checks the bridge serve pipe";
     assert_eq!(pipe.fix, [hub]);
     let pipe = one(&checks, "bridge serve pipe");
     assert_eq!(pipe.status, Status::Fail, "{pipe}");
     let start = format!(
-        "start the hub's nats-server, whose leafnodes listen on 127.0.0.1:7422, or give `ants bridge serve` the \
+        "start the hub's nats-server, whose leafnodes listen on 127.0.0.1:7422, or give `ants-server bridge serve` the \
          --upstream of its leafnode port, then {restart}"
     );
     assert_eq!(pipe.fix, [start]);
@@ -191,7 +191,7 @@ async fn a_bridge_must_carry_the_leaf_node_s_uplink_to_the_hub_s_leafnode_port()
     let upstream = format!("127.0.0.1:{leaf_port}");
     tokio::spawn(bridge::Server::new(upstream.clone(), Some("s3cret".to_owned())).run(serve));
     let url = format!("http://127.0.0.1:{serve_port}/bridge");
-    // `ants bridge connect` as the unit runs it, and one started before the token it holds was replaced.
+    // `ants-server bridge connect` as the unit runs it, and one started before the token it holds was replaced.
     let (connect, connect_port) = local().await;
     tokio::spawn(bridge::Remote::new(&url, Some("s3cret"), &[], None).unwrap().run(connect));
     let (stale, stale_port) = local().await;
@@ -228,7 +228,7 @@ async fn a_bridge_must_carry_the_leaf_node_s_uplink_to_the_hub_s_leafnode_port()
     bridge_flags(&home, false, &["--listen", &format!("127.0.0.1:{stale_port}")]);
     let pipe = one(&transports(&home).await, "bridge pipe").clone();
     let detail = format!(
-        "127.0.0.1:{stale_port} carries nothing, though {url} carries the hub's INFO: the running `ants bridge \
+        "127.0.0.1:{stale_port} carries nothing, though {url} carries the hub's INFO: the running `ants-server bridge \
          connect` took another token, URL or proxy at its start"
     );
     assert_eq!((pipe.status, pipe.detail, pipe.fix), (Status::Fail, detail, vec![restart.clone()]));
@@ -239,7 +239,7 @@ async fn a_bridge_must_carry_the_leaf_node_s_uplink_to_the_hub_s_leafnode_port()
     assert!(pipe.status == Status::Fail && pipe.detail.starts_with(&nothing), "{pipe}");
     assert_eq!(pipe.fix, [restart]);
 
-    // `ants bridge serve` whose upstream is the hub's client port.
+    // `ants-server bridge serve` whose upstream is the hub's client port.
     let (wrong, wrong_port) = local().await;
     let client = hub.url.trim_start_matches("nats://").to_owned();
     tokio::spawn(bridge::Server::new(client.clone(), Some("s3cret".to_owned())).run(wrong));
@@ -315,7 +315,7 @@ async fn the_webhook_config_needs_private_secrets_and_a_public_url_reaching_it()
     assert!(one(&checks, "webhooks").detail.contains("notifies alice"), "{checks:#?}");
     assert_eq!(
         one(&checks, "public_url").detail,
-        format!("http://{addr}/hooks/_approval answers as `ants webhook serve` does")
+        format!("http://{addr}/hooks/_approval answers as `ants-server webhook serve` does")
     );
 
     config(&format!("http://{addr}/elsewhere"));

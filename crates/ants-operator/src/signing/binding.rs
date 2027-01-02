@@ -1,5 +1,5 @@
 //! Bindings of human names to GitHub users: a name registered with a GitHub sign-in (`ants login`, answered by
-//! `ants signer`) or bound by `ants auth user NAME --human --github LOGIN` belongs to that GitHub user's numeric id for
+//! `ants signer`) or bound by `ants-server auth user NAME --human --github LOGIN` belongs to that GitHub user's numeric id for
 //! good. The registry ([`issued::ISSUED`]) holds them, on the record of each device signed for the name, so they are
 //! kept and backed up with it.
 
@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 
 use crate::credentials::issued::{self, Issued, Kind};
 
-/// Who binds: `ants signer` registering a device, or the operator with `ants auth user --github`, who may also bind a
+/// Who binds: `ants signer` registering a device, or the operator with `ants-server auth user --github`, who may also bind a
 /// name already holding a human's keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binder {
@@ -39,7 +39,7 @@ pub fn check(issued: &[Issued], name: &UserId, github: &GithubAccount, binder: B
     }
     if !mine.is_empty() && binder == Binder::Signer {
         bail!(
-            "{name} holds credentials bound to no GitHub user: a human binds it with `ants auth user {name} --human \
+            "{name} holds credentials bound to no GitHub user: a human binds it with `ants-server auth user {name} --human \
              --github LOGIN`"
         );
     }

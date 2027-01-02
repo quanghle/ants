@@ -63,7 +63,7 @@ async fn revoke(moving: &Moving<'_>, record: &MoveRecord, creds: &Path, report: 
         EnrollReply::Retired { push_error, .. } => {
             report.notes.extend(push_error.map(|e| {
                 format!(
-                    "the revocation of {key} is not on the hub yet ({e}): run `ants auth push` where the account key is"
+                    "the revocation of {key} is not on the hub yet ({e}): run `ants-server auth push` where the account key is"
                 )
             }));
             report.notes.extend(Some(uplink.or_else(Left::settled)?).filter(|said| !said.is_empty()));

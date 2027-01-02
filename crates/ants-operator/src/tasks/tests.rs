@@ -403,7 +403,7 @@ fn every_refusal_and_a_silent_keeper_say_what_to_do() {
         TaskRefusal::Expired,
         TaskRefusal::Invalid { why: "no ant dev-z on the bus".to_owned() },
     ];
-    let fixes = ["`ants ", "ask again", "try again", "leave out", "a human, or the lead"];
+    let fixes = ["`ants ", "`ants-server ", "ask again", "try again", "leave out", "a human, or the lead"];
     for refused in &refusals {
         let said = refusal(refused);
         assert!(fixes.iter().any(|c| said.contains(c)), "{refused:?} says what to do: {said}");
@@ -412,7 +412,7 @@ fn every_refusal_and_a_silent_keeper_say_what_to_do() {
     let refused = |answer| outcome(answer).unwrap_err().to_string();
     assert!(refused(None).contains("`ants doctor`"));
     assert!(refused(Some(TaskOutcome::Changed { task: task.clone() })).contains("`ants task show sq-a`"));
-    assert!(refused(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })).contains("`ants init`"));
+    assert!(refused(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })).contains("`ants-server init`"));
     assert_eq!(outcome(Some(TaskOutcome::Applied { task: task.clone(), last: 4 })).unwrap(), (task, 4));
 }
 

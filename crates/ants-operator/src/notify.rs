@@ -230,7 +230,7 @@ pub async fn run(
         match js.get_stream(STREAM).await {
             Ok(stream) => break stream,
             Err(e) => {
-                tracing::warn!(human = %name, error = %e, retry_in = ?delay, "no stream {STREAM} yet: `ants init` creates it");
+                tracing::warn!(human = %name, error = %e, retry_in = ?delay, "no stream {STREAM} yet: `ants-server init` creates it");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(30));
             }

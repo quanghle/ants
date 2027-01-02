@@ -29,7 +29,7 @@ const CONFLICTS: usize = 10;
 pub async fn ensure_bucket(js: &jetstream::Context) -> Result<kv::Store> {
     Box::pin(ants_daemon::hub::ensure_bucket(js, ants_daemon::hub::Object::Notify))
         .await
-        .context("opening the notify bucket (with credentials, `ants init` as a human creates it)")
+        .context("opening the notify bucket (with credentials, `ants-server init` as a human creates it)")
 }
 
 /// The holds of `human` and their revision, 0 when there are none.

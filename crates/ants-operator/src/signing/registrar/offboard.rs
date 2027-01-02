@@ -22,7 +22,7 @@ use crate::signing::signer::AbortOnDrop;
 
 impl Registrar<'_> {
     /// Revoke every key of `name`, bound to the GitHub user `account`, which left the registration policy for the
-    /// reason `why`, as `ants auth revoke` does: record it in [`OFFBOARDED`], push the account, and record the revoked
+    /// reason `why`, as `ants-server auth revoke` does: record it in [`OFFBOARDED`], push the account, and record the revoked
     /// devices in the hub's directory ([`crate::people::devices::record_revocations`]). A human's dedicated assistant is revoked with
     /// it, and the human taken out of the humans bucket ([`humans::forget`]). Returns what happened, in words.
     pub(super) async fn offboard(&self, name: &str, account: &GithubAccount, why: &str, by: Offboarder) -> String {
@@ -30,7 +30,7 @@ impl Registrar<'_> {
             .is_ok_and(|issued| issued.iter().any(|i| i.name == name && i.kind == issued::Kind::Human));
         let revoked = match revoke::revoke(self.dir, Some(name), &[]) {
             Ok(revoked) => revoked,
-            Err(e) => return format!("revoking the keys of {name} failed ({e:#}): `ants auth revoke {name}`"),
+            Err(e) => return format!("revoking the keys of {name} failed ({e:#}): `ants-server auth revoke {name}`"),
         };
         let assistants = match human.then(|| revoke::revoke_assistants(self.dir, name)) {
             Some(Ok(assistants)) => assistants,
@@ -52,7 +52,7 @@ impl Registrar<'_> {
         }
         let pushed = match push::push_revocations(self.url, self.js_domain, self.dir).await {
             Ok(()) => String::new(),
-            Err(e) => format!(", but recording or enforcing the revocations failed ({e:#}): `ants auth push`"),
+            Err(e) => format!(", but recording or enforcing the revocations failed ({e:#}): `ants-server auth push`"),
         };
         let mut said = vec![format!("{n} keys of {name} revoked{pushed}")];
         if !assistant_names.is_empty() {
@@ -66,7 +66,7 @@ impl Registrar<'_> {
             said.push(match forgotten {
                 Ok(()) => crate::cmd::auth::forgotten_note(name),
                 Err(e) => format!(
-                    "taking {name} out of {} failed ({e:#}): `ants auth revoke {name}`",
+                    "taking {name} out of {} failed ({e:#}): `ants-server auth revoke {name}`",
                     ants_proto::HUMANS_BUCKET
                 ),
             });

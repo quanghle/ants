@@ -365,16 +365,16 @@ impl Page {
                             format!(" (host {})", recorded.hostname)
                         };
                         let ago = crate::text::short(crate::text::since(recorded.updated_at, now));
-                        format!("machine {}{host}, as `ants signer` there recorded {ago} ago", recorded.machine)
+                        format!("machine {}{host}, as `ants-server signer` there recorded {ago} ago", recorded.machine)
                     }
-                    None => "the machine holding it, where `ants auth init` ran (`ants signer` running there records \
+                    None => "the machine holding it, where `ants-server auth init` ran (`ants-server signer` running there records \
                              its name)"
                         .to_owned(),
                 };
                 about.push(Line::raw(format!(
                     "The bus's account key is not on this machine ({why}), and only it hears and answers the \
-                     requests: approve them on {there}, with `ants enroll list` and `ants enroll approve ANT`, or \
-                     `ants enroll renewals` and `ants enroll renew NAME`, or `ants enroll renew --auto` running there."
+                     requests: approve them on {there}, with `ants-server enroll list` and `ants-server enroll approve ANT`, or \
+                     `ants-server enroll renewals` and `ants-server enroll renew NAME`, or `ants-server enroll renew --auto` running there."
                 )));
             }
             Some(Holder::Here(dir)) => {
@@ -539,7 +539,10 @@ mod tests {
             shown.contains("The bus's account key is not on this machine (not in /home/a/.config/ants/auth)"),
             "{shown}"
         );
-        assert!(shown.contains("`ants enroll approve ANT`") && shown.contains("where `ants auth init` ran"), "{shown}");
+        assert!(
+            shown.contains("`ants-server enroll approve ANT`") && shown.contains("where `ants-server auth init` ran"),
+            "{shown}"
+        );
         assert_eq!(m.key(Key::Char('a'), at(1)), None);
         assert!(!screen(&m, 140, 30, at(1)).contains("y to"), "nothing to answer");
         assert_eq!(m.data.credentials.line(), None, "home says nothing of an unknown machine");
@@ -553,7 +556,9 @@ mod tests {
         m.credentials_event(Event::Registered(Some(recorded)), at(1));
         let shown = screen(&m, 140, 30, at(1) + chrono::Duration::minutes(3));
         assert!(
-            shown.contains("approve them on machine keybox (host keybox.lan), as `ants signer` there recorded 3m ago"),
+            shown.contains(
+                "approve them on machine keybox (host keybox.lan), as `ants-server signer` there recorded 3m ago"
+            ),
             "{shown}"
         );
         assert!(!shown.contains("auth init"), "{shown}");

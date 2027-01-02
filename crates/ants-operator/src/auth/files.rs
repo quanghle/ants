@@ -62,8 +62,8 @@ pub fn seed(key: &KeyPair) -> Result<String> {
 }
 
 pub(super) fn load(path: &Path) -> Result<KeyPair> {
-    let seed =
-        fs::read_to_string(path).with_context(|| format!("reading {} (run `ants auth init`)", path.display()))?;
+    let seed = fs::read_to_string(path)
+        .with_context(|| format!("reading {} (run `ants-server auth init`)", path.display()))?;
     KeyPair::from_seed(seed.trim()).map_err(|e| anyhow!("{}: {e}", path.display()))
 }
 

@@ -398,7 +398,7 @@ async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_an
     let quiet = timeout(Duration::from_millis(300), heard.next()).await;
     assert!(quiet.is_err(), "a reaction is no message: {quiet:?}");
 
-    // `ants keeper`'s credentials answer an ant's requests, for the messages it reads only.
+    // `ants-server keeper`'s credentials answer an ant's requests, for the messages it reads only.
     let as_keeper =
         crate::test_support::Keeper::connect(&server.url, &server.dir().join("auth"), None, WAIT).await.unwrap();
     let serving = tokio::spawn(reactions::serve(

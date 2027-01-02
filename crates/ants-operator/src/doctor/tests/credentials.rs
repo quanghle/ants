@@ -12,7 +12,7 @@ fn the_backup_check_warns_until_a_backup_holds_every_key_issued() {
     auth::init(&team).unwrap();
     let check = check_backup(&team).unwrap();
     assert_eq!(check.status, Status::Warn, "{check}");
-    assert!(check.detail.contains("no backup") && check.fix[0].contains("ants auth backup FILE"), "{check}");
+    assert!(check.detail.contains("no backup") && check.fix[0].contains("ants-server auth backup FILE"), "{check}");
     backup::backup(&team, &root.join("team.age"), "passphrase", 10).unwrap();
     assert_eq!(check_backup(&team).unwrap().status, Status::Ok);
     let key = nkeys::KeyPair::new_user().public_key();
@@ -36,7 +36,7 @@ fn the_keeper_key_isolation_warns_while_the_keeper_s_user_reads_the_account_keys
     auth::init(&team).unwrap();
     let skipped = check_keeper_isolation(&team, false).unwrap();
     assert_eq!((skipped.check.as_str(), skipped.status), ("keeper key isolation", Status::Skip), "{skipped}");
-    // The keeper's credentials beside the keys this user reads warn without a service, as `ants keeper` run by hand
+    // The keeper's credentials beside the keys this user reads warn without a service, as `ants-server keeper` run by hand
     // or after `ants setup --no-services` would read them as this user.
     std::fs::write(team.join("keeper.creds"), "").unwrap();
     let beside = check_keeper_isolation(&team, false).unwrap();
@@ -111,17 +111,17 @@ fn the_host_check_wants_host_credentials_of_the_machine_once_ants_have_credentia
     assert_eq!(check(&host, &ant).status, Status::Skip, "no credentials anywhere: the host connects as no one");
     ant.creds = Some(dir.join("dev-a.creds"));
     let off = check(&host, &ant);
-    assert!(off.status == Status::Warn && off.to_string().contains("ants auth host box "), "{off}");
+    assert!(off.status == Status::Warn && off.to_string().contains("ants-server auth host box "), "{off}");
     host.top_machine = Some("dev-vm1".to_owned());
     let named = check(&host, &ant);
-    assert!(named.to_string().contains("ants auth host dev-vm1 "), "the top-level machine names it: {named}");
+    assert!(named.to_string().contains("ants-server auth host dev-vm1 "), "the top-level machine names it: {named}");
     let path = dir.join("host-m1.creds");
     auth::issue_host(&team, &"m1".parse().unwrap(), None, &path).unwrap();
     host.creds = Some(path);
     assert_eq!(check(&host, &ant).status, Status::Ok, "{}", check(&host, &ant));
     host.machine = Some("m2".parse().unwrap());
     let other = check(&host, &ant);
-    assert!(other.status == Status::Fail && other.to_string().contains("ants auth host m2 "), "{other}");
+    assert!(other.status == Status::Fail && other.to_string().contains("ants-server auth host m2 "), "{other}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -136,7 +136,7 @@ fn the_key_check_finds_a_stored_seed_locked_missing_or_of_another_key() {
     let path = dir.join("dev-a.creds");
     let store = keystore::Memory::default();
     let check = |store: &keystore::Memory| {
-        let check = check_key("ant dev-a key", &path, vec!["ants add dev-a".to_owned()], store).unwrap();
+        let check = check_key("ant dev-a key", &path, vec!["ants-node add dev-a".to_owned()], store).unwrap();
         let shown = check.to_string();
         assert!(!shown.contains(&seed), "{shown}");
         (check.status, shown)
@@ -153,7 +153,7 @@ fn the_key_check_finds_a_stored_seed_locked_missing_or_of_another_key() {
     store.unlock();
     store.set(&key, &auth::seed(&nkeys::KeyPair::new_user()).unwrap()).unwrap();
     let (status, shown) = check(&store);
-    assert!(status == Status::Fail && shown.contains("another key") && shown.contains("ants add"), "{shown}");
+    assert!(status == Status::Fail && shown.contains("another key") && shown.contains("ants-node add"), "{shown}");
     store.delete(&key).unwrap();
     let (status, shown) = check(&store);
     assert!(status == Status::Fail && shown.contains("holds no seed") && shown.contains("backup"), "{shown}");
@@ -247,6 +247,9 @@ fn web_credentials_are_a_web_device_s_which_other_commands_refuse() {
             out.display()
         )
     );
-    assert!(web.fix[0].starts_with("`ants login --server URL` here, or `ants auth user alice --human`"), "{web}");
+    assert!(
+        web.fix[0].starts_with("`ants login --server URL` here, or `ants-server auth user alice --human`"),
+        "{web}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

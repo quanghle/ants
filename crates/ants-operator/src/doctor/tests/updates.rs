@@ -28,7 +28,7 @@ fn the_update_check_names_the_bus_s_version_and_where_the_machine_stands_to_it()
         (
             Status::Warn,
             "ants v0.5.0 is available (running v0.3.0; auto_update = \"install\"); the bus runs ants v0.4.0 (the version \
-             `ants signer` runs, on hub-box): this machine runs behind it; auto_update = \"install\" takes ants v0.4.0",
+             `ants-server signer` runs, on hub-box): this machine runs behind it; auto_update = \"install\" takes ants v0.4.0",
             vec!["ants-node update --version v0.4.0"],
         )
     );
@@ -37,7 +37,7 @@ fn the_update_check_names_the_bus_s_version_and_where_the_machine_stands_to_it()
         shown(&ahead),
         (
             Status::Warn,
-            "ants v0.5.0 is the latest release; the bus runs ants v0.4.0 (the version `ants signer` runs, on hub-box): \
+            "ants v0.5.0 is the latest release; the bus runs ants v0.4.0 (the version `ants-server signer` runs, on hub-box): \
              this machine runs ahead of it, and a release before 1.0 may change the wire",
             vec!["ants-server update --version v0.5.0 on hub-box, where `ants-server signer` runs"],
         )
@@ -56,7 +56,7 @@ fn the_update_check_names_the_bus_s_version_and_where_the_machine_stands_to_it()
         shown(&current),
         (
             Status::Ok,
-            "ants v0.4.0 is the latest release; the bus runs ants v0.4.0 (the version `ants signer` runs, on hub-box), \
+            "ants v0.4.0 is the latest release; the bus runs ants v0.4.0 (the version `ants-server signer` runs, on hub-box), \
              as this machine does",
             vec![],
         )
@@ -72,8 +72,8 @@ fn without_the_bus_s_version_a_newer_release_still_warns_and_install_takes_none(
         (
             Status::Warn,
             "ants v0.5.0 is available (running v0.4.0; auto_update = \"install\"); the version the bus runs is unknown: \
-             no `ants signer` recorded one in ants_machines; auto_update = \"install\" takes none while the version the \
-             bus runs is unknown: the daemon reads it with the host credentials from `ants auth host`, from the record the signer puts in `ants_machines`",
+             no `ants-server signer` recorded one in ants_machines; auto_update = \"install\" takes none while the version the \
+             bus runs is unknown: the daemon reads it with the host credentials from `ants-server auth host`, from the record the signer puts in `ants_machines`",
             vec!["ants-node update"],
         )
     );

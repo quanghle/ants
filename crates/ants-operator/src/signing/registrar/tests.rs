@@ -383,7 +383,7 @@ async fn the_signer_renews_a_registered_device_from_its_records_and_refuses_it_o
         let path = creds(&server, &alice, &alice.ask(&client, WAIT).await);
         let approver = Approver::connect(&server.url, &team, None, REPEAT).await.unwrap();
         let err = approver.renewal(&renewal_msg(&path)).unwrap_err().to_string();
-        assert!(err.contains("ants signer renews"), "`ants enroll renew` leaves it to the signer: {err}");
+        assert!(err.contains("ants-server signer renews"), "`ants-server enroll renew` leaves it to the signer: {err}");
         let bob = Device::new("bob");
         let bob_path = creds(&server, &bob, &bob.ask(&client, WAIT).await);
         let erin = Device::new("erin");
@@ -651,7 +651,7 @@ async fn a_page_registers_and_renews_its_device_with_the_requests_of_ants_client
         assert_eq!((&credentials.human, credentials.public_key.as_str()), (&alice, key.public_key().as_str()));
         assert_eq!((credentials.account.as_str(), &credentials.domain), (bootstrap.account(), &None));
         let device = credentials.device;
-        assert_eq!(credentials.revoke_command(), format!("ants auth revoke --key {}", key.public_key()));
+        assert_eq!(credentials.revoke_command(), format!("ants-server auth revoke --key {}", key.public_key()));
         let record = crate::credentials::issued::issued(&team).unwrap().pop().unwrap();
         assert_eq!((record.web, record.device, record.label.as_deref()), (true, Some(device), Some("browser")));
 

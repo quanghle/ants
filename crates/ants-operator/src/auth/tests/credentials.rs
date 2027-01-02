@@ -60,7 +60,7 @@ fn server_credentials_and_signer_reports_are_distinct_and_renewable() {
     let jwt = sign_server(&team, None, &key.public_key()).unwrap();
     let finding = Finding::from_jwt(&jwt).unwrap();
     assert_eq!(finding.kind, CredsKind::Server);
-    assert_eq!(finding.renew(), ["ants auth server"]);
+    assert_eq!(finding.renew(), ["ants-server auth server"]);
     assert!(
         verified_body(&jwt).unwrap().1["nats"]["tags"].as_array().unwrap().contains(&json!(ants_proto::SERVER_TAG))
     );
@@ -95,7 +95,7 @@ fn builtin_credentials_are_issued_as_ants_and_can_be_reissued_only_by_service_na
         let finding = ants_daemon::secrets::creds::check(&out).unwrap();
         assert_eq!(finding.name, builtin.id().as_str());
         assert_eq!(finding.kind, ants_daemon::secrets::creds::Kind::Ant);
-        assert_eq!(finding.renew(), [format!("ants auth builtin {} --js-domain hub", builtin.name())]);
+        assert_eq!(finding.renew(), [format!("ants-server auth builtin {} --js-domain hub", builtin.name())]);
     }
     for name in ["messenger", "sage"] {
         issue(&team, &p(name), Role::Ant, None, &dir.join(format!("{name}.creds"))).unwrap();
@@ -143,14 +143,14 @@ fn renewed_credentials_keep_what_they_are_for_a_new_key() {
     issue_with(&team, &p("audit"), Kind::Observer, observer, &out("audit")).unwrap();
     let audit = renewed("audit");
     assert_eq!((&audit.finding.kind, audit.finding.js_domain.as_ref()), (&creds::Kind::Observer, Some(&hub)));
-    assert_eq!(audit.finding.renew(), ["ants auth user audit --observer --js-domain hub"]);
+    assert_eq!(audit.finding.renew(), ["ants-server auth user audit --observer --js-domain hub"]);
     assert_eq!(issued::issued(&team).unwrap().pop().unwrap().kind, Kind::Observer);
     issue_channel_manager(&team, None, &out("channel-manager")).unwrap();
     renewed("channel-manager");
     issue_keeper(&team, Some(&hub), &out("keeper")).unwrap();
     let keeper = renewed("keeper");
     assert_eq!((&keeper.finding.kind, keeper.finding.js_domain.as_ref()), (&creds::Kind::Keeper, Some(&hub)));
-    assert_eq!(keeper.finding.renew(), ["ants auth keeper --js-domain hub"]);
+    assert_eq!(keeper.finding.renew(), ["ants-server auth keeper --js-domain hub"]);
     assert_eq!(issued::issued(&team).unwrap().pop().unwrap().kind, Kind::Keeper);
     let carried = allowed(&verified_body(&keeper.jwt).unwrap().1);
     let rights = Permissions::for_keeper(true).with_js_domain(Some(&hub));
@@ -162,8 +162,11 @@ fn renewed_credentials_keep_what_they_are_for_a_new_key() {
     check_leaf(&account_key(&team).unwrap(), &leaf.jwt, &m1).unwrap();
     let uplink = allowed(&verified_body(&leaf.jwt).unwrap().1);
     let react = subject::ALL_REACT_REQUESTS.to_owned();
-    assert!(!uplink.subscribe.contains(&react), "`ants signer` answers no reactions request: `ants keeper` does");
-    assert!(uplink.subscribe.contains(&subject::ALL_ENROLL_REQUESTS.to_owned()), "`ants enroll` on the machine");
+    assert!(
+        !uplink.subscribe.contains(&react),
+        "`ants-server signer` answers no reactions request: `ants-server keeper` does"
+    );
+    assert!(uplink.subscribe.contains(&subject::ALL_ENROLL_REQUESTS.to_owned()), "`ants-server enroll` on the machine");
     let kept = crate::node::members::issued(&team, &m1).unwrap().unwrap();
     assert_eq!(
         kept,
@@ -252,7 +255,7 @@ fn a_leaf_uplink_carries_the_keepers_rights_without_its_buckets_and_renewal_keep
     let finding = creds::check(&out).unwrap();
     let creds::Kind::Leaf { keeper, enroll_approver, forge, .. } = finding.kind else { panic!("{:?}", finding.kind) };
     assert_eq!((keeper, enroll_approver, forge), (true, false, false));
-    assert_eq!(finding.renew()[0], "ants auth leaf m1 --ant dev-a --keeper");
+    assert_eq!(finding.renew()[0], "ants-server auth leaf m1 --ant dev-a --keeper");
     let (jwt, _) = read_creds(&out).unwrap();
     let uplink = carried(&jwt);
     let rights = Permissions::for_keeper(false);
@@ -287,7 +290,7 @@ fn a_leaf_uplink_carries_the_keepers_rights_without_its_buckets_and_renewal_keep
     let out = team.join("leaf-m2.creds");
     issue_leaf_for(&team, &"m2".parse().unwrap(), &alone, Some(&hub), &out).unwrap();
     let finding = creds::check(&out).unwrap();
-    assert_eq!(finding.renew()[0], "ants auth leaf m2 --keeper --js-domain hub");
+    assert_eq!(finding.renew()[0], "ants-server auth leaf m2 --keeper --js-domain hub");
     let (jwt, _) = read_creds(&out).unwrap();
     let renewed = renew(&team, &jwt, &KeyPair::new_user().public_key(), None).unwrap();
     assert!(finding.same_credentials(&renewed.finding));
@@ -454,12 +457,12 @@ fn only_credentials_a_registration_granted_are_marked_registered() {
     let (jwt, _) = Issue::new(&team, &p("alice"), Kind::Human, human()).with(&device).for_key(&new(), None).unwrap();
     assert!(registered(&jwt));
     let renewed = renew_registered(&team, &jwt, &new(), None, github(), grant()).unwrap();
-    assert!(registered(&renewed.jwt) && renewed.finding.registered, "ants signer keeps the mark");
-    assert!(!registered(&renew(&team, &renewed.jwt, &new(), None).unwrap().jwt), "ants enroll renew drops it");
+    assert!(registered(&renewed.jwt) && renewed.finding.registered, "ants-server signer keeps the mark");
+    assert!(!registered(&renew(&team, &renewed.jwt, &new(), None).unwrap().jwt), "ants-server enroll renew drops it");
 
     let bound = Registered { github: Some(github()), ..Registered::default() };
     let (issued, _) = Issue::new(&team, &p("alice"), Kind::Human, human()).with(&bound).for_key(&new(), None).unwrap();
-    assert!(!registered(&issued), "bound with `ants auth user --github`, without a grant");
+    assert!(!registered(&issued), "bound with `ants-server auth user --github`, without a grant");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -557,23 +560,23 @@ fn issued_credentials_carry_the_current_permissions_version_and_name_their_renew
     };
     let out = |name: &str| team.join(format!("{name}.creds"));
     issue(&team, &p("dev-a"), Role::Ant, Some(&hub), &out("dev-a")).unwrap();
-    assert_eq!(renewal("dev-a"), ["ants auth user dev-a --js-domain hub"]);
+    assert_eq!(renewal("dev-a"), ["ants-server auth user dev-a --js-domain hub"]);
     issue(&team, &p("alice"), Role::Human, None, &out("alice")).unwrap();
-    assert_eq!(renewal("alice"), ["ants auth user alice --human"]);
+    assert_eq!(renewal("alice"), ["ants-server auth user alice --human"]);
     let destinations = [Destination::Ant(p("dev-a")), Destination::Channel("ops".parse().unwrap())];
     let hook = Permissions::for_webhook(&p("hook"), &destinations);
     issue_with(&team, &p("hook"), Kind::Webhook, hook, &out("hook")).unwrap();
-    assert_eq!(renewal("hook"), ["ants auth user hook --webhook --to dev-a --channel ops"]);
+    assert_eq!(renewal("hook"), ["ants-server auth user hook --webhook --to dev-a --channel ops"]);
     issue_channel_manager(&team, None, &out("channel-manager")).unwrap();
-    assert_eq!(renewal("channel-manager"), ["ants auth channel-manager"]);
+    assert_eq!(renewal("channel-manager"), ["ants-server auth channel-manager"]);
     let m1: Machine = "m1".parse().unwrap();
     let members = members(&[p("dev-a")], &[p("alice")]);
     issue_leaf(&team, &m1, &members, &[p("hook")], EnrollApprover::With, Some(&hub), &out("leaf-m1")).unwrap();
     assert_eq!(
         renewal("leaf-m1"),
         [
-            "ants auth leaf m1 --ant dev-a --human alice --webhook hook --enroll-approver --js-domain hub",
-            "ants leaf outbox m1 --ant dev-a --human alice --js-domain hub",
+            "ants-server auth leaf m1 --ant dev-a --human alice --webhook hook --enroll-approver --js-domain hub",
+            "ants-node leaf outbox m1 --ant dev-a --human alice --js-domain hub",
         ]
     );
     let system = creds::check(&leaf_system_creds(&out("leaf-m1"))).unwrap();
@@ -585,7 +588,10 @@ fn issued_credentials_carry_the_current_permissions_version_and_name_their_renew
     let more = Permissions::for_leaf(&m1, [(&p("dev-c"), Role::Ant)]).with_uplink_js_domain(Some(&hub));
     let renewed = creds::Finding::from_jwt(&extend_leaf(&team, &jwt, &m1, more).unwrap()).unwrap();
     assert_eq!(renewed.version_status(), VersionStatus::Current);
-    assert!(renewed.renew()[0].starts_with("ants auth leaf m1 --ant dev-a --ant dev-c --human alice"), "{renewed:?}");
+    assert!(
+        renewed.renew()[0].starts_with("ants-server auth leaf m1 --ant dev-a --ant dev-c --human alice"),
+        "{renewed:?}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -1,6 +1,6 @@
-//! Checking the credentials an ants process uses: whether `ants auth` issued them with the permissions of this
+//! Checking the credentials an ants process uses: whether `ants-server auth` issued them with the permissions of this
 //! version ([`PERMISSIONS_VERSION`]) and whether they expire soon, each with the command that renews them: `ants renew`
-//! over NATS for credentials that may ask for it ([`Finding::renewable`]), else `ants auth` on the machine holding the
+//! over NATS for credentials that may ask for it ([`Finding::renewable`]), else `ants-server auth` on the machine holding the
 //! account keys.
 //!
 //! The kind of credentials, and what renewing them takes, comes from the permissions their user JWT carries.
@@ -67,12 +67,12 @@ pub enum Kind {
         forge: bool,
         keeper: bool,
     },
-    /// The system account uplink of `machine`'s leaf node, which `ants auth leaf` writes beside its uplink's
-    /// credentials and through which `ants auth push` reaches the leaf.
+    /// The system account uplink of `machine`'s leaf node, which `ants-server auth leaf` writes beside its uplink's
+    /// credentials and through which `ants-server auth push` reaches the leaf.
     LeafSystem {
         machine: Machine,
     },
-    /// The store account uplink of `machine`'s leaf node, which `ants auth leaf` writes beside its uplink's
+    /// The store account uplink of `machine`'s leaf node, which `ants-server auth leaf` writes beside its uplink's
     /// credentials and through which the hub sources the machine's outbox
     /// ([`ants_proto::Permissions::for_leaf_store`]).
     LeafStore {
@@ -83,7 +83,7 @@ pub enum Kind {
     Host {
         machine: Machine,
     },
-    /// Enrollment credentials of `ant`, for `ants add --enroll`.
+    /// Enrollment credentials of `ant`, for `ants-node add --enroll`.
     Enrollment {
         ant: UserId,
     },
@@ -138,7 +138,7 @@ pub struct Finding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xkey: Option<DeviceKey>,
     /// Whether a registration granted them (`ants login`), as their user JWT says
-    /// ([`ants_proto::REGISTERED_TAG`]): `ants signer` renews them, not `ants enroll renew`.
+    /// ([`ants_proto::REGISTERED_TAG`]): `ants signer` renews them, not `ants-server enroll renew`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub registered: bool,
     /// Whether they are a human's carrying the admin role ([`ants_proto::ADMIN_TAG`]).
@@ -265,54 +265,58 @@ impl Finding {
         }
     }
 
-    /// The commands that renew them, in order, all but `ants leaf outbox` on the machine holding the account keys.
+    /// The commands that renew them, in order, all but `ants-node leaf outbox` on the machine holding the account keys.
     pub fn renew(&self) -> Vec<String> {
         let domain = self.js_domain.as_ref().map_or_default(|d| format!(" --js-domain {d}"));
         let flags = |flag: &str, ids: &[UserId]| ids.iter().map(|id| format!(" --{flag} {id}")).collect::<String>();
         match &self.kind {
             Kind::Ant if let Some(builtin) = ants_proto::BuiltinAnt::from_id(&self.name) => {
-                vec![format!("ants auth builtin {}{domain}", builtin.name())]
+                vec![format!("ants-server auth builtin {}{domain}", builtin.name())]
             }
-            Kind::Ant => vec![format!("ants auth user {}{domain}", self.name)],
+            Kind::Ant => vec![format!("ants-server auth user {}{domain}", self.name)],
             Kind::Human if self.web => {
-                vec![format!("ants auth user {} --human --web --public-key KEY{domain}", self.name)]
+                vec![format!("ants-server auth user {} --human --web --public-key KEY{domain}", self.name)]
             }
             Kind::Human => {
                 let admin = if self.admin { " --admin" } else { "" };
-                vec![format!("ants auth user {} --human{admin}{domain}", self.name)]
+                vec![format!("ants-server auth user {} --human{admin}{domain}", self.name)]
             }
-            Kind::Assistant { of } => vec![format!("ants auth user {} --assistant-of {of}{domain}", self.name)],
+            Kind::Assistant { of } => vec![format!("ants-server auth user {} --assistant-of {of}{domain}", self.name)],
             Kind::Webhook { to, channels, boards } => {
                 let channels: String = channels.iter().map(|c| format!(" --channel {c}")).collect();
                 let boards: String = boards.iter().map(|b| format!(" --board {b}")).collect();
-                vec![format!("ants auth user {} --webhook{}{channels}{boards}{domain}", self.name, flags("to", to))]
+                vec![format!(
+                    "ants-server auth user {} --webhook{}{channels}{boards}{domain}",
+                    self.name,
+                    flags("to", to)
+                )]
             }
-            Kind::ChannelManager => vec![format!("ants auth channel-manager{domain}")],
-            Kind::Keeper => vec![format!("ants auth keeper{domain}")],
-            Kind::Server => vec![format!("ants auth server{domain}")],
-            Kind::Observer => vec![format!("ants auth user {} --observer{domain}", self.name)],
-            Kind::Forge => vec![format!("ants auth user {} --forge{domain}", self.name)],
+            Kind::ChannelManager => vec![format!("ants-server auth channel-manager{domain}")],
+            Kind::Keeper => vec![format!("ants-server auth keeper{domain}")],
+            Kind::Server => vec![format!("ants-server auth server{domain}")],
+            Kind::Observer => vec![format!("ants-server auth user {} --observer{domain}", self.name)],
+            Kind::Forge => vec![format!("ants-server auth user {} --forge{domain}", self.name)],
             Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge, keeper } => {
                 let members = format!("{}{}", flags("ant", ants), flags("human", humans));
                 let approver = if *enroll_approver { " --enroll-approver" } else { "" };
                 let forge = if *forge { " --forge" } else { "" };
                 let keeper = if *keeper { " --keeper" } else { "" };
                 let mut renew = vec![format!(
-                    "ants auth leaf {machine}{members}{}{approver}{forge}{keeper}{domain}",
+                    "ants-server auth leaf {machine}{members}{}{approver}{forge}{keeper}{domain}",
                     flags("webhook", webhooks)
                 )];
                 if !members.is_empty() {
-                    renew.push(format!("ants leaf outbox {machine}{members}{domain}"));
+                    renew.push(format!("ants-node leaf outbox {machine}{members}{domain}"));
                 }
                 renew
             }
             // They carry nothing of the members: those are in the uplink's credentials, leaf-<machine>.creds.
             Kind::LeafSystem { machine } | Kind::LeafStore { machine } => vec![format!(
-                "ants auth leaf {machine} --ant ANT... --human HUMAN... --webhook WEBHOOK... [--js-domain DOMAIN]"
+                "ants-server auth leaf {machine} --ant ANT... --human HUMAN... --webhook WEBHOOK... [--js-domain DOMAIN]"
             )],
-            Kind::Host { machine } => vec![format!("ants auth host {machine}{domain}")],
-            Kind::Enrollment { ant } => vec![format!("ants auth enroll {ant}")],
-            Kind::Bootstrap => vec!["ants auth bootstrap".to_owned()],
+            Kind::Host { machine } => vec![format!("ants-server auth host {machine}{domain}")],
+            Kind::Enrollment { ant } => vec![format!("ants-server auth enroll {ant}")],
+            Kind::Bootstrap => vec!["ants-server auth bootstrap".to_owned()],
         }
     }
 
@@ -376,14 +380,14 @@ impl Finding {
     }
 
     /// The commands renewing them over NATS when they are at `path`: `ants renew` where they are used, then
-    /// `ants enroll renew` on the machine holding the account key, which approves it, but for credentials a
+    /// `ants-server enroll renew` on the machine holding the account key, which approves it, but for credentials a
     /// registration granted ([`Finding::registered`]), which `ants signer` there renews without a command.
     pub fn renew_over_nats(&self, path: &Path) -> Vec<String> {
         let renew = format!("ants renew {}", path.display());
         if self.registered {
             return vec![renew];
         }
-        vec![renew, format!("ants enroll renew {}", self.name)]
+        vec![renew, format!("ants-server enroll renew {}", self.name)]
     }
 
     /// How to renew them, in words: over NATS ([`Finding::renew_over_nats`]) when they are at `path` and
@@ -404,7 +408,7 @@ impl Finding {
                 );
             }
             return format!(
-                "renew them with `ants renew {}`, approved by `ants enroll renew {}` on the machine holding the account \
+                "renew them with `ants renew {}`, approved by `ants-server enroll renew {}` on the machine holding the account \
                  key",
                 path.display(),
                 self.name
@@ -525,8 +529,8 @@ fn claims(jwt: &str) -> Result<Value> {
 fn require_current(jwt: &str) -> Result<()> {
     let body = claims(jwt)?;
     let tags = body["nats"]["tags"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    let version =
-        PermissionsVersion::from_tags(tags).context("no permissions version; reissue credentials with `ants auth`")?;
+    let version = PermissionsVersion::from_tags(tags)
+        .context("no permissions version; reissue credentials with `ants-server auth`")?;
     match version.cmp(&PERMISSIONS_VERSION) {
         std::cmp::Ordering::Equal => Ok(()),
         std::cmp::Ordering::Less => {
@@ -700,12 +704,15 @@ mod tests {
         let fresh = finding(std::slice::from_ref(&current));
         assert_eq!((fresh.kind.clone(), fresh.version_status()), (Kind::Ant, VersionStatus::Current));
         assert!(fresh.warnings(None, 0).is_empty());
-        assert_eq!(fresh.renew(), ["ants auth user dev-a --js-domain hub"]);
+        assert_eq!(fresh.renew(), ["ants-server auth user dev-a --js-domain hub"]);
 
         let outdated = finding(std::slice::from_ref(&older));
         assert_eq!(outdated.version_status(), VersionStatus::Outdated);
         let warnings = outdated.warnings(None, 0);
-        assert!(warnings.len() == 1 && warnings[0].contains("`ants auth user dev-a --js-domain hub`"), "{warnings:?}");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("`ants-server auth user dev-a --js-domain hub`"),
+            "{warnings:?}"
+        );
         assert!(warnings[0].contains("incompatible"), "{warnings:?}");
         let human = Permissions::for_user(&p("alice"), Role::Human);
         let tags = [older, DeviceId::generate().tag()];
@@ -734,7 +741,9 @@ mod tests {
         assert_eq!(soon.expiry(now), Expiry::Soon);
         let warnings = soon.warnings(None, now);
         assert!(
-            warnings.len() == 1 && warnings[0].contains("expire at") && warnings[0].contains("`ants auth user dev-a`")
+            warnings.len() == 1
+                && warnings[0].contains("expire at")
+                && warnings[0].contains("`ants-server auth user dev-a`")
         );
         let expired = at(Some(now));
         assert_eq!(expired.expiry(now), Expiry::Expired);
@@ -744,7 +753,7 @@ mod tests {
         let enroll = |exp| Finding::from_claims(&claims("enroll-dev-a", &enrollment, &tags, Some(exp))).unwrap();
         assert_eq!(enroll(now + 60).kind, Kind::Enrollment { ant: dev_a });
         assert!(enroll(now + 60).warnings(None, now).is_empty(), "enrollment credentials are short-lived by design");
-        assert_eq!(enroll(now).renew(), ["ants auth enroll dev-a"]);
+        assert_eq!(enroll(now).renew(), ["ants-server auth enroll dev-a"]);
         assert_eq!(enroll(now).warnings(None, now).len(), 1);
     }
 
@@ -781,13 +790,15 @@ mod tests {
         assert!(soon.renewable(now));
         let warning = &soon.warnings(Some(path), now)[0];
         assert!(
-            warning.contains("`ants renew /home/a/dev-a.creds`, approved by `ants enroll renew dev-a`"),
+            warning.contains("`ants renew /home/a/dev-a.creds`, approved by `ants-server enroll renew dev-a`"),
             "{warning}"
         );
-        assert!(soon.warnings(None, now)[0].contains("`ants auth user dev-a`"), "no path, no `ants renew`");
-        assert_eq!(soon.renew_over_nats(path), ["ants renew /home/a/dev-a.creds", "ants enroll renew dev-a"]);
+        assert!(soon.warnings(None, now)[0].contains("`ants-server auth user dev-a`"), "no path, no `ants renew`");
+        assert_eq!(soon.renew_over_nats(path), ["ants renew /home/a/dev-a.creds", "ants-server enroll renew dev-a"]);
         let expired = at(PERMISSIONS_VERSION.0, Some(now));
-        assert!(!expired.renewable(now) && expired.warnings(Some(path), now)[0].contains("`ants auth user dev-a`"));
+        assert!(
+            !expired.renewable(now) && expired.warnings(Some(path), now)[0].contains("`ants-server auth user dev-a`")
+        );
         let older = at(0, None);
         assert!(older.renewable(now), "any version renews over NATS");
         assert!(older.warnings(Some(path), now)[0].contains("`ants renew /home/a/dev-a.creds`"));
@@ -811,13 +822,13 @@ mod tests {
         assert_eq!(registered.renew_over_nats(path), ["ants renew /home/a/alice.creds"]);
         let warning = &registered.warnings(Some(path), now)[0];
         assert!(warning.contains("`ants renew /home/a/alice.creds`, which `ants signer` answers"), "{warning}");
-        assert!(!warning.contains("ants enroll renew"), "{warning}");
+        assert!(!warning.contains("ants-server enroll renew"), "{warning}");
         let expired = &at(true, now).warnings(Some(path), now)[0];
         assert!(expired.contains("`ants login --server URL --name alice`"), "{expired}");
 
         let issued = at(false, now + 60);
-        assert!(!issued.registered, "issued with `ants auth user`");
-        assert_eq!(issued.renew_over_nats(path), ["ants renew /home/a/alice.creds", "ants enroll renew alice"]);
+        assert!(!issued.registered, "issued with `ants-server auth user`");
+        assert_eq!(issued.renew_over_nats(path), ["ants renew /home/a/alice.creds", "ants-server enroll renew alice"]);
         assert!(!at(false, now).warnings(Some(path), now)[0].contains("ants login"));
 
         let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
@@ -836,7 +847,7 @@ mod tests {
             (&Kind::Human, Some(device), true, false)
         );
         assert_eq!(finding.holder(), "human alice (web device)");
-        assert_eq!(finding.renew(), ["ants auth user alice --human --web --public-key KEY"]);
+        assert_eq!(finding.renew(), ["ants-server auth user alice --human --web --public-key KEY"]);
         assert!(serde_json::to_value(&finding).unwrap()["web"] == true);
         let hub: ants_proto::JsDomain = "hub".parse().unwrap();
         let in_domain = Permissions::for_web(&p("alice")).with_js_domain(Some(&hub));
@@ -878,7 +889,7 @@ mod tests {
         let finding = Finding::from_claims(&claims("pa", &assistant, &tags, None)).unwrap();
         assert_eq!((&finding.kind, finding.device, finding.admin), (&Kind::Assistant { of: p("alice") }, None, false));
         assert_eq!(finding.holder(), "ant pa, assistant of alice");
-        assert_eq!(finding.renew(), ["ants auth user pa --assistant-of alice"]);
+        assert_eq!(finding.renew(), ["ants-server auth user pa --assistant-of alice"]);
         assert!(finding.same_credentials(&finding.clone()));
         let ant = Permissions::for_user(&p("pa"), Role::Ant);
         assert!(Finding::from_claims(&claims("pa", &ant, &tags, None)).is_err(), "the tag without the permissions");
@@ -890,7 +901,7 @@ mod tests {
         let admin = Finding::from_claims(&claims("alice", &human, &tags, None)).unwrap();
         assert!(admin.admin);
         assert_eq!(admin.holder(), "human alice (admin)");
-        assert_eq!(admin.renew(), ["ants auth user alice --human --admin"]);
+        assert_eq!(admin.renew(), ["ants-server auth user alice --human --admin"]);
         assert!(serde_json::to_value(&admin).unwrap()["admin"] == true);
         let tags = [PERMISSIONS_VERSION.tag(), "ants-admin".to_owned()];
         assert!(!Finding::from_claims(&claims("dev-a", &ant, &tags, None)).unwrap().admin, "only a human's");
@@ -917,8 +928,8 @@ mod tests {
         let finding = Finding::from_claims(&claims("host-Mac_mini", &host, &tags, None)).unwrap();
         assert_eq!(finding.kind, Kind::Host { machine });
         assert_eq!(finding.holder(), "the host of Mac_mini");
-        assert_eq!(finding.renew(), ["ants auth host Mac_mini --js-domain hub"]);
-        assert!(!finding.renewable(0), "only `ants auth host` renews them");
+        assert_eq!(finding.renew(), ["ants-server auth host Mac_mini --js-domain hub"]);
+        assert!(!finding.renewable(0), "only `ants-server auth host` renews them");
         let ant = Permissions::for_user(&p("host-m1"), Role::Ant);
         assert_eq!(Finding::from_claims(&claims("host-m1", &ant, &tags, None)).unwrap().kind, Kind::Ant);
     }

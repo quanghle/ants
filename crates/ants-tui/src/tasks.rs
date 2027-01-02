@@ -107,11 +107,11 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
             TaskRefusal::LiveAttempt { task, .. } | TaskRefusal::NoLiveAttempt { task } => format!("{refusal}: `ants task show {task}` shows its attempt"),
             TaskRefusal::Stale { task, .. } => format!("{refusal}: `ants task show {task}` reads it again"),
             TaskRefusal::NotReady { task, .. } => format!("{refusal}: `ants task why {task}` lists what holds it"),
-            TaskRefusal::NoLog => refusal.to_string(),
+            TaskRefusal::NoLog => format!("the bus keeps no {TASKS_BUCKET} (`ants-server init` creates it)"),
             TaskRefusal::Unreadable { key, why } if key == TEAM_DIRECTORY_KEY => format!("the team directory breaks the rules ({why}): `ants team repair` shows and repairs it"),
             TaskRefusal::Unreadable { .. } => format!("{refusal}: a task whose last record is broken changes no more; `ants task list` lists the others"),
             TaskRefusal::Busy { .. } | TaskRefusal::TrailNeeded { .. } | TaskRefusal::ResultUnlanded { .. } => refusal.to_string(),
-            TaskRefusal::Expired => "the request expired before the keeper took it: check that the clocks of this machine and of the one running `ants keeper` agree, then ask again".to_owned(),
+            TaskRefusal::Expired => "the request expired before the keeper took it: check that the clocks of this machine and of the one running `ants-server keeper` agree, then ask again".to_owned(),
             TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and ask again"),
             TaskRefusal::BoardPaused { board, .. } => format!("{refusal}: `ants board resume {board}` resumes it"),
             TaskRefusal::NoSuchMilestone { .. } | TaskRefusal::BoardNotParticipating { .. } | TaskRefusal::MilestoneWrongPhase { .. } | TaskRefusal::MilestoneHeld { .. } | TaskRefusal::QueueStale { .. } | TaskRefusal::RemovalPreviewRequired { .. } | TaskRefusal::RemovalPreviewInvalidated { .. } | TaskRefusal::DisarmHeadMismatch { .. } | TaskRefusal::DisarmContradictsForge { .. } | TaskRefusal::PullAlreadyClosed { .. } | TaskRefusal::PullAlreadyLanded { .. } | TaskRefusal::ApprovalRequired { .. } | TaskRefusal::DecisionRequired { .. } | TaskRefusal::BoardNotReady { .. } => refusal.to_string(),
@@ -892,5 +892,15 @@ impl Who {
             Self::Named(human) if humans.contains(&human) => Assignee::Human { human },
             Self::Named(ant) => Assignee::Ant { ant },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_task_log_names_the_service_command_that_creates_it() {
+        assert_eq!(refusal(&TaskRefusal::NoLog), "the bus keeps no ants_tasks (`ants-server init` creates it)");
     }
 }

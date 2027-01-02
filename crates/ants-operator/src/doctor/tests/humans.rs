@@ -64,7 +64,7 @@ fn a_human_or_stand_in_no_human_of_the_bus_is_warned_of_naming_the_key() {
     assert!(
         checks[1].detail.starts_with(&format!(
             "`stand_in` of the [[ant]] dev-a in {} names bob, not a human of the bus (ants_humans has no entry, as \
-             after `ants auth revoke bob`)",
+             after `ants-server auth revoke bob`)",
             path.display()
         )),
         "{}",
@@ -86,7 +86,13 @@ async fn the_doctor_reads_the_humans_of_the_bus_with_the_cli_s_credentials() {
     };
     let checks = humans_check(&setup).await;
     assert_eq!(checks.len(), 1, "{checks:#?}");
-    assert_eq!(checks[0].status, Status::Skip, "no {} before ants init: {}", ants_proto::HUMANS_BUCKET, checks[0]);
+    assert_eq!(
+        checks[0].status,
+        Status::Skip,
+        "no {} before ants-server init: {}",
+        ants_proto::HUMANS_BUCKET,
+        checks[0]
+    );
 
     let (_, js) = server.connect_as(&alice, Role::Human).await;
     let rights = Rights::from_creds(setup.creds.as_deref()).unwrap();

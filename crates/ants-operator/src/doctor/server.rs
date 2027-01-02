@@ -125,7 +125,7 @@ pub(super) fn unreached(
         Unreached::Refused(e) => {
             let fix = match &identity.finding {
                 Some(finding) => finding.renew(),
-                None => vec!["ants auth user HUMAN --human, then --creds FILE".to_owned()],
+                None => vec!["ants-server auth user HUMAN --human, then --creds FILE".to_owned()],
             };
             let detail = format!("{url} refused the credentials ({e}): revoked, expired or of another bus");
             Check::fail(check, detail, fix)
@@ -227,7 +227,7 @@ async fn check_hub(js: &jetstream::Context, identity: &Identity) -> Vec<Check> {
     let may = |subject: &str| identity.rights.may_publish(subject);
     let findings = match tokio::time::timeout(NETWORK_TIMEOUT * 2, hub::check(js, may)).await {
         Ok(findings) => findings,
-        Err(_) => return vec![Check::warn(check, "no stream info within 10s", vec!["ants init".to_owned()])],
+        Err(_) => return vec![Check::warn(check, "no stream info within 10s", vec!["ants-server init".to_owned()])],
     };
     let unseen: Vec<String> =
         hub::Object::ALL.into_iter().filter(|o| !may(&o.info_subject())).map(|o| o.to_string()).collect();
@@ -245,9 +245,9 @@ async fn check_hub(js: &jetstream::Context, identity: &Identity) -> Vec<Check> {
         .iter()
         .map(|finding| {
             let fix = if finding.rights().iter().all(|s| may(s)) {
-                "ants init".to_owned()
+                "ants-server init".to_owned()
             } else {
-                "ants init with a human's current credentials (`ants auth user NAME --human`)".to_owned()
+                "ants-server init with a human's current credentials (`ants-server auth user NAME --human`)".to_owned()
             };
             match finding.problem {
                 hub::Problem::Unchecked(_) => Check::warn(check, finding.to_string(), vec![fix]),
@@ -472,7 +472,7 @@ pub(super) fn consumers(object: hub::Object, count: usize, limit: usize) -> Chec
     Check::warn(check, format!("{detail}: once full, {full}"), vec![raise])
 }
 
-/// Whether the hub keeps the accounts `ants auth push` sends it across restarts, as only a `full` resolver does
+/// Whether the hub keeps the accounts `ants-server auth push` sends it across restarts, as only a `full` resolver does
 /// ([`push::keeps_accounts`]): asked as a user of the bus's system account, which only the machine holding the team
 /// keys can sign.
 pub(super) async fn check_resolver(setup: &Setup, through_leaf: bool) -> Check {
@@ -522,7 +522,7 @@ pub(super) async fn connect_hub_system(
     if !auth::holds_operator(&setup.team) {
         let detail = format!(
             "no operator and system account keys in {}: only the bus's system account can ask, so run `ants doctor` \
-             where `ants auth` runs",
+             where `ants-server auth` runs",
             setup.team.display()
         );
         return Err(Check::skip(check, detail));
@@ -548,7 +548,7 @@ pub(super) async fn connect_hub_system(
             }
             let detail = format!(
                 "{} refuses the bus's system account ({e:#}): its server.conf is of another bus or lacks \
-                 the bus's system account, and `ants auth push` fails",
+                 the bus's system account, and `ants-server auth push` fails",
                 setup.nats
             );
             Err(Check::warn(check, detail, vec![copy_server_conf(&conf, auth::RELOAD_SERVER_CONF)]))

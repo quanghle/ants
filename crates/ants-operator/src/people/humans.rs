@@ -18,7 +18,7 @@ use serde_json::Value;
 pub async fn ensure(js: &jetstream::Context) -> Result<kv::Store> {
     Box::pin(ants_daemon::hub::ensure_bucket(js, ants_daemon::hub::Object::Humans))
         .await
-        .context("opening the humans bucket (with credentials, `ants init` as a human creates it)")
+        .context("opening the humans bucket (with credentials, `ants-server init` as a human creates it)")
 }
 
 /// How long taking a human out of the humans bucket waits for the hub.
@@ -291,7 +291,7 @@ pub async fn register_or_warn(js: &jetstream::Context, me: &Me) {
     if !me.role.is_human() {
         tracing::warn!(
             "the credentials of {id} are an ant's: acting as the ant {id}, not registered in {HUMANS_BUCKET} \
-             (`ants auth user {id} --human` issues a human's)"
+             (`ants-server auth user {id} --human` issues a human's)"
         );
         return;
     }

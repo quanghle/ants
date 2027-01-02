@@ -409,7 +409,7 @@ impl Human {
         let human = crate::people::humans::writes_humans(&claims);
         if claims["name"].as_str() != Some(name.as_str()) || !human {
             bail!(
-                "credentials {} are not human {name}'s; issue them with `ants auth user {name} --human`",
+                "credentials {} are not human {name}'s; issue them with `ants-server auth user {name} --human`",
                 path.display()
             );
         }

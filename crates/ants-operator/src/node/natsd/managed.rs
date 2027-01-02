@@ -296,7 +296,7 @@ fn spawn(settings: &NatsServer) -> Result<Child> {
     }
     command.spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound if settings.command == Path::new(super::bundled::DEFAULT) => anyhow!(
-            "nats-server not found {}: `ants setup` downloads it, or set [nats_server] command to its path",
+            "nats-server not found {}: `ants-node setup` downloads it, or set [nats_server] command to its path",
             super::bundled::LOOKED_UP
         ),
         std::io::ErrorKind::NotFound => anyhow!(
@@ -382,7 +382,7 @@ impl Lock {
             Err(TryLockError::WouldBlock) => {
                 let owner = std::fs::read_to_string(&path).ok().and_then(|text| recorded(&text).0);
                 let pid = owner.map_or_default(|pid| format!(" (pid {pid})"));
-                bail!("another ants daemon{pid} runs the nats-server of {}", conf.display());
+                bail!("another ants-node daemon{pid} runs the nats-server of {}", conf.display());
             }
             Err(TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
         }
@@ -423,9 +423,9 @@ pub(super) fn server_of(conf: &Path) -> Option<u32> {
 /// `action` on the managed nats-server `pid`.
 pub(super) fn signal_server(pid: u32, action: Action) -> Outcome {
     let (number, name, done) = match action {
-        Action::Reload => (libc::SIGHUP, "HUP", "the nats-server ants daemon runs"),
-        Action::Restart => (libc::SIGTERM, "TERM", "the nats-server ants daemon runs, which starts it again"),
-        Action::Start => return Outcome::Done(format!("none: ants daemon runs the nats-server, pid {pid}")),
+        Action::Reload => (libc::SIGHUP, "HUP", "the nats-server ants-node daemon runs"),
+        Action::Restart => (libc::SIGTERM, "TERM", "the nats-server ants-node daemon runs, which starts it again"),
+        Action::Start => return Outcome::Done(format!("none: ants-node daemon runs the nats-server, pid {pid}")),
     };
     let command = format!("kill -{name} {pid}");
     match signal(pid, number) {
@@ -455,7 +455,7 @@ async fn stop_orphan(pid: u32, conf: &Path, grace: Duration) {
     if pid == std::process::id() || !alive(pid) || !runs(pid, conf) {
         return;
     }
-    tracing::warn!(pid, config = %conf.display(), "stopping the nats-server a previous ants daemon left running");
+    tracing::warn!(pid, config = %conf.display(), "stopping the nats-server a previous ants-node daemon left running");
     // A signal fails only for a server already gone, which `gone` sees.
     let _ = signal(pid, libc::SIGTERM);
     if gone(pid, grace).await {

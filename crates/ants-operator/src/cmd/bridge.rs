@@ -13,7 +13,7 @@ use crate::serve::serve_metrics;
 #[derive(Subcommand, Debug)]
 pub(crate) enum BridgeCommand {
     /// On the hub, behind the TLS-terminating reverse proxy: open a connection to the upstream (the hub's leafnode
-    /// port) for each session `ants bridge connect` starts.
+    /// port) for each session `ants-server bridge connect` starts.
     Serve {
         /// Address for the reverse proxy.
         #[arg(long, default_value = bridge::DEFAULT_SERVE_LISTEN)]
@@ -36,7 +36,7 @@ pub(crate) enum BridgeCommand {
         #[command(flatten)]
         upgrade: upgrade::UpgradeArgs,
     },
-    /// On a worker: listen locally and carry each connection to the hub's `ants bridge serve`. The machine's leaf
+    /// On a worker: listen locally and carry each connection to the hub's `ants-server bridge serve`. The machine's leaf
     /// node then uses the uplink nats-leaf://127.0.0.1:7422.
     #[expect(rustdoc::broken_intra_doc_links, reason = "clap help text: brackets mark optional parts")]
     Connect {
@@ -45,7 +45,7 @@ pub(crate) enum BridgeCommand {
         /// Local address for the leaf node's uplink; loopback only.
         #[arg(long, default_value = bridge::DEFAULT_CONNECT_LISTEN)]
         listen: String,
-        /// Bearer token, as given to `ants bridge serve`.
+        /// Bearer token, as given to `ants-server bridge serve`.
         #[arg(long, env = bridge::TOKEN_ENV, hide_env_values = true)]
         token: Option<String>,
         /// File holding the bearer token, read at start, instead of --token or ANTS_BRIDGE_TOKEN: keeps it out of the

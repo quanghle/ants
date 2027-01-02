@@ -1,4 +1,4 @@
-//! `ants auth backup` and `ants auth restore`: the account keys in one file encrypted with a passphrase ([`age`]), and
+//! `ants-server auth backup` and `ants-server auth restore`: the account keys in one file encrypted with a passphrase ([`age`]), and
 //! the record of the last backup, which `ants doctor` compares the auth directory with ([`state`]).
 //!
 //! The account keys live in files of the auth directory, never in the OS credential store, which holds only user seeds
@@ -6,7 +6,7 @@
 //! writes them back there. A backup always holds the seeds of the bus account and the store account, all a colony on a
 //! shared cluster keeps; a self-hosted colony's adds the operator and system account seeds and `server.conf`, which
 //! come all three or none. `issued.jsonl`, `revoked.json`, `host.toml` and a leaf node's local trust (its two seeds
-//! and `leaf-server.conf`) come when there. Credentials files (`.creds`) stay out: `ants auth` issues them again.
+//! and `leaf-server.conf`) come when there. Credentials files (`.creds`) stay out: `ants-server auth` issues them again.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -37,7 +37,7 @@ const REQUIRED_SEEDS: [(&str, char); 2] = [(ACCOUNT_SEED, 'A'), (STORE_SEED, 'A'
 /// The operator and system account seeds of a self-hosted colony, which a backup holds with [`SERVER_CONF`] or not at
 /// all.
 const OPERATOR_SEEDS: [(&str, char); 2] = [(OPERATOR_SEED, 'O'), (SYSTEM_SEED, 'A')];
-/// The seeds of a leaf node's local trust on a shared cluster, regenerated from the colony's by `ants auth leaf`.
+/// The seeds of a leaf node's local trust on a shared cluster, regenerated from the colony's by `ants-server auth leaf`.
 const LEAF_SEEDS: [(&str, char); 2] = [(LEAF_OPERATOR_SEED, 'O'), (LEAF_SYSTEM_SEED, 'A')];
 /// The other files of the auth directory a backup holds, each only once there.
 const FILES: [&str; 5] = [SERVER_CONF, ISSUED, REVOKED, HOST_FILE, LEAF_SERVER_CONF];
@@ -96,7 +96,7 @@ pub enum State {
     },
 }
 
-/// `ants auth backup FILE`, with the passphrase from `passphrase_file`, [`PASSPHRASE_ENV`] or the terminal.
+/// `ants-server auth backup FILE`, with the passphrase from `passphrase_file`, [`PASSPHRASE_ENV`] or the terminal.
 pub fn run_backup(dir: &Path, file: &Path, passphrase_file: Option<&Path>) -> Result<()> {
     if !auth::holds_colony(dir) {
         bail!("no account keys in {}: back them up on the machine holding them, or give --dir", dir.display());
@@ -105,7 +105,7 @@ pub fn run_backup(dir: &Path, file: &Path, passphrase_file: Option<&Path>) -> Re
     let record = backup(dir, file, &passphrase, age::WORK_FACTOR)?;
     println!(
         "account keys of {} ({} issued.jsonl entries) backed up to {}: keep it off this machine, and the passphrase \
-         apart from it; `ants auth restore FILE` brings them back",
+         apart from it; `ants-server auth restore FILE` brings them back",
         dir.display(),
         record.issued,
         record.file.display()
@@ -113,7 +113,7 @@ pub fn run_backup(dir: &Path, file: &Path, passphrase_file: Option<&Path>) -> Re
     Ok(())
 }
 
-/// `ants auth restore FILE`, with the passphrase as for [`run_backup`].
+/// `ants-server auth restore FILE`, with the passphrase as for [`run_backup`].
 pub fn run_restore(dir: &Path, file: &Path, passphrase_file: Option<&Path>, force: bool) -> Result<()> {
     let existing = if force { Existing::Replace } else { Existing::Refuse };
     if existing == Existing::Refuse {
@@ -123,7 +123,7 @@ pub fn run_restore(dir: &Path, file: &Path, passphrase_file: Option<&Path>, forc
     let record = restore(dir, file, &passphrase, existing)?;
     println!(
         "account keys of account {} restored into {}, as backed up {} ({} issued.jsonl entries); keys issued and \
-         revocations made since are not in it: revoke any such key again, and push the account with `ants auth push`",
+         revocations made since are not in it: revoke any such key again, and push the account with `ants-server auth push`",
         record.account,
         dir.display(),
         ants_daemon::secrets::creds::time(record.at),
@@ -174,7 +174,7 @@ pub fn restore(dir: &Path, file: &Path, passphrase: &str, existing: Existing) ->
     let plaintext =
         age::decrypt(&encrypted, passphrase.as_bytes()).with_context(|| format!("decrypting {}", file.display()))?;
     let contents: Contents = serde_json::from_slice(&plaintext)
-        .with_context(|| format!("{} is not a backup of `ants auth backup`", file.display()))?;
+        .with_context(|| format!("{} is not a backup of `ants-server auth backup`", file.display()))?;
     if contents.ants_backup > FORMAT {
         bail!("{} is a backup of a newer ants (format {}): upgrade ants", file.display(), contents.ants_backup);
     }

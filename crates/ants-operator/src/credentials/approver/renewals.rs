@@ -55,13 +55,13 @@ impl Approver {
         let issued = issued::issued(&self.dir)?;
         if issued::registered(&issued, &current.sub).is_some() {
             bail!(
-                "renewal request of {}: a registration granted the credentials, which ants signer renews",
+                "renewal request of {}: a registration granted the credentials, which ants-server signer renews",
                 request.name
             );
         }
         if issued::templated(&issued, &current.sub).is_some() {
             bail!(
-                "renewal request of {}: a manager added the ant from a template, whose renewals ants signer answers",
+                "renewal request of {}: a manager added the ant from a template, whose renewals ants-server signer answers",
                 request.name
             );
         }
@@ -224,7 +224,7 @@ pub async fn auto(
 pub fn print_renewed(request: &RenewRequest, renewed: &auth::Renewed) {
     println!(
         "{} renewed for {} (host {}); once the new credentials are in use, retire the earlier key: \
-         `ants auth revoke --key {} --earlier`, then `ants auth push`",
+         `ants-server auth revoke --key {} --earlier`, then `ants-server auth push`",
         renewed.finding.holder(),
         request.public_key,
         request.host,

@@ -733,7 +733,7 @@ fn web_credentials_carry_the_tag_never_the_admin_role_nor_an_encryption_key_and_
     let exp = verified(&renew(&team, &expiring, &phone, None).unwrap().jwt).unwrap().exp;
     assert!(exp.is_some_and(|exp| exp.abs_diff(now().unwrap() + week) <= 2), "{exp:?}");
 
-    // `ants auth devices` marks them, beside the human's other devices.
+    // `ants-server auth devices` marks them, beside the human's other devices.
     let human = Permissions::for_user(&alice, Role::Human);
     Issue::new(&team, &alice, Kind::Human, human).labelled(Some("laptop")).into_file(&dir.join("alice.creds")).unwrap();
     let devices = devices::devices(&team, "alice").unwrap();
@@ -745,6 +745,6 @@ fn web_credentials_carry_the_tag_never_the_admin_role_nor_an_encryption_key_and_
     let listing = crate::credentials::listing::listing(&team, now().unwrap()).unwrap();
     let expiring = listing.iter().find(|l| l.issued.key == phone).unwrap();
     assert!(expiring.expiring && expiring.issued.web, "{expiring:?}");
-    assert_eq!(expiring.renew, ["ants auth user alice --human --web --public-key KEY [--js-domain DOMAIN]"]);
+    assert_eq!(expiring.renew, ["ants-server auth user alice --human --web --public-key KEY [--js-domain DOMAIN]"]);
     std::fs::remove_dir_all(dir).unwrap();
 }

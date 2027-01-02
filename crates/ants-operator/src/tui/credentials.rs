@@ -176,8 +176,8 @@ impl Io {
             Order::Renew(name, key) => {
                 let (_, renewed) = approver.renew(dir, name, Some(key)).await?;
                 format!(
-                    "{} renewed; once the new credentials are in use, retire the earlier key: `ants auth revoke --key \
-                     {} --earlier`, then `ants auth push`",
+                    "{} renewed; once the new credentials are in use, retire the earlier key: `ants-server auth revoke --key \
+                     {} --earlier`, then `ants-server auth push`",
                     renewed.finding.holder(),
                     renewed.previous
                 )

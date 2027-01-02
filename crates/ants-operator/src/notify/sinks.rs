@@ -205,7 +205,7 @@ pub async fn test(human: &Human, machine: &str) -> Vec<(String, Result<()>)> {
         human: human.name.clone(),
         title: format!("ants test notice for {}", human.name),
         text: format!(
-            "Sent by `ants webhook notify-test {}` on {machine}: tool requests and escalations reach this sink.",
+            "Sent by `ants-server webhook notify-test {}` on {machine}: tool requests and escalations reach this sink.",
             human.name
         ),
         buttons: Vec::new(),

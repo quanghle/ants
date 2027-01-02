@@ -64,10 +64,10 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
     };
     may_carry(&path, &finding, &carrier, &auth::read_creds(&carrier)?.0)?;
     let approver = if finding.registered {
-        "`ants signer` on the machine holding the account key answers for a device registered with `ants login`"
+        "`ants-server signer` on the machine holding the account key answers for a device registered with `ants login`"
             .to_owned()
     } else {
-        format!("approve with `ants enroll renew {}` on the machine holding the account key", finding.name)
+        format!("approve with `ants-server enroll renew {}` on the machine holding the account key", finding.name)
     };
     let store = keystore::os();
     let xkey = device_xkey(&path, &finding, store)?;

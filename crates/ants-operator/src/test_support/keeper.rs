@@ -1,4 +1,4 @@
-//! The keeper's connection, with the credentials of `ants auth keeper`, for tests serving a keeper's loop on it.
+//! The keeper's connection, with the credentials of `ants-server auth keeper`, for tests serving a keeper's loop on it.
 
 use std::path::Path;
 use std::time::Duration;

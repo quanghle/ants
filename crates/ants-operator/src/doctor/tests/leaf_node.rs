@@ -62,7 +62,10 @@ async fn a_leaf_reports_an_ant_its_uplink_misses_and_a_node_not_listening() {
     let carried = named(&checks, "leaf uplink")[0];
     assert_eq!(carried.status, Status::Fail, "{carried}");
     assert!(carried.detail.contains("no rights for dev-b"), "{carried}");
-    assert!(carried.fix[0].starts_with("ants auth leaf m1") && carried.fix[0].contains("--ant dev-b"), "{carried}");
+    assert!(
+        carried.fix[0].starts_with("ants-server auth leaf m1") && carried.fix[0].contains("--ant dev-b"),
+        "{carried}"
+    );
     let store = named(&checks, "leaf store uplink")[0];
     assert_eq!(store.status, Status::Ok, "{store}");
     assert!(store.detail.starts_with("the store account uplink of the leaf node of m1"), "{store}");
@@ -101,7 +104,7 @@ async fn a_leaf_reports_an_ant_its_uplink_misses_and_a_node_not_listening() {
     let unseeded = check_leaf(&setup, Leaf::read(&leaf_config), &[], None, None, None, 0).await;
     let unseeded = named(&unseeded, "leaf store")[0];
     assert_eq!(unseeded.status, Status::Warn, "{unseeded}");
-    assert!(unseeded.fix[0].starts_with("ants leaf config m1"), "{unseeded}");
+    assert!(unseeded.fix[0].starts_with("ants-node leaf config m1"), "{unseeded}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

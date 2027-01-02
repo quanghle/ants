@@ -184,7 +184,8 @@ pub(crate) async fn retire(
     }
     let mut tip = ranked.tip.clone();
     let retired = TipRetired { by: Some(by.clone()), at: now };
-    let kv = js.get_key_value(TRAIL_TIPS_BUCKET).await.context("opening ants_trail_tips (`ants init` creates it)")?;
+    let kv =
+        js.get_key_value(TRAIL_TIPS_BUCKET).await.context("opening ants_trail_tips (`ants-server init` creates it)")?;
     let payload = serde_json::to_vec(&retired)?;
     kv.put(tip.retired_key(), payload.into()).await.with_context(|| format!("retiring tip {id} of trail {name}"))?;
     tip.retired = Some(retired);
@@ -203,7 +204,7 @@ pub(super) async fn purge(js: &jetstream::Context, name: &TrailName) -> Result<u
     let stream = js
         .get_stream(subject::kv_stream(TRAIL_TIPS_BUCKET))
         .await
-        .context("opening ants_trail_tips (`ants init` creates it)")?;
+        .context("opening ants_trail_tips (`ants-server init` creates it)")?;
     super::saved::purge_keys(&stream, &subject::kv(TRAIL_TIPS_BUCKET, format_args!("{name}.>"))).await
 }
 

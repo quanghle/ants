@@ -32,7 +32,7 @@ pub(crate) fn watch(managed: Option<Managed>) -> bus::outage::Watching {
 pub(crate) fn what_runs(url: &str, managed: Option<&Managed>, services: &mut Services) -> Option<String> {
     if let Some(managed) = managed.filter(|m| m.url == url) {
         return Some(format!(
-            "`ants daemon` runs it from the [nats_server] of {} and starts it again after it exits: see this log for \
+            "`ants-node daemon` runs it from the [nats_server] of {} and starts it again after it exits: see this log for \
              why it does not answer",
             managed.config.display()
         ));

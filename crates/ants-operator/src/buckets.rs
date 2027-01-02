@@ -57,12 +57,12 @@ async fn timed_after(
             }
             Ok(Got::Stored(stored)) => stored,
             Err(GetsError::Send(e)) => {
-                return Err(e).with_context(|| format!("reading {bucket} (`ants init` creates it)"));
+                return Err(e).with_context(|| format!("reading {bucket} (`ants-server init` creates it)"));
             }
             Err(GetsError::OutOfReach(e)) => return Err(e).with_context(|| format!("reading {bucket}")),
-            Err(GetsError::Unanswered) => bail!("no answer reading {bucket} (`ants init` creates it)"),
+            Err(GetsError::Unanswered) => bail!("no answer reading {bucket} (`ants-server init` creates it)"),
             Err(GetsError::Status { status: StatusCode::NO_RESPONDERS, .. }) => {
-                bail!("no {bucket} bucket: `ants init` creates it")
+                bail!("no {bucket} bucket: `ants-server init` creates it")
             }
             Err(GetsError::Status { status, description }) => bail!("reading {bucket}: {status} {description:?}"),
             Err(GetsError::Malformed(why)) => bail!(why),
@@ -120,10 +120,10 @@ mod tests {
         let Some(server) = server else { return };
         let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
         let missing = latest_in(&js, "nowhere", "$KV.nowhere.>").await.unwrap_err();
-        assert_eq!(format!("{missing:#}"), "no nowhere bucket: `ants init` creates it");
+        assert_eq!(format!("{missing:#}"), "no nowhere bucket: `ants-server init` creates it");
 
         let hub = bus::jetstream(client, Some(&"hub".parse().unwrap()));
         let e = latest_in(&hub, "nowhere", "$KV.nowhere.>").await.unwrap_err();
-        assert!(bus::hub_out_of_reach(&e) && !format!("{e:#}").contains("ants init"), "{e:#}");
+        assert!(bus::hub_out_of_reach(&e) && !format!("{e:#}").contains("ants-server init"), "{e:#}");
     }
 }

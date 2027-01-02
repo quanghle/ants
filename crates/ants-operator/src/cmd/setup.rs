@@ -54,7 +54,7 @@ pub struct SetupArgs {
     /// beside the ants executable, in ~/.ants/bin or on PATH, else the pinned release downloaded into ~/.ants/bin).
     #[arg(long, value_name = "PATH")]
     pub nats_server: Option<PathBuf>,
-    /// Have `ants daemon` run the local nats-server: a new config file gets a `[nats_server]` table naming its
+    /// Have `ants-node daemon` run the local nats-server: a new config file gets a `[nats_server]` table naming its
     /// configuration; an existing table is honored with or without this flag, with no nats-server service installed.
     #[arg(long)]
     pub managed_nats: bool,
@@ -483,11 +483,11 @@ impl Steps<'_> {
         }
     }
 
-    /// Create the hub's stream and buckets, as `ants init` does; with `managed`, on the server the daemon of the config
+    /// Create the hub's stream and buckets, as `ants-server init` does; with `managed`, on the server the daemon of the config
     /// file runs.
     async fn init(&mut self, listen: Option<&str>, managed: bool) {
         let connection = self.connection;
-        let step = "ants init";
+        let step = "ants-server init";
         if self.args.dry_run {
             return self.report.step(Mark::Done, step, format!("stream and buckets on {}", connection.nats));
         }
@@ -495,12 +495,12 @@ impl Steps<'_> {
             && !nats::listening(listen).await
         {
             let then = if !managed {
-                "run `ants init` once one does".to_owned()
+                "run `ants-server init` once one does".to_owned()
             } else if self.args.no_services {
                 let config = self.paths.config.display();
-                format!("start `ants-node daemon --config {config}`, which runs it, then `ants init`")
+                format!("start `ants-node daemon --config {config}`, which runs it, then `ants-server init`")
             } else {
-                "the daemon service starts it (its log tells why not), then run `ants init`".to_owned()
+                "the daemon service starts it (its log tells why not), then run `ants-server init`".to_owned()
             };
             return self.report.step(Mark::Skip, step, format!("no server listens on {listen}; {then}"));
         }
@@ -535,7 +535,7 @@ impl Steps<'_> {
             Ok(dir) if auth::holds_colony(&dir) => dir,
             _ => {
                 let hint = format!(
-                    "run `ants auth host {machine}` on the machine holding the account keys and copy the file to \
+                    "run `ants-server auth host {machine}` on the machine holding the account keys and copy the file to \
                      ~/.config/ants/auth/host.creds here, for the daemon to record the machine's ants"
                 );
                 return self.report.step(Mark::Skip, step, hint);
@@ -551,14 +551,14 @@ impl Steps<'_> {
         }
     }
 
-    /// Start `harness`, else the one of the config file, for an ACP handshake, as `ants harness check` does.
+    /// Start `harness`, else the one of the config file, for an ACP handshake, as `ants-node harness check` does.
     async fn harness_check(&mut self, harness: Option<String>) {
         let step = "harness";
         if self.args.no_harness {
             return self.report.step(Mark::Skip, step, "--no-harness");
         }
         if self.args.dry_run {
-            return self.report.step(Mark::Done, step, "ants harness check");
+            return self.report.step(Mark::Done, step, "ants-node harness check");
         }
         let pick = HarnessPick { harness, config: Some(self.paths.config.clone()) };
         let checked = async {
@@ -1525,12 +1525,12 @@ mod tests {
             check("hub", Skip, "JetStream does not answer"),
             check("trail worker", Fail, "no ants-node executable found"),
         ];
-        left_to_start(&mut checks, "127.0.0.1:4222", "ants daemon --config /c.toml");
+        left_to_start(&mut checks, "127.0.0.1:4222", "ants-node daemon --config /c.toml");
         let statuses: Vec<_> = checks.iter().map(|c| c.status).collect();
         assert_eq!(statuses, [Skip, Skip, Fail, Skip, Fail]);
         assert_eq!(
             checks[0].detail,
-            "no server listens on 127.0.0.1:4222 yet: --no-services leaves it to start (ants daemon --config \
+            "no server listens on 127.0.0.1:4222 yet: --no-services leaves it to start (ants-node daemon --config \
              /c.toml); run `ants doctor` once it runs"
         );
         assert!(checks[0].fix.is_empty() && checks[1].fix.is_empty());

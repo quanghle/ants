@@ -379,7 +379,7 @@ async fn an_ant_new_to_a_leaf_enrolls_through_it_and_reaches_the_hub() {
     assert_eq!(leaf_approved.machine, m1);
     assert!(leaf_approved.outbox, "the hub sources m1's outbox");
     let kept = members::issued(&team, &m1).unwrap().unwrap();
-    assert_eq!(kept.ants, [dev_a.clone(), dev_c.clone()], "a later `ants auth leaf m1` keeps dev-c");
+    assert_eq!(kept.ants, [dev_a.clone(), dev_c.clone()], "a later `ants-server auth leaf m1` keeps dev-c");
 
     let (old, key) = auth::read_creds(&uplink_creds).unwrap();
     let renewed = approval.leaf_jwt.unwrap();
@@ -390,7 +390,7 @@ async fn an_ant_new_to_a_leaf_enrolls_through_it_and_reaches_the_hub() {
     assert!(bus::open_stream(&c_js, &dev_c).await.is_err(), "the uplink does not carry dev-c yet");
     auth::write_creds(&uplink_creds, &renewed, &key).unwrap();
     let carried = members::uplink(&m1_conf, &m1).unwrap();
-    assert!(carried.ants.contains(&dev_c), "a later `ants leaf outbox m1` admits dev-c: {carried}");
+    assert!(carried.ants.contains(&dev_c), "a later `ants-node leaf outbox m1` admits dev-c: {carried}");
     drop((_a, _c));
     drop(m1_node);
     let (m1_node, _) = spawn_leaf(&m1, &on_m1, EnrollApprover::Without);

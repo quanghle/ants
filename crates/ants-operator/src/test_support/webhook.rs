@@ -75,5 +75,5 @@ pub(crate) async fn stored<T: serde::de::DeserializeOwned>(js: &jetstream::Conte
 pub(crate) async fn ensure_bucket(js: &jetstream::Context) -> Result<jetstream::kv::Store> {
     Box::pin(ants_daemon::hub::ensure_bucket(js, ants_daemon::hub::Object::Webhooks))
         .await
-        .context("opening the webhooks bucket (with credentials, `ants init` as a human creates it)")
+        .context("opening the webhooks bucket (with credentials, `ants-server init` as a human creates it)")
 }

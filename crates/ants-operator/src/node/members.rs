@@ -1,7 +1,7 @@
-//! The members of a machine's leaf node, its ants, humans and webhooks, kept between runs of `ants auth leaf` and
+//! The members of a machine's leaf node, its ants, humans and webhooks, kept between runs of `ants-server auth leaf` and
 //! `ants leaf outbox`: a run naming none takes those of the last one, and `--add-*` and `--remove-*` change them.
 //!
-//! `ants auth leaf` runs where the account keys are. It keeps the members in the line of the registry
+//! `ants-server auth leaf` runs where the account keys are. It keeps the members in the line of the registry
 //! ([`issued::ISSUED`]) recording the uplink key it issues, and `ants enroll approve`, there too, adds an ant enrolled
 //! through the leaf node with a later line for that key.
 //!
@@ -183,7 +183,7 @@ impl Change {
 
     /// Take out of the ants to remove those `kept` does not hold that `left` tells left the members already, and
     /// return them: a retire order drops a retired ant from the members in the registry, and the hub's outbox
-    /// sourcing, before the machine writes the uplink renewed without it, which may fail; and `ants auth leaf
+    /// sourcing, before the machine writes the uplink renewed without it, which may fail; and `ants-server auth leaf
     /// --remove-ant` renews the uplink without it before `ants leaf outbox --remove-ant` runs. Issuing the uplink, or
     /// admitting the members to the outbox, anew leaves them out all the same.
     pub fn left_already(&mut self, kept: Option<&Members>, left: impl Fn(&UserId) -> bool) -> Vec<UserId> {
@@ -195,7 +195,7 @@ impl Change {
     }
 }
 
-/// The members `ants auth leaf` names on its command line.
+/// The members `ants-server auth leaf` names on its command line.
 #[derive(clap::Args, Debug)]
 pub struct UplinkArgs {
     /// Ant served on the machine (repeatable). `human` counts as a human. With any of --ant, --human or --webhook,
@@ -203,11 +203,11 @@ pub struct UplinkArgs {
     /// the ants enrolled through the leaf node since).
     #[arg(long = "ant", value_name = "ANT")]
     ants: Vec<UserId>,
-    /// Human running the CLI on the machine (repeatable), as issued with `ants auth user HUMAN --human`.
+    /// Human running the CLI on the machine (repeatable), as issued with `ants-server auth user HUMAN --human`.
     #[arg(long = "human", value_name = "HUMAN")]
     humans: Vec<UserId>,
     /// Webhook `ants webhook serve` runs on the machine (repeatable): the uplink also allows what its credentials,
-    /// <dir>/<WEBHOOK>.creds from `ants auth user WEBHOOK --webhook`, allow.
+    /// <dir>/<WEBHOOK>.creds from `ants-server auth user WEBHOOK --webhook`, allow.
     #[arg(long = "webhook", value_name = "WEBHOOK")]
     webhooks: Vec<UserId>,
     /// Add an ant to the members of the last run (repeatable).
@@ -316,7 +316,7 @@ fn latest(dir: &Path, machine: &Machine) -> Result<Option<Issued>> {
     Ok(issued::issued(dir)?.into_iter().rev().find(|i| i.name == name && i.kind == Kind::Leaf))
 }
 
-/// The members `ants auth leaf` last issued the uplink of `machine` for, from the auth directory `dir`, with the ants
+/// The members `ants-server auth leaf` last issued the uplink of `machine` for, from the auth directory `dir`, with the ants
 /// enrolled through the leaf node since; none when it issued none.
 pub fn issued(dir: &Path, machine: &Machine) -> Result<Option<Members>> {
     Ok(latest(dir, machine)?.and_then(|line| line.members))

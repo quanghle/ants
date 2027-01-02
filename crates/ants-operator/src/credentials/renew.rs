@@ -8,7 +8,7 @@
 //!
 //! As with enrollment, requests are core NATS messages, repeated every [`ants_proto::ENROLL_REPEAT`] until an answer
 //! comes, and the answer carries only a JWT, useless without the seed that never leaves the holder. Only credentials
-//! still valid and not revoked may ask: expired ones cannot connect, and are issued again with `ants auth` on the
+//! still valid and not revoked may ask: expired ones cannot connect, and are issued again with `ants-server auth` on the
 //! machine holding the account keys.
 //!
 //! The uplink credentials of a leaf node connect as no client: a human's credentials carry their request
@@ -173,7 +173,7 @@ pub async fn request(
                     }
                 };
                 if let Some(reason) = reply.refused {
-                    bail!("ants signer refused to renew {}: {reason}", finding.holder());
+                    bail!("ants-server signer refused to renew {}: {reason}", finding.holder());
                 }
                 let xkey = finding.xkey.as_ref().or(xkey);
                 match check_renewed(&reply.jwt, &current, &finding, &public_key, xkey) {
@@ -225,7 +225,7 @@ pub async fn request_http(
         bail!("ants-server returned a renewal for another device");
     }
     if let Some(reason) = reply.refused {
-        bail!("ants signer refused to renew {}: {reason}", finding.holder());
+        bail!("ants-server signer refused to renew {}: {reason}", finding.holder());
     }
     check_renewed(&reply.jwt, &current, &finding, &user.public_key(), finding.xkey.as_ref().or(xkey))?;
     Ok(reply.jwt)
@@ -305,7 +305,7 @@ fn daemon_reloaded(services: &mut Services, ants: &str, config: &Path) -> String
         Outcome::Done(command) => format!("daemon reloaded to serve {ants} with them ({command})"),
         Outcome::NotRunning => "the daemon service is not running; it uses them once started".to_owned(),
         outcome => format!(
-            "{}serve {ants} with them: reload `ants daemon` with SIGHUP, or its service ({})",
+            "{}serve {ants} with them: reload `ants-node daemon` with SIGHUP, or its service ({})",
             failure(outcome),
             services.manual(Service::Daemon, Action::Reload)
         ),

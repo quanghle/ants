@@ -162,7 +162,7 @@ pub fn init_shared(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An account's public key and JWT, as `ants auth push` sends it.
+/// An account's public key and JWT, as `ants-server auth push` sends it.
 pub type AccountJwt = (String, String);
 
 /// The user keys each account revokes, each with its time (seconds since the epoch): JWTs of the key issued at or
@@ -270,7 +270,7 @@ pub(crate) fn require_operator(dir: &Path) -> Result<()> {
 /// Fail unless `dir` holds the keys of a colony ([`holds_colony`]), whatever cluster it is on.
 pub(crate) fn require_colony(dir: &Path) -> Result<()> {
     if !holds_colony(dir) {
-        bail!("{} holds no colony keys ({ACCOUNT_SEED}, {STORE_SEED}): run `ants auth init`", dir.display());
+        bail!("{} holds no colony keys ({ACCOUNT_SEED}, {STORE_SEED}): run `ants-server auth init`", dir.display());
     }
     Ok(())
 }
@@ -290,7 +290,7 @@ pub fn account_key(dir: &Path) -> Result<String> {
     Ok(load(&dir.join(ACCOUNT_SEED))?.public_key())
 }
 
-/// The text of short-lived credentials of the bus's system account, for `ants auth push` to update the account on a
+/// The text of short-lived credentials of the bus's system account, for `ants-server auth push` to update the account on a
 /// server.
 pub fn system_creds(dir: &Path) -> Result<String> {
     system_creds_of(&load(&dir.join(SYSTEM_SEED))?)
@@ -305,7 +305,7 @@ pub fn system_creds_of(system: &KeyPair) -> Result<String> {
     Ok(creds(&jwt, &seed(&user)?))
 }
 
-/// The role `ants auth user` issues: a human's with `--human`, else an ant's.
+/// The role `ants-server auth user` issues: a human's with `--human`, else an ant's.
 pub fn role(human: bool) -> Role {
     if human { Role::Human } else { Role::Ant }
 }
@@ -332,7 +332,9 @@ pub fn check_assistant(dir: &Path, user: &UserId, human: &UserId) -> Result<()> 
     let live = live_in(dir)?;
     let named = |i: &&issued::Issued, name: &UserId| i.name == name.as_str();
     if !issued.iter().any(|i| named(&i, human) && i.kind == issued::Kind::Human) {
-        bail!("{human} is not a human of the bus: issue its credentials with `ants auth user {human} --human` first");
+        bail!(
+            "{human} is not a human of the bus: issue its credentials with `ants-server auth user {human} --human` first"
+        );
     }
     let mine = issued.iter().filter(|i| named(i, user));
     if let Some(i) = mine.clone().find(|i| i.kind == issued::Kind::Human) {
@@ -384,43 +386,48 @@ fn leaf_role<'a>(assistants: &'a BTreeMap<UserId, UserId>, member: &UserId, role
 
 /// Fail when `user` is a name the bus reserves: [`UserId::channel_manager`], which no ant or human may take,
 /// [`REVOKED_DEVICES`], under which the devices bucket keeps its revocation records, [`UserId::signer`], [`UserId::keeper`] and
-/// [`ants_proto::BOOTSTRAP_USER`], the name of the public bootstrap credentials, which `ants auth revoke bootstrap`
+/// [`ants_proto::BOOTSTRAP_USER`], the name of the public bootstrap credentials, which `ants-server auth revoke bootstrap`
 /// revokes: those [`UserId::is_reserved`] holds.
 pub fn check_not_reserved(user: &UserId) -> Result<()> {
     if !user.is_reserved() {
         return Ok(());
     }
     if let Some(builtin) = BuiltinAnt::from_id(user.as_str()) {
-        bail!("{user} is reserved for a built-in ant (`ants auth builtin {}`); choose another name", builtin.name());
+        bail!(
+            "{user} is reserved for a built-in ant (`ants-server auth builtin {}`); choose another name",
+            builtin.name()
+        );
     }
     if *user == UserId::channel_manager() {
-        bail!("{user} is reserved for the channel manager (`ants auth channel-manager`); choose another name");
+        bail!("{user} is reserved for the channel manager (`ants-server auth channel-manager`); choose another name");
     }
     if *user == UserId::keeper() {
-        bail!("{user} is reserved for the keeper (`ants auth keeper`); choose another name");
+        bail!("{user} is reserved for the keeper (`ants-server auth keeper`); choose another name");
     }
     if *user == UserId::server() {
-        bail!("{user} is reserved for the HTTP service (`ants auth server`); choose another name");
+        bail!("{user} is reserved for the HTTP service (`ants-server auth server`); choose another name");
     }
     if user.as_str() == REVOKED_DEVICES {
         bail!("{user} is reserved for the revocation records of {DEVICES_BUCKET}; choose another name");
     }
     if *user == UserId::signer() {
-        bail!("{user} is reserved for the approval requests of `ants signer`; choose another name");
+        bail!("{user} is reserved for the approval requests of `ants-server signer`; choose another name");
     }
     if user.as_str() == ants_proto::BOOTSTRAP_USER {
-        bail!("{user} is reserved for the public bootstrap credentials (`ants auth bootstrap`); choose another name");
+        bail!(
+            "{user} is reserved for the public bootstrap credentials (`ants-server auth bootstrap`); choose another name"
+        );
     }
     bail!("{user} is a reserved name; choose another name")
 }
 
 /// The comment heading the `server.conf` of the bus.
 const SERVER_CONF_HEADER: &str =
-    "# Written by `ants auth init`. Include it from the server configuration: include \"server.conf\"\n";
+    "# Written by `ants-server auth init`. Include it from the server configuration: include \"server.conf\"\n";
 /// The comment heading a `leaf-server.conf`, which [`is_leaf_server_conf`] tells it by.
-/// The fix of a hub lacking a feature flag the credentials need: both, as the server.conf of `ants auth init` has them.
+/// The fix of a hub lacking a feature flag the credentials need: both, as the server.conf of `ants-server auth init` has them.
 pub(crate) const HUB_FLAGS_FIX: &str = "feature_flags { js_ack_fc_v2: true, js_api_reply_v2: true } in the hub's \
-     nats-server configuration (the server.conf of `ants auth init` has it; whichever feature_flags block comes last, the \
+     nats-server configuration (the server.conf of `ants-server auth init` has it; whichever feature_flags block comes last, the \
      hub's own or server.conf's, replaces the other whole: leave the hub's own out, or keep both flags in it), then restart it: nats-server reloads no change of flags";
 
 /// How the hub takes a new copy of server.conf: a reload, unless the copy changes its feature flags, which
@@ -429,8 +436,8 @@ pub(crate) const RELOAD_SERVER_CONF: &str = "reload it (SIGHUP), or restart it i
      as the first server.conf turning on js_ack_fc_v2 and js_api_reply_v2 does: nats-server rejects such a reload \
      whole, revocations included";
 
-const LEAF_SERVER_CONF_HEADER: &str = "# Written by `ants auth leaf` for a leaf node on a shared cluster: the leaf node's own operator signs these accounts.\n\
-     # Include it from the leaf node's configuration (`ants leaf config` does), and copy it again after a revocation.\n";
+const LEAF_SERVER_CONF_HEADER: &str = "# Written by `ants-server auth leaf` for a leaf node on a shared cluster: the leaf node's own operator signs these accounts.\n\
+     # Include it from the leaf node's configuration (`ants-node leaf config` does), and copy it again after a revocation.\n";
 
 /// The server configuration of an operator, a system account and the colony's two accounts, with `header`, and
 /// `operator_jwt` if given, else a new one, and the feature flags the colony's credentials need of nats-server.
@@ -469,7 +476,7 @@ fn server_conf(keys: &Keys, operator_jwt: Option<&str>, revocations: &Revocation
 }
 
 /// The JWT of the system account, revoking the user keys of `revocations` issued at or before their time. JetStream
-/// needs a system account in operator mode; `ants auth push` connects to it, and leaf nodes join it to hear the pushes.
+/// needs a system account in operator mode; `ants-server auth push` connects to it, and leaf nodes join it to hear the pushes.
 fn system_jwt(keys: &Keys, revocations: &BTreeMap<String, u64>) -> Result<String> {
     let limits = json!({ "conn": -1, "leaf": -1, "subs": -1, "data": -1, "payload": -1, "wildcards": true });
     let mut nats = json!({ "limits": limits, "type": "account", "version": 2 });

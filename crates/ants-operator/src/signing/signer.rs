@@ -109,7 +109,7 @@ pub fn print(request: &AntRequest, event: &Event) {
         match event {
             Event::Retired { revoked, push_error: None } => println!("retired for {asked}: {revoked} keys revoked"),
             Event::Retired { revoked, push_error: Some(e) } => println!(
-                "retired for {asked}: {revoked} keys revoked, but recording or enforcing the revocations failed ({e}): `ants auth push`"
+                "retired for {asked}: {revoked} keys revoked, but recording or enforcing the revocations failed ({e}): `ants-server auth push`"
             ),
             Event::Refused(reason) => println!("refused {asked}: {reason}"),
             other => println!("{asked}: {other:?}"),
@@ -284,7 +284,7 @@ async fn record_holder(approver: &Approver, js_domain: Option<&JsDomain>, holder
     if let Err(e) = put.await {
         tracing::warn!(
             error = format!("{e:#}"),
-            "recording where the account key is failed; `ants init` creates the {MACHINES_BUCKET} bucket"
+            "recording where the account key is failed; `ants-server init` creates the {MACHINES_BUCKET} bucket"
         );
     }
 }
@@ -956,7 +956,7 @@ mod tests {
             let approver =
                 crate::credentials::approver::Approver::connect(&server.url, &team, None, REPEAT).await.unwrap();
             let err = approver.renewal(&renewal_msg(&path)).unwrap_err().to_string();
-            assert!(err.contains("ants signer"), "`ants enroll renew` leaves it to the signer: {err}");
+            assert!(err.contains("ants-server signer"), "`ants-server enroll renew` leaves it to the signer: {err}");
 
             std::fs::write(&config, std::fs::read_to_string(&config).unwrap().replace("\"lead\"", "\"boss\"")).unwrap();
             let renewed_path = server.dir().join("lead-a-renewed.creds");

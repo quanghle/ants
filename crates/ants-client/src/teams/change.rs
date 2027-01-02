@@ -218,7 +218,7 @@ pub fn check_not_human(member: &UserId, humans: &Humans) -> Result<(), TeamError
 pub fn check_owner(owner: &UserId, humans: &Humans) -> Result<(), TeamError> {
     if !humans.contains(owner) {
         return Err(TeamError::Invalid(format!(
-            "{owner} is no human of the bus (`ants auth user {owner} --human`): a team's owner is a human"
+            "{owner} is no human of the bus (`ants-server auth user {owner} --human`): a team's owner is a human"
         )));
     }
     Ok(())

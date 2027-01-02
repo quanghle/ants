@@ -126,7 +126,7 @@ fn a_nats_server_run_by_the_daemon_has_the_daemon_service_as_its_one_owner() {
         worker: None,
     };
     let managed = Some(leaf.as_path());
-    let run_by = format!("{} is run by `ants daemon` ([nats_server] of {})", leaf.display(), config.display());
+    let run_by = format!("{} is run by `ants-node daemon` ([nats_server] of {})", leaf.display(), config.display());
     let checks = check_services(&setup, &mut running(&home), managed);
     let missing = one(&checks, "leaf node service");
     assert_eq!((missing.status, &missing.detail), (Status::Warn, &format!("{run_by}; no daemon service installed")));
@@ -145,8 +145,10 @@ fn a_nats_server_run_by_the_daemon_has_the_daemon_service_as_its_one_owner() {
     let two = one(&checks, "leaf node service");
     assert_eq!(two.status, Status::Fail, "{two}");
     let table = format!("[nats_server] of {}", config.display());
-    let owners =
-        format!("two owners of {}: an ants-nats service runs it, and `ants daemon` too, from {table}", leaf.display());
+    let owners = format!(
+        "two owners of {}: an ants-nats service runs it, and `ants-node daemon` too, from {table}",
+        leaf.display()
+    );
     assert_eq!(two.detail, owners);
     let remove = if cfg!(target_os = "macos") {
         format!(

@@ -688,7 +688,7 @@ pub(crate) async fn react(
     let changed = match nats.me.role {
         Role::Human if remove => reactions::remove(&js, nats.domain, me, &message, &reaction).await?,
         Role::Human => reactions::add(&js, nats.domain, me, &message, &reaction).await?,
-        // An ant's credentials write no reactions: `ants keeper` makes the change once it found the ant reads the
+        // An ant's credentials write no reactions: `ants-server keeper` makes the change once it found the ant reads the
         // message.
         Role::Ant => {
             let change = ReactionChange::new(reaction.clone(), remove);
@@ -699,7 +699,7 @@ pub(crate) async fn react(
                 }
                 Some(ReactionsOutcome::Listed { .. }) => bail!("an answer to another request"),
                 None => bail!(
-                    "no answer about the reaction, so it may not be made: `ants keeper` makes such changes, and \
+                    "no answer about the reaction, so it may not be made: `ants-server keeper` makes such changes, and \
                      none answered"
                 ),
             }

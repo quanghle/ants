@@ -46,7 +46,7 @@ fn a_config_leaving_every_ant_to_another_machine_fails_naming_the_builtin_ones()
     assert_eq!(some.status, Status::Ok, "{some}");
     assert!(some.detail.contains(" lists dev-a; the built-in system-messenger, without credentials at"), "{some}");
     let served = format!(
-        "system-sage.creds here, is left to another machine, unless served with credentials kept elsewhere: ants \
+        "system-sage.creds here, is left to another machine, unless served with credentials kept elsewhere: ants-node \
          daemon --config {} --ant system-sage --creds CREDS",
         config.display()
     );

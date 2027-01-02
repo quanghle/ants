@@ -22,9 +22,9 @@ const FEATURE_FLAGS: [&str; 2] = ["js_ack_fc_v2", "js_api_reply_v2"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    /// It holds the operator and system account seeds: `ants auth init`.
+    /// It holds the operator and system account seeds: `ants-server auth init`.
     SelfHosted,
-    /// It holds the colony's two account seeds only: `ants auth init --shared`.
+    /// It holds the colony's two account seeds only: `ants-server auth init --shared`.
     Shared,
 }
 
@@ -46,7 +46,7 @@ pub struct PublicKeys {
 
 pub(super) fn check_colony(dir: &Path) -> Result<()> {
     if !holds_colony(dir) {
-        bail!("no colony keys ({ACCOUNT_SEED}, {STORE_SEED}) in {}: `ants auth init` makes them", dir.display());
+        bail!("no colony keys ({ACCOUNT_SEED}, {STORE_SEED}) in {}: `ants-server auth init` makes them", dir.display());
     }
     Ok(())
 }
@@ -65,7 +65,7 @@ pub fn public_keys(dir: &Path) -> Result<PublicKeys> {
 
 /// The host spec of the colony in `dir`: its two account keys, what the store account exports (each private, with
 /// `token_req`), what the bus account imports with the activation JWTs the store account's key signs for it, and the
-/// settings a server hosting them needs. A NATS operator signs the two accounts' JWTs from it, as `ants auth push` does
+/// settings a server hosting them needs. A NATS operator signs the two accounts' JWTs from it, as `ants-server auth push` does
 /// for a self-hosted colony.
 pub fn host_spec(dir: &Path) -> Result<Value> {
     check_colony(dir)?;
@@ -125,7 +125,7 @@ mod tests {
 
         let empty = scratch_dir("keys-empty");
         let error = public_keys(&empty).unwrap_err().to_string();
-        assert!(error.contains("ants auth init"), "{error}");
+        assert!(error.contains("ants-server auth init"), "{error}");
         for dir in [hosted, shared, empty] {
             remove_scratch(&dir);
         }

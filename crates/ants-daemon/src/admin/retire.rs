@@ -213,7 +213,7 @@ async fn shrink(
     shrunk: Result<String, Option<String>>,
 ) -> Result<String, Left> {
     let remedy = format!(
-        "until a human runs `ants auth leaf {machine} --remove-ant {ant}` where the account key is and `ants leaf \
+        "until a human runs `ants-server auth leaf {machine} --remove-ant {ant}` where the account key is and `ants-node leaf \
          outbox {machine} --remove-ant {ant}`, they keep {ant}'s rights"
     );
     let left = |why: &str, changed| Left {
@@ -240,7 +240,7 @@ async fn shrink(
 
 fn hint(key: &str) -> String {
     format!(
-        "the ant is unlisted; its key is revoked with `ants auth revoke --key {key} --earlier` where the account key is"
+        "the ant is unlisted; its key is revoked with `ants-server auth revoke --key {key} --earlier` where the account key is"
     )
 }
 

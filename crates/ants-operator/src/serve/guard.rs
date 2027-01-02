@@ -42,7 +42,7 @@ pub(super) fn one_colony(ants: &[Ant], schedules: &[Schedule], host: Option<&Hos
             .collect();
         bail!(
             "the credentials belong to {} bus accounts, so to several colonies: {}; one daemon serves one colony, so \
-             run a separate `ants daemon --config FILE` for each",
+             run a separate `ants-node daemon --config FILE` for each",
             accounts.len(),
             named.join("; ")
         );
@@ -54,7 +54,7 @@ pub(super) fn one_colony(ants: &[Ant], schedules: &[Schedule], host: Option<&Hos
     if !with.is_empty() && !without.is_empty() {
         bail!(
             "{} {} credentials and {} {} none: one daemon serves a colony whose server takes credentials or one whose \
-             server takes none, not both; give every ant and schedule its creds, or run a separate `ants daemon \
+             server takes none, not both; give every ant and schedule its creds, or run a separate `ants-node daemon \
              --config FILE` for those without",
             with.join(", "),
             if with.len() == 1 { "has" } else { "have" },
@@ -125,7 +125,7 @@ mod tests {
         let err =
             format!("{:#}", one_colony(&[ant("dev-a", Some(&a1)), ant("dev-b", Some(&b))], &[], None).unwrap_err());
         assert!(err.contains("2 bus accounts") && err.contains("ant dev-a") && err.contains("ant dev-b"), "{err}");
-        assert!(err.contains("ants daemon --config"), "{err}");
+        assert!(err.contains("ants-node daemon --config"), "{err}");
         let err = format!("{:#}", one_colony(&[ant("dev-a", Some(&a1))], &[], Some(&host(&b))).unwrap_err());
         assert!(err.contains("the host connection") && err.contains("ant dev-a"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();

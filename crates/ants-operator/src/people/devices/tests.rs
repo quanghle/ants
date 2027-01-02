@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::*;
 use crate::test_support::{Server, denied};
 
-/// Issue credentials of `user` in `role` from the bus in `team`, as `ants auth user` does, returning their file's
+/// Issue credentials of `user` in `role` from the bus in `team`, as `ants-server auth user` does, returning their file's
 /// text.
 fn issue(team: &Path, user: &UserId, role: Role) -> String {
     let out = team.join(format!("{user}-{role:?}.creds"));
@@ -154,7 +154,7 @@ fn revocations_of_humans_assistants_ants_and_unknown_keys_are_recorded_and_no_ot
 }
 
 /// Each human puts its own device's entry and no other's, nor a revocation record; an ant reads none of it; a reader
-/// skips the entries it cannot verify and those of revoked keys, which only `ants auth push` records.
+/// skips the entries it cannot verify and those of revoked keys, which only `ants-server auth push` records.
 #[tokio::test]
 async fn humans_publish_their_devices_and_readers_take_only_verified_unrevoked_keys() {
     let Some(server) = Server::start() else { return };

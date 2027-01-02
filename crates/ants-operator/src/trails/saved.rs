@@ -114,7 +114,7 @@ fn usable(name: &TrailName) -> Result<()> {
 /// Save `trail` for the colony, replacing the one of its name; returns the one replaced.
 pub(crate) async fn put(js: &jetstream::Context, trail: &SavedTrail) -> Result<Option<SavedTrail>> {
     let before = get(js, &trail.name).await?;
-    let kv = js.get_key_value(TRAILS_BUCKET).await.context("opening ants_trails (`ants init` creates it)")?;
+    let kv = js.get_key_value(TRAILS_BUCKET).await.context("opening ants_trails (`ants-server init` creates it)")?;
     let payload = serde_json::to_vec(trail)?;
     kv.put(trail.key(), payload.into()).await.with_context(|| format!("saving trail {}", trail.name))?;
     Ok(before)
@@ -158,7 +158,8 @@ pub(crate) struct Purged {
 pub(crate) async fn remove(js: &jetstream::Context, local: &Path, name: &TrailName) -> Result<Purged> {
     let saved = !latest_in(js, TRAILS_BUCKET, &subject::kv(TRAILS_BUCKET, name)).await?.is_empty();
     if saved {
-        let kv = js.get_key_value(TRAILS_BUCKET).await.context("opening ants_trails (`ants init` creates it)")?;
+        let kv =
+            js.get_key_value(TRAILS_BUCKET).await.context("opening ants_trails (`ants-server init` creates it)")?;
         kv.delete(name.as_str()).await.with_context(|| format!("removing trail {name}"))?;
     }
     let tips = super::tips::purge(js, name)

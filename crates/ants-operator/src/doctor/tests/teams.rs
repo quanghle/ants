@@ -136,6 +136,6 @@ async fn the_team_changes_check_tells_whether_the_keeper_answers() {
     let serving = tokio::spawn(keeping);
     let checks = check_team_changes(&loaded.ants, &setup, wait).await;
     let answered = named(&checks, "ant dev-a team changes")[0];
-    assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants keeper answers manage_team"));
+    assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants-server keeper answers manage_team"));
     serving.abort();
 }

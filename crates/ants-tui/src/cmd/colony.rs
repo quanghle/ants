@@ -34,7 +34,7 @@ pub enum ColonyCommand {
         /// The JetStream domain of the colony's hub, if it runs one.
         #[arg(long)]
         js_domain: Option<JsDomain>,
-        /// Where `ants auth`, `ants signer` and `ants doctor` look for the colony's keys without `--dir`.
+        /// Where `ants-server auth`, `ants-server signer` and `ants doctor` look for the colony's keys without `--dir`.
         #[arg(long, value_name = "DIR")]
         auth_dir: Option<PathBuf>,
         /// The daemon config of the colony on this machine, which `ants doctor` reads without `--config`.

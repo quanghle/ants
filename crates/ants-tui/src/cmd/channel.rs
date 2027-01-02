@@ -16,7 +16,7 @@ pub enum ChannelCommand {
         /// Ant that triages the posts of humans that @mention nobody (default: `messenger`).
         #[arg(long, value_parser = crate::channel::parse_ant)]
         messenger: Option<UserId>,
-        /// Ant that owns the channel: it changes the members and the messenger through `ants channel serve`.
+        /// Ant that owns the channel: it changes the members and the messenger through `ants-server channel serve`.
         #[arg(long, value_name = "ANT", value_parser = crate::channel::parse_ant)]
         owner: Option<UserId>,
         /// What the channel is for, up to 1000 characters: each member ant's session on a thread of the channel
@@ -38,7 +38,7 @@ pub enum ChannelCommand {
         /// Hand triage back to `system-messenger` (triage stays on).
         #[arg(long)]
         default_messenger: bool,
-        /// Ant that owns the channel: it changes the members and the messenger through `ants channel serve`.
+        /// Ant that owns the channel: it changes the members and the messenger through `ants-server channel serve`.
         #[arg(long, value_name = "ANT", value_parser = crate::channel::parse_ant, conflicts_with = "no_owner")]
         owner: Option<UserId>,
         /// Leave the channel without an owner.
@@ -123,7 +123,7 @@ pub enum ChannelCommand {
         channel: ChannelId,
     },
     /// Run the channel manager, where no ant runs (on the hub, say), with the credentials of
-    /// `ants auth channel-manager` as --creds: it applies the changes owners ask for, refuses the others, and posts
+    /// `ants-server auth channel-manager` as --creds: it applies the changes owners ask for, refuses the others, and posts
     /// each change in its channel.
     Serve {
         #[command(flatten)]

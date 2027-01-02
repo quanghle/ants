@@ -78,7 +78,7 @@ pub(super) async fn check_ants(ants: &[Ant], harnesses: &Harnesses, setup: &Setu
             }
         };
         let harness = &handshake.harness;
-        let recheck = format!("ants harness check --harness {harness} --config {config}");
+        let recheck = format!("ants-node harness check --harness {harness} --config {config}");
         checks.push(match &handshake.readiness {
             Readiness::Ready { agent } => Check::ok(check, format!("{harness}: {agent}, signed in")),
             Readiness::Missing => {
@@ -105,9 +105,9 @@ pub(super) fn issue(ant: &Ant) -> String {
     let name = &ant.name;
     let domain = ant.js_domain.as_ref().map_or_default(|d| format!(" --js-domain {d}"));
     if let Some(builtin) = ant.builtin {
-        return format!("ants auth builtin {}{domain} on the machine holding the account keys", builtin.name());
+        return format!("ants-server auth builtin {}{domain} on the machine holding the account keys", builtin.name());
     }
-    format!("ants auth user {name}{domain} on the machine holding the account keys, or ants add {name}")
+    format!("ants-server auth user {name}{domain} on the machine holding the account keys, or ants-node add {name}")
 }
 
 /// An ant's credentials: an ant's, or an assistant's, of its name, issued for the JetStream domain it uses.
@@ -143,7 +143,7 @@ fn check_ant_creds(ant: &Ant, now: u64) -> Check {
                 );
                 let by = ant.added_by.as_ref().map_or_default(|m| format!(" and lists {m} among the managers"));
                 let fix = format!(
-                    "the daemon asks `ants signer` on the machine holding the account key, which must run, have the                      ant's template in its config file{by}; or `ants renew {}`",
+                    "the daemon asks `ants-server signer` on the machine holding the account key, which must run, have the                      ant's template in its config file{by}; or `ants renew {}`",
                     path.display()
                 );
                 return Check::warn(check, detail, vec![fix]);
@@ -156,8 +156,8 @@ fn check_ant_creds(ant: &Ant, now: u64) -> Check {
                     creds::time(finding.expires_at.unwrap_or_default())
                 );
                 let fix = format!(
-                    "`ants retire {name}` (or its manager's `retire_ant`), then its manager's `request_ant` again; \
-                     `ants auth user` would issue credentials outside the template"
+                    "`ants-node retire {name}` (or its manager's `retire_ant`), then its manager's `request_ant` again; \
+                     `ants-server auth user` would issue credentials outside the template"
                 );
                 return Check::fail(check, detail, vec![fix]);
             }
@@ -196,7 +196,7 @@ pub(super) fn check_host(host: &config::HostSettings, ants: &[Ant], hostname: &s
 /// How to give `machine` host credentials.
 fn issue_host(machine: &Machine) -> String {
     format!(
-        "ants auth host {machine} on the machine holding the account keys, then copy them to \
+        "ants-server auth host {machine} on the machine holding the account keys, then copy them to \
          ~/.config/ants/auth/host.creds here, or name them in `creds` of [host]"
     )
 }
@@ -244,7 +244,7 @@ pub(super) fn check_sense_kept(
         Some(path) => {
             use crate::service::{Action, Service, manual_active};
             format!(
-                "reload `ants daemon` with SIGHUP, or its service ({}), for sense to link with the host credentials \
+                "reload `ants-node daemon` with SIGHUP, or its service ({}), for sense to link with the host credentials \
                  at {}",
                 manual_active(Service::Daemon, Action::Reload),
                 path.display()
@@ -578,7 +578,7 @@ async fn check_ant_reactions(ant: &Ant, setup: &Setup, wait: Duration) -> Check 
     };
     let within = format!("within {}s", wait.as_secs());
     let keeper =
-        "ants keeper with the credentials of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
+        "ants-server keeper with the credentials of `ants-server auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
                   as a service)"
             .to_owned();
     match (listed, changed) {
@@ -596,13 +596,13 @@ async fn check_ant_reactions(ant: &Ant, setup: &Setup, wait: Duration) -> Check 
         }
         (None, None) => {
             let detail = format!("nothing answers its reactions requests {within}: list_reactions and react fail");
-            let webhook = "or, for list_reactions only, ants webhook serve with a [[human]] entry".to_owned();
+            let webhook = "or, for list_reactions only, ants-server webhook serve with a [[human]] entry".to_owned();
             Check::warn(check, detail, vec![keeper, webhook])
         }
     }
 }
 
-/// Whether `ants keeper` answers each ant's trail saves, which its MCP save_trail and remove_trail make: asked as the
+/// Whether `ants-server keeper` answers each ant's trail saves, which its MCP save_trail and remove_trail make: asked as the
 /// ant, where its daemon connects, to remove a trail at stream sequence 0, which no trail is at, so nothing changes. An
 /// ant without credentials, on an open server, asks no one: its daemon writes the saved trails itself.
 pub(super) async fn check_trail_saves(ants: &[Ant], setup: &Setup, wait: Duration) -> Vec<Check> {
@@ -624,14 +624,14 @@ async fn check_ant_trail_saves(ant: &Ant, setup: &Setup, wait: Duration) -> Chec
     let probe = TrailChange::Remove { name: "doctor-probe".parse().expect("a trail name"), last: 0 };
     match keeper::request_within(&client, &SaveTrailRequest::new(ant.name.clone(), probe), wait).await {
         Ok(Some(SaveTrailOutcome::Refused { why })) => {
-            Check::warn(check, format!("ants keeper refuses the ant's trail saves: {why}"), Vec::new())
+            Check::warn(check, format!("ants-server keeper refuses the ant's trail saves: {why}"), Vec::new())
         }
-        Ok(Some(_)) => Check::ok(check, "ants keeper answers save_trail and remove_trail"),
+        Ok(Some(_)) => Check::ok(check, "ants-server keeper answers save_trail and remove_trail"),
         Ok(None) => Check::warn(
             check,
             format!("nothing answers its trail saves within {}s: save_trail and remove_trail fail", wait.as_secs()),
             vec![
-                "ants keeper with the credentials of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
+                "ants-server keeper with the credentials of `ants-server auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
                  as a service)"
                     .to_owned(),
             ],
@@ -643,8 +643,8 @@ async fn check_ant_trail_saves(ant: &Ant, setup: &Setup, wait: Duration) -> Chec
 /// The kind of process that answered a reactions request, as a user-facing name.
 pub(super) fn responder(responder: ReactionsResponder) -> &'static str {
     match responder {
-        ReactionsResponder::Keeper => "ants keeper",
-        ReactionsResponder::Webhook => "ants webhook serve",
+        ReactionsResponder::Keeper => "ants-server keeper",
+        ReactionsResponder::Webhook => "ants-server webhook serve",
     }
 }
 

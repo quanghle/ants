@@ -16,7 +16,7 @@ use crate::credentials::{enroll, issued};
 use crate::service::{Action, Outcome, Service, Services, failure};
 use crate::webhook::{self, Config, Listing};
 
-/// The senders `ants webhook add --preset` sets a webhook up for.
+/// The senders `ants-server webhook add --preset` sets a webhook up for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Preset {
     /// GitHub: `X-Hub-Signature-256` (HMAC-SHA256), one event per `X-GitHub-Delivery`.
@@ -115,8 +115,8 @@ pub struct AddArgs {
     /// Where to write the webhook's credentials (default: ~/.config/ants/auth/<name>.creds, or <dir>/<name>.creds).
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Ask for the credentials over NATS with these enrollment credentials (`ants auth enroll NAME`), and wait for
-    /// `ants enroll approve NAME --webhook --to ANT` (or `--channel CHANNEL`) on the machine holding the account key,
+    /// Ask for the credentials over NATS with these enrollment credentials (`ants-server auth enroll NAME`), and wait for
+    /// `ants-server enroll approve NAME --webhook --to ANT` (or `--channel CHANNEL`) on the machine holding the account key,
     /// instead of issuing them with the account key here.
     #[arg(long, value_name = "CREDS", conflicts_with = "dir")]
     pub enroll: Option<PathBuf>,
@@ -125,7 +125,7 @@ pub struct AddArgs {
     pub hub: Option<String>,
 }
 
-/// Run `ants webhook add` with the global `--nats` and `--js-domain`.
+/// Run `ants-server webhook add` with the global `--nats` and `--js-domain`.
 pub async fn add(args: AddArgs, nats: &str, js_domain: Option<&JsDomain>) -> Result<()> {
     let name = &args.name;
     auth::check_not_reserved(name)?;
@@ -213,7 +213,7 @@ async fn credentials(
         Some(enrollment) => {
             let user = KeyPair::new_user();
             eprintln!(
-                "asking for the credentials of {name} ({}); approve with `ants enroll approve {name} --webhook {}`",
+                "asking for the credentials of {name} ({}); approve with `ants-server enroll approve {name} --webhook {}`",
                 user.public_key(),
                 destination_flag(destination)
             );
@@ -231,10 +231,10 @@ async fn credentials(
 /// Reload the webhook service to serve `name`, listed in the config file `path`, and print how that went.
 fn reload(name: &UserId, path: &Path) {
     match Services::local().apply(Service::Webhook, Action::Reload, path) {
-        Outcome::Done(command) => println!("ants webhook serve reloaded to serve {name} ({command})"),
+        Outcome::Done(command) => println!("ants-server webhook serve reloaded to serve {name} ({command})"),
         Outcome::NotRunning => println!("the webhook service is not running; it serves {name} once started"),
         outcome => println!(
-            "{}a running `ants webhook serve --config {}` serves {name} within seconds, or at once on SIGHUP ({})",
+            "{}a running `ants-server webhook serve --config {}` serves {name} within seconds, or at once on SIGHUP ({})",
             failure(outcome),
             path.display(),
             crate::service::manual(Service::Webhook, Action::Reload)
@@ -356,7 +356,7 @@ fn check(text: &str, entry: &str, path: &Path) -> Result<()> {
     Config::parse(entry, path, &home, |_| None).map(drop)
 }
 
-/// The flag of `destination`, as `ants auth user --webhook` takes it.
+/// The flag of `destination`, as `ants-server auth user --webhook` takes it.
 fn destination_flag(destination: &Destination) -> String {
     match destination {
         Destination::Ant(ant) => format!("--to {ant}"),

@@ -173,7 +173,7 @@ fn failing_line(e: &ColonyEntry, now: DateTime<Utc>) -> Option<String> {
     let failing = e.failing.as_ref()?;
     let wait = format!("messages to {} wait, spending no attempts", e.ant);
     Some(format!(
-        "{}: harness {} failing to start for {} ({}); {}. Run `ants harness check --harness {}` on {}.",
+        "{}: harness {} failing to start for {} ({}); {}. Run `ants-node harness check --harness {}` on {}.",
         e.ant,
         e.harness,
         short(since(failing.since, now)),

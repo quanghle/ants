@@ -15,7 +15,7 @@ async fn a_fresh_hub_is_missing_its_stream_until_init() {
     assert_eq!(named(&checks, "jetstream")[0].status, Status::Ok, "{checks:#?}");
     let hub = named(&checks, "hub");
     let stream = hub.iter().find(|c| c.detail == format!("stream {STREAM} is missing")).expect("missing stream");
-    assert_eq!((stream.status, stream.fix.as_slice()), (Status::Fail, ["ants init".to_owned()].as_slice()));
+    assert_eq!((stream.status, stream.fix.as_slice()), (Status::Fail, ["ants-server init".to_owned()].as_slice()));
     assert_eq!(named(&checks, "config")[0].status, Status::Skip);
     assert_eq!(named(&checks, "leaf")[0].status, Status::Skip);
 
@@ -23,7 +23,7 @@ async fn a_fresh_hub_is_missing_its_stream_until_init() {
     let rights = Rights::from_creds(setup.creds.as_deref()).unwrap();
     hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
     let checks = Box::pin(run(&setup)).await;
-    // No `ants keeper` runs here, so the human's task changes go unanswered; all else is sound.
+    // No `ants-server keeper` runs here, so the human's task changes go unanswered; all else is sound.
     let (keeper, rest): (Vec<_>, Vec<_>) = checks.iter().partition(|c| c.check == "task changes");
     assert!(rest.iter().all(|c| matches!(c.status, Status::Ok | Status::Skip)), "{checks:#?}");
     assert!(keeper.iter().all(|c| c.detail.starts_with("nothing answers the human's task changes")), "{keeper:#?}");
@@ -49,7 +49,7 @@ async fn a_bucket_allowing_rollups_fails_the_hub_check_until_init() {
     assert_eq!(hub.len(), 1, "{checks:#?}");
     assert_eq!(hub[0].status, Status::Fail);
     assert!(hub[0].detail.starts_with("bucket ants_trail_runs allows rollups"), "{}", hub[0]);
-    assert_eq!(hub[0].fix, ["ants init"]);
+    assert_eq!(hub[0].fix, ["ants-server init"]);
     hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
     let checks = Box::pin(run(&setup)).await;
     assert_eq!(named(&checks, "hub")[0].status, Status::Ok, "{checks:#?}");

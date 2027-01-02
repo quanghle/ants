@@ -1,6 +1,6 @@
 //! The humans the config file names: its top-level `human`, an ant's own `human` and each `stand_in`, each of which
 //! escalations and tool requests fall back on, read from the file, not the hub. A human revoked whole
-//! (`ants auth revoke`) is out of `ants_humans`, yet still named there until the file changes.
+//! (`ants-server auth revoke`) is out of `ants_humans`, yet still named there until the file changes.
 
 use std::path::Path;
 
@@ -59,7 +59,7 @@ pub(super) fn findings(named: &[(String, UserId)], humans: &Humans, path: &Path)
     let mut checks = Vec::new();
     for (key, human) in named.iter().filter(|(_, human)| !humans.contains(human)) {
         let detail = format!(
-            "{key} in {config} names {human}, not a human of the bus ({HUMANS_BUCKET} has no entry, as after `ants auth \
+            "{key} in {config} names {human}, not a human of the bus ({HUMANS_BUCKET} has no entry, as after `ants-server auth \
              revoke {human}`): the escalations and tool requests falling back on {human} reach no human"
         );
         let fix = vec![

@@ -645,7 +645,7 @@ pub fn moved_line(ant: &UserId, mark: &ants_proto::MovedMark, now: DateTime<Utc>
         ),
         None => format!(
             "{ant} was moved to another bus by {by} {ago}: no daemon serves it; `ants ant unseal {ant}` undoes the \
-             move, `ants auth revoke {ant}` ends it on this bus"
+             move, `ants-server auth revoke {ant}` ends it on this bus"
         ),
     }
 }
@@ -684,6 +684,16 @@ mod tests {
             withdrawn_by: None,
             withdrawn_for: None,
         }
+    }
+
+    #[test]
+    fn a_moved_ant_names_the_service_command_that_revokes_it() {
+        let mark = ants_proto::MovedMark { at: at(1), by: user("alice"), moving: None };
+        let shown = moved_line(&user("dev-a"), &mark, at(2));
+        assert!(
+            shown.contains("`ants ant unseal dev-a`") && shown.contains("`ants-server auth revoke dev-a`"),
+            "{shown}"
+        );
     }
 
     #[test]

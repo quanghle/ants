@@ -1,7 +1,7 @@
 //! The registry of the user keys the bus issued.
 //!
 //! Every user key the auth directory issues or signs is recorded in [`ISSUED`], one JSON object per line, so that
-//! `ants auth revoke NAME` finds all the keys of a name: a human may hold credentials on several devices, and
+//! `ants-server auth revoke NAME` finds all the keys of a name: a human may hold credentials on several devices, and
 //! enrollment and re-issued credentials add more.
 
 use std::collections::BTreeSet;
@@ -102,7 +102,7 @@ pub struct Issued {
     /// signed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubAccount>,
-    /// Why `ants signer` signed a registered device; none for credentials `ants auth` issued.
+    /// Why `ants signer` signed a registered device; none for credentials `ants-server auth` issued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
     /// When revoking every key of the name withdrew the approval grant of a registered device (seconds since the
@@ -232,7 +232,7 @@ pub fn standing_approval(issued: &[Issued], name: &str, github: u64) -> Option<G
 }
 
 /// The live keys in `dir` that `keys` were renewed from ([`Issued::renewed_from`]), and those they were renewed from in
-/// turn, back to the first: what `ants auth revoke --key K --earlier` revokes besides K, so that no earlier
+/// turn, back to the first: what `ants-server auth revoke --key K --earlier` revokes besides K, so that no earlier
 /// credentials of the holder stay valid.
 pub fn renewed_from(dir: &Path, keys: &[String]) -> Result<Vec<String>> {
     let issued = issued(dir)?;

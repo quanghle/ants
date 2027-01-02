@@ -38,7 +38,7 @@ pub struct Renewed {
 /// had, if it had an expiry. A human's credentials without an encryption key bind `xkey`, generated on the device,
 /// when given; credentials of others, a web device's, or those with a key already, refuse one. A web device's stay a
 /// web device's ([`WEB_TAG`], [`Permissions::for_web`]). Recorded in the registry as renewed from the earlier key
-/// ([`Issued::renewed_from`]), with a leaf node's members ([`crate::node::members`]), so a later `ants auth leaf`
+/// ([`Issued::renewed_from`]), with a leaf node's members ([`crate::node::members`]), so a later `ants-server auth leaf`
 /// keeps them.
 ///
 /// Refused for credentials of another account, expired or revoked ones, enrollment and leaf system credentials, and
@@ -100,7 +100,7 @@ fn renew_as(
     }
     let now = now()?;
     if claims.exp.is_some_and(|exp| exp <= now) {
-        bail!("the credentials of {} expired; issue new ones with `ants auth`", claims.name);
+        bail!("the credentials of {} expired; issue new ones with `ants-server auth`", claims.name);
     }
     let revoked = revoke::revoked(dir)?;
     if revoked.iter().any(|r| r.key == claims.sub) {
@@ -125,7 +125,7 @@ fn renew_as(
     let xkey = finding.xkey.clone().or_else(|| xkey.cloned());
     let issued = issued::issued(dir)?;
     let kind = registry_kind(&finding.kind)
-        .with_context(|| format!("{} cannot be renewed: issue new ones with `ants auth`", finding.holder()))?;
+        .with_context(|| format!("{} cannot be renewed: issue new ones with `ants-server auth`", finding.holder()))?;
     if issued.iter().any(|i| i.key == public_key && (i.name != claims.name || i.kind != kind)) {
         bail!("the new key {public_key} was issued to other credentials; generate a new one");
     }

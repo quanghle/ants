@@ -13,13 +13,14 @@ pub(crate) async fn run(nats: &Nats<'_>, identities_restored: bool) -> Result<()
     Ok(())
 }
 
-/// `ants init`: create the hub's stream and buckets that are missing, register the human of the credentials and put
+/// `ants-server init`: create the hub's stream and buckets that are missing, register the human of the credentials and put
 /// the user JWT of its device in the directory of encryption keys.
 /// Returns what was done, a line each.
 pub(crate) async fn hub(nats: &Nats<'_>, identities_restored: bool) -> Result<Vec<String>> {
     let (_, js) = nats.connect_only("ants-cli").await?;
     let fixed = hub::init(&js, |subject| nats.rights.may_publish(subject)).await;
-    let fixed = fixed.context("`ants init` needs a human's credentials (`ants auth user NAME --human`)")?;
+    let fixed =
+        fixed.context("`ants-server init` needs a human's credentials (`ants-server auth user NAME --human`)")?;
     let mut lines: Vec<String> = fixed.iter().map(hub::Finding::fixed).collect();
     humans::register_or_warn(&js, &nats.me).await;
     if let Some(own) = &nats.own_device {

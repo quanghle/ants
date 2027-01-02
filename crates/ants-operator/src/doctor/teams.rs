@@ -131,7 +131,7 @@ pub(super) fn findings(
     checks
 }
 
-/// Whether `ants keeper` answers each ant's team changes, which its MCP manage_team makes: asked as the ant, where its
+/// Whether `ants-server keeper` answers each ant's team changes, which its MCP manage_team makes: asked as the ant, where its
 /// daemon connects, to change a team at stream sequence 0, which the keeper answers without changing anything (as
 /// changed, when the directory is written at all, else as no such team). An ant without credentials, on an open
 /// server, asks no one: its daemon changes the teams itself.
@@ -159,7 +159,7 @@ async fn check_ant_team_changes(ant: &Ant, setup: &Setup, wait: Duration) -> Che
     );
     let keeper = || {
         vec![
-            "ants keeper with the credentials of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
+            "ants-server keeper with the credentials of `ants-server auth keeper` (scripts/install-units.sh --keeper-only CREDS runs it \
              as a service)"
                 .to_owned(),
         ]
@@ -167,13 +167,13 @@ async fn check_ant_team_changes(ant: &Ant, setup: &Setup, wait: Duration) -> Che
     match keeper::request_within(&client, &probe, wait).await {
         Ok(Some(TeamAdminOutcome::Refused { refusal: TeamRefusal::NoDirectory })) => Check::warn(
             check,
-            format!("ants keeper answers, but the bus keeps no {TEAMS_BUCKET}: manage_team fails"),
-            vec!["ants init".to_owned()],
+            format!("ants-server keeper answers, but the bus keeps no {TEAMS_BUCKET}: manage_team fails"),
+            vec!["ants-server init".to_owned()],
         ),
         Ok(Some(TeamAdminOutcome::Refused {
             refusal: refusal @ (TeamRefusal::Expired | TeamRefusal::Unreadable { .. } | TeamRefusal::Invalid { .. }),
-        })) => Check::warn(check, format!("ants keeper refuses the ant's team changes: {refusal}"), Vec::new()),
-        Ok(Some(_)) => Check::ok(check, "ants keeper answers manage_team"),
+        })) => Check::warn(check, format!("ants-server keeper refuses the ant's team changes: {refusal}"), Vec::new()),
+        Ok(Some(_)) => Check::ok(check, "ants-server keeper answers manage_team"),
         Ok(None) => Check::warn(
             check,
             format!("nothing answers its team changes within {}s: manage_team fails", wait.as_secs()),

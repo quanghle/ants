@@ -102,7 +102,7 @@ async fn task_keeper_graced(server: &Server, grace: Duration) -> tokio::task::Jo
     tokio::spawn(async move { keeper::serve_awaiting_announcements(client, js, None, None, grace).await })
 }
 
-/// The channel manager serving on its own credentials (`ants auth channel-manager`), the grants of `human` checked.
+/// The channel manager serving on its own credentials (`ants-server auth channel-manager`), the grants of `human` checked.
 async fn channel_manager(server: &Server, human: &UserId) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let creds = server.dir().join("channel-manager.creds");
     issue_channel_manager(&server.dir().join("auth"), None, &creds).unwrap();

@@ -33,7 +33,7 @@ mod live;
 mod tty;
 mod tui;
 
-// Services: `ants daemon` and its schedules, the services' units and reloads, webhooks and notifications.
+// Services: `ants-node daemon` and its schedules, the services' units and reloads, webhooks and notifications.
 mod notify;
 mod reload;
 mod role_args;

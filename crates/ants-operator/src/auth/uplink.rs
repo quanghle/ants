@@ -127,7 +127,7 @@ pub fn leaf_system_creds(uplink: &Path) -> PathBuf {
 }
 
 /// Write to `out` the credentials of the system account for the second uplink of `machine`'s leaf node, through which
-/// the account updates `ants auth push` sends the hub reach the leaf: they hear those of `account` only, answer only
+/// the account updates `ants-server auth push` sends the hub reach the leaf: they hear those of `account` only, answer only
 /// the push ([`push::PUSH_INBOX`]), and connect only as a leaf node. They also let the leaf's `full` resolver ask
 /// the hub's for the accounts it holds ([`PACK_REQUEST`]) and hear the answers on the leaf's own system inbox only
 /// ([`system_inbox`]), which catches a leaf up on the pushes it missed while offline. They expire at `exp`, if ever.

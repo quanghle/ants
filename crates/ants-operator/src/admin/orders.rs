@@ -34,7 +34,9 @@ pub(crate) const POLL: Duration = if cfg!(test) { Duration::from_millis(10) } el
 fn admin_creds<'a>(nats: &Nats<'a>) -> Result<&'a Path> {
     match nats.creds {
         Some(creds) if nats.me.role.is_human() && nats.device.is_some() => Ok(creds),
-        _ => bail!("an admin order needs a human device's admin credentials (`ants auth user NAME --human --admin`)"),
+        _ => bail!(
+            "an admin order needs a human device's admin credentials (`ants-server auth user NAME --human --admin`)"
+        ),
     }
 }
 
@@ -179,7 +181,7 @@ impl Admin {
         let (jwt, key) = auth::read_creds(creds)?;
         if !carries_admin(&jwt, creds)? {
             bail!(
-                "the credentials of {} carry no admin role: `ants auth user NAME --human --admin` issues them",
+                "the credentials of {} carry no admin role: `ants-server auth user NAME --human --admin` issues them",
                 self.id
             );
         }

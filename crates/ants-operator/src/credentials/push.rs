@@ -1,6 +1,6 @@
 //! The revocations of a colony enforced in its cluster: [`push`] sends the JWTs of the accounts with their
 //! revocations to a server through its system account, and `push_and_report` prints what was applied where, and how
-//! to apply it otherwise, as `ants auth push` does and every command that revokes credentials after it. A colony on a
+//! to apply it otherwise, as `ants-server auth push` does and every command that revokes credentials after it. A colony on a
 //! shared cluster, which holds no system account key, tells its host over HTTPS instead (`host`). Either way, the
 //! revocations are recorded in the devices bucket first, with the colony's keys alone.
 
@@ -216,7 +216,7 @@ async fn enforce(url: &str, dir: &Path, revocation_url: Option<&str>, say: &mut 
     let sent = host::send(dir, &host, &revocations).await.with_context(|| {
         format!(
             "the host was not told of the revocations, which stay recorded in {DEVICES_BUCKET} and {}: tell it with \
-             `ants auth push --nats URL` once its endpoint is in reach",
+             `ants-server auth push --nats URL` once its endpoint is in reach",
             dir.join(REVOKED).display()
         )
     })?;
@@ -274,14 +274,14 @@ async fn push_accounts(url: &str, dir: &Path, say: &mut Say) -> Result<()> {
                 )),
             }
             say.line(
-                "leaf nodes not listed (offline, or with no system account uplink) did not apply it: run `ants auth \
+                "leaf nodes not listed (offline, or with no system account uplink) did not apply it: run `ants-server auth \
                  push` again once they are connected, unless the hub keeps it (they then catch up within 10 s of \
                  reconnecting)",
             );
             Ok(())
         }
         Err(e) => Err(e.context(format!(
-            "the account was not pushed to {url}; the revocations stay in {}: push them with `ants auth push \
+            "the account was not pushed to {url}; the revocations stay in {}: push them with `ants-server auth push \
              --nats URL` once the hub is in reach, or copy server.conf to the hub and {}",
             dir.display(),
             auth::RELOAD_SERVER_CONF
@@ -292,7 +292,7 @@ async fn push_accounts(url: &str, dir: &Path, say: &mut Say) -> Result<()> {
 async fn record_pushed(url: &str, domain: Option<&JsDomain>, dir: &Path) -> Result<devices::Recorded> {
     devices::record_revocations(url, domain, dir).await.with_context(|| {
         format!(
-            "revocations are not all recorded in {DEVICES_BUCKET}: run `ants auth push --nats URL` again once the \
+            "revocations are not all recorded in {DEVICES_BUCKET}: run `ants-server auth push --nats URL` again once the \
              hub is in reach"
         )
     })

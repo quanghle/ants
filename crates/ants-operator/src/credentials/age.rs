@@ -1,5 +1,5 @@
 //! Passphrase encryption in the age v1 file format (age-encryption.org/v1, with its scrypt recipient and ASCII
-//! armor), for `ants auth backup`: `age -d` decrypts what [`encrypt`] writes, and [`decrypt`] reads what `age -p`
+//! armor), for `ants-server auth backup`: `age -d` decrypts what [`encrypt`] writes, and [`decrypt`] reads what `age -p`
 //! writes, armored or not.
 //!
 //! A random file key encrypts the payload, in chunks of 64 KiB with ChaCha20-Poly1305 (the STREAM construction);
@@ -73,7 +73,7 @@ pub fn encrypt(plaintext: &[u8], passphrase: &[u8], work_factor: u8) -> Result<S
 /// with a [`Refused`].
 pub fn decrypt(file: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
     let binary = dearmor(file)?;
-    let not_age = || anyhow!("not a file encrypted with a passphrase by ants auth backup or age");
+    let not_age = || anyhow!("not a file encrypted with a passphrase by ants-server auth backup or age");
     let mac_at = binary.windows(5).position(|w| w == b"\n--- ").ok_or_else(not_age)?;
     let header = std::str::from_utf8(&binary[..mac_at + 4]).map_err(|_| not_age())?;
     let rest = &binary[mac_at + 5..];

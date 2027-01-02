@@ -133,7 +133,7 @@ impl Server {
         self.creds_in(user, None)
     }
 
-    /// Credentials of `user` issued for `domain`, as `ants auth user` without `--human` does.
+    /// Credentials of `user` issued for `domain`, as `ants-server auth user` without `--human` does.
     pub(crate) fn creds_in(&self, user: &UserId, domain: Option<&JsDomain>) -> PathBuf {
         let suffix = domain.map_or_default(|d| format!("-{d}"));
         let out = self.dir().join(format!("{user}{suffix}.creds"));

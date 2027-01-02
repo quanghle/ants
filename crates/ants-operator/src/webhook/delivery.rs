@@ -106,7 +106,7 @@ impl Bus {
                 Ok(false) => format!("no bucket {WEBHOOKS_BUCKET}"),
                 Err(e) => format!("{e:#}"),
             };
-            tracing::warn!(user = %name, error, retry_in = ?delay, "no bucket {WEBHOOKS_BUCKET} yet: `ants init` creates it");
+            tracing::warn!(user = %name, error, retry_in = ?delay, "no bucket {WEBHOOKS_BUCKET} yet: `ants-server init` creates it");
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(30));
         }

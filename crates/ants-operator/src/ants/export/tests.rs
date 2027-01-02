@@ -176,6 +176,8 @@ async fn an_ant_moves_to_another_bus_with_its_identity_and_memories() {
     let (record, _) = read(&kv, &p("dev-a")).await.unwrap();
     let mark = record.unwrap().moved.expect("--move marks the ant moved");
     assert_eq!(mark.by, alice);
+    let moved = moved_line(&p("dev-a"), &mark, Utc::now());
+    assert!(moved.contains("`ants ant unseal dev-a`") && moved.contains("`ants-server auth revoke dev-a`"), "{moved}");
     let exported: Export = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!((exported.ants_ant, &exported.identity), (VERSION, &identity), "unmarked, and without this bus's times");
     let settings = Settings {
@@ -205,7 +207,10 @@ async fn an_ant_moves_to_another_bus_with_its_identity_and_memories() {
     let err = import(&[]).await.unwrap_err().to_string();
     assert!(err.contains("holds an ant named dev-a"), "{err}");
     let err = import(&["--as", "dev-b"]).await.unwrap_err().to_string();
-    assert!(err.contains("holds this ant already, as dev-a"), "{err}");
+    assert!(
+        err.contains("holds this ant already, as dev-a") && err.contains("`ants-server auth revoke dev-a`"),
+        "{err}"
+    );
     crate::test_support::put_team(&js, "crew").await;
     let err = import(&["--as", "crew"]).await.unwrap_err().to_string();
     assert!(err.contains("the name crew is taken by a team"), "{err}");

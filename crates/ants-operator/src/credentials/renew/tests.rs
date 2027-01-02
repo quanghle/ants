@@ -398,7 +398,7 @@ fn expired_and_enrollment_credentials_name_their_renewal_on_the_team_key_machine
     auth::issue_enrollment(&team, &p("dev-a"), Duration::from_secs(60), &enrollment).unwrap();
     let (jwt, _) = auth::read_creds(&enrollment).unwrap();
     let err = renewable(&enrollment, &jwt).unwrap_err().to_string();
-    assert!(err.contains("are not renewed over NATS") && err.contains("`ants auth enroll dev-a`"), "{err}");
+    assert!(err.contains("are not renewed over NATS") && err.contains("`ants-server auth enroll dev-a`"), "{err}");
     let ant = dir.join("dev-a.creds");
     crate::test_support::issue(&team, &p("dev-a"), Role::Ant, None, &ant).unwrap();
     let (jwt, _) = auth::read_creds(&ant).unwrap();
@@ -418,12 +418,15 @@ async fn credentials_that_cannot_publish_their_renewal_fail_at_once_naming_how_t
     let (jwt, _) = auth::read_creds(&forge).unwrap();
     let (_, finding) = renewable(&forge, &jwt).unwrap();
     let err = may_carry(&forge, &finding, &forge, &jwt).unwrap_err().to_string();
-    assert!(err.contains("forge anthub") && err.contains("`ants auth user anthub --forge --js-domain hub`"), "{err}");
+    assert!(
+        err.contains("forge anthub") && err.contains("`ants-server auth user anthub --forge --js-domain hub`"),
+        "{err}"
+    );
     // `ants renew` and every caller of `request` fail before connecting: no server listens at this URL.
     let renewal = Renewal { creds: &forge, user: &KeyPair::new_user(), xkey: None };
     let asked = timeout(WAIT, request("nats://127.0.0.1:1", &forge, renewal, keystore::os(), REPEAT, pending()));
     let err = format!("{:#}", asked.await.expect("fails at once").unwrap_err());
-    assert!(err.contains("`ants auth user anthub --forge --js-domain hub`"), "{err}");
+    assert!(err.contains("`ants-server auth user anthub --forge --js-domain hub`"), "{err}");
 
     let (ant, other) = (dir.join("dev-a.creds"), dir.join("dev-b.creds"));
     crate::test_support::issue(&team, &p("dev-a"), Role::Ant, None, &ant).unwrap();

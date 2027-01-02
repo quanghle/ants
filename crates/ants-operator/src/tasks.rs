@@ -165,7 +165,7 @@ pub fn outcome(outcome: Option<TaskOutcome>) -> Result<(TaskId, u64)> {
         Some(TaskOutcome::Refused { refusal: r }) => bail!(refusal(&r)),
         Some(_) => bail!("unexpected blocker ledger answer to a task change"),
         None => bail!(
-            "nothing answered within {}: `ants keeper` changes the tasks, and `ants doctor` checks whether it \
+            "nothing answered within {}: `ants-server keeper` changes the tasks, and `ants doctor` checks whether it \
              answers",
             short(TASKADM_WAIT)
         ),

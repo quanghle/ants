@@ -107,7 +107,7 @@ fn the_file_names_the_machine_as_the_host_connection_would() {
         );
         let err = format!("{:#}", listing(&with_creds, "--ant system-messenger").unwrap_err());
         assert!(
-            err.contains("`ants auth builtin messenger`") && err.contains("or serve the system-messenger where"),
+            err.contains("`ants-server auth builtin messenger`") && err.contains("or serve the system-messenger where"),
             "{err}"
         );
     }
@@ -146,7 +146,7 @@ fn without_a_host_connection_sense_links_with_the_host_credentials_where_the_ant
     let Some(SenseLink::Own(own)) = link(Some(settings.clone()), &authed) else { panic!("a link of its own") };
     assert_eq!((&own.creds, own.nats.as_str()), (&creds, "nats://hub:4222"));
     let Some(SenseLink::Off(why)) = link(None, &authed) else { panic!("no link without host credentials") };
-    assert!(why.contains("no host credentials on box") && why.contains("`ants auth host box`"), "{why}");
+    assert!(why.contains("no host credentials on box") && why.contains("`ants-server auth host box`"), "{why}");
     let anonymous = [config("dev-a", false, Setting::Sense)];
     let Some(SenseLink::Own(own)) = link(None, &anonymous) else { panic!("a link as no one") };
     assert_eq!((own.creds, own.nats.as_str()), (None, "nats://cli:4222"), "no authentication: connected as no one");
@@ -248,7 +248,8 @@ fn flags_override_the_picked_ant() {
     let err = pick(all.clone(), &left, &args("--ant system-sage"), path).unwrap_err().to_string();
     assert!(err.contains("no credentials of the built-in system-sage at auth/system-sage.creds"), "{err}");
     assert!(
-        err.contains("`ants auth builtin sage`") && err.contains("pass them with --creds, or serve the system-sage"),
+        err.contains("`ants-server auth builtin sage`")
+            && err.contains("pass them with --creds, or serve the system-sage"),
         "{err}"
     );
     assert_eq!(pick(all.clone(), &left, &args(""), path).unwrap(), all, "the others serve all the same");

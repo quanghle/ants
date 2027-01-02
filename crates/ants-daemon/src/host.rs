@@ -1,5 +1,5 @@
 //! A machine's host connection: one NATS connection per daemon serving a whole config file, with the machine's host
-//! credentials (`ants auth host`), apart from its ants' own. It keeps the machine's [`MachineRecord`] in
+//! credentials (`ants-server auth host`), apart from its ants' own. It keeps the machine's [`MachineRecord`] in
 //! [`MACHINES_BUCKET`] current: the ants the daemon serves, put on start and whenever they change, and never deleted,
 //! so an ant stays addressable on its machine after its colony entry expired. It also takes the admin orders to the
 //! machine's ants and records their outcomes ([`crate::admin`]), reading the humans' consent to their assistants'
@@ -112,7 +112,7 @@ impl Host {
         if host.is_none() && !OFF_TOLD.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 "no host credentials: the machine's record of its ants and its admin orders stay off; issue them \
-                 with `ants auth host {named}` and name them in the config's [host] table"
+                 with `ants-server auth host {named}` and name them in the config's [host] table"
             );
         }
         host
@@ -151,7 +151,7 @@ impl Host {
 pub fn uncredentialed(machine: &Machine) -> String {
     format!(
         "no host credentials on {machine}, which sense writes its logs with on a server with authentication: issue \
-         them with `ants auth host {machine}`, or set provider = \"none\" for an ant meant to go without"
+         them with `ants-server auth host {machine}`, or set provider = \"none\" for an ant meant to go without"
     )
 }
 
@@ -161,7 +161,7 @@ pub fn machine_of(machine: Option<&Machine>, creds: Option<&Path>, otherwise: Ma
     let named = match creds {
         Some(path) => match creds::check(path)?.kind {
             Kind::Host { machine } => Some(machine),
-            _ => bail!("{} are no host credentials; issue them with `ants auth host MACHINE`", path.display()),
+            _ => bail!("{} are no host credentials; issue them with `ants-server auth host MACHINE`", path.display()),
         },
         None => None,
     };

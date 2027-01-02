@@ -1,6 +1,6 @@
 //! The directory of human devices' encryption keys, the KV bucket [`DEVICES_BUCKET`]: each human's CLI puts there the
 //! user JWT of its device, which binds the device's encryption key ([`ants_proto::DeviceKey`]), on connecting ([`publish_or_warn`]);
-//! `ants auth revoke` and `ants auth push` put a record of each revoked key of a human's credentials
+//! `ants-server auth revoke` and `ants-server auth push` put a record of each revoked key of a human's credentials
 //! ([`record_revocations`]); and a sender finds there the keys of the devices it seals for ([`Directory`]), taking each
 //! only from a JWT it verifies itself ([`ants_daemon::people::devices::verify`]), so no human puts a key for another's device, besides the assistants
 //! the humans enrolled as devices by their grants.
@@ -25,7 +25,7 @@ use crate::auth;
 use crate::credentials::issued;
 use crate::credentials::revoke;
 
-/// How long `ants auth revoke` and `ants auth push` wait for the hub to take the revocation records.
+/// How long `ants-server auth revoke` and `ants-server auth push` wait for the hub to take the revocation records.
 const REVOKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The device of a human the CLI's credentials are for, with the user JWT binding its encryption key, which its CLI
@@ -173,7 +173,7 @@ pub const ENTRIES_A_REMOVER: usize = 16;
 /// human's device entry still holding the user JWT of a revoked key the registry knows, recorded now or earlier, with
 /// credentials allowed only those entries (`auth::device_entry_remover_creds`), so no reader is left skipping it. An
 /// entry a renewal replaced in between is kept. Fails if the hub is out of reach, or has no devices bucket, which these
-/// credentials cannot create as `ants init` does: the next `ants auth push` records them.
+/// credentials cannot create as `ants init` does: the next `ants-server auth push` records them.
 pub async fn record_revocations(url: &str, js_domain: Option<&JsDomain>, dir: &Path) -> Result<Recorded> {
     let revocations = device_revocations(dir)?;
     if revocations.is_empty() {
@@ -183,7 +183,7 @@ pub async fn record_revocations(url: &str, js_domain: Option<&JsDomain>, dir: &P
     let kv = js
         .get_key_value(DEVICES_BUCKET)
         .await
-        .with_context(|| format!("opening the bucket {DEVICES_BUCKET} (`ants init` as a human creates it)"))?;
+        .with_context(|| format!("opening the bucket {DEVICES_BUCKET} (`ants-server init` as a human creates it)"))?;
     let mut recorded = Recorded::default();
     for revocation in &revocations {
         if record_revocation(&kv, revocation).await? {

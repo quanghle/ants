@@ -1,4 +1,4 @@
-//! The nats-server feature flags the server.conf of `ants auth init` turns on: v2 ack and flow control subjects, the
+//! The nats-server feature flags the server.conf of `ants-server auth init` turns on: v2 ack and flow control subjects, the
 //! only ones credentials allow, and v2 JetStream API replies, which hub outbox sourcing needs.
 
 use super::*;

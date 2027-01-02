@@ -36,7 +36,7 @@ fn check_schedule(schedule: &Schedule, colony: Option<&[ColonyEntry]>, now: Date
                         schedule.when
                     ),
                     vec![format!(
-                        "serve {ant} with `ants daemon` on its machine, or point the schedule at a served ant"
+                        "serve {ant} with `ants-node daemon` on its machine, or point the schedule at a served ant"
                     )],
                 ),
                 Some(Some(entry)) => {

@@ -100,7 +100,8 @@ pub async fn admit(
         Err(e) if not_found(&e) => 1,
         Err(e) => return Err(e).context("looking up the hub's intake"),
     };
-    let mut ants = hub.get_stream(STREAM).await.context("looking up the hub's stream (`ants init` creates it)")?;
+    let mut ants =
+        hub.get_stream(STREAM).await.context("looking up the hub's stream (`ants-server init` creates it)")?;
     let mut config = ants.info().await?.config.clone();
     admit_into(&mut config, machine, admissions(machine, members, start));
     hub.update_stream(&config).await.context("admitting the machine's outbox into the hub's stream")?;

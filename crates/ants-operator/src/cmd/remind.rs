@@ -12,7 +12,7 @@ use crate::threads::remind;
 #[derive(Subcommand, Debug)]
 pub(crate) enum RemindCommand {
     /// Remind the human of a message or a thread, on every device of the human, in place of any reminder of the
-    /// thread: once due, it shows as a reminder on the home of `ants chat` and `ants webhook serve` pushes it once.
+    /// thread: once due, it shows as a reminder on the home of `ants chat` and `ants-server webhook serve` pushes it once.
     Set {
         /// A message (its id, or a unique start of one) to be reminded of on its thread, else a thread (its id, a
         /// unique start of one, or `last`).

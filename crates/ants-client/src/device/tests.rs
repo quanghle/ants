@@ -84,7 +84,7 @@ fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_with_a_devic
     assert_eq!(credentials.account, account);
     let (issued, expires) = (credentials.issued_at.unwrap(), credentials.expires_at.unwrap());
     assert_eq!(credentials.renew_at(), Some(issued + (expires - issued) * 2 / 3));
-    assert_eq!(credentials.revoke_command(), format!("ants auth revoke --key {}", key.public_key()));
+    assert_eq!(credentials.revoke_command(), format!("ants-server auth revoke --key {}", key.public_key()));
     let session = credentials.session();
     assert_eq!((session.account.as_deref(), session.name.as_str()), (Some(account.as_str()), CONNECTION_NAME));
     assert_eq!(Credentials::read(&good, &key.public_key(), None).unwrap(), credentials, "the issuer it names");
@@ -96,7 +96,10 @@ fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_with_a_devic
     let tags = json!({ "tags": [device.tag(), PERMISSIONS_VERSION.tag()] });
     let not_web = jwt(&team.account, &key.public_key(), "alice", tags, None);
     let Error::Credentials(why) = refused(&not_web, &key.public_key(), &account) else { panic!() };
-    assert!(why.contains("--web"), "{why}");
+    assert!(
+        why.contains(&format!("ants-server auth user alice --human --web --public-key {}", key.public_key())),
+        "{why}"
+    );
 
     let ours = PERMISSIONS_VERSION;
     for version in [PermissionsVersion(ours.0 + 1), PermissionsVersion(ours.0 - 1), PermissionsVersion(0)] {
@@ -110,7 +113,7 @@ fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_with_a_devic
 
     let no_device = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": [WEB_TAG, ours.tag()] }), None);
     let Error::Credentials(why) = refused(&no_device, &key.public_key(), &account) else { panic!() };
-    assert!(why.contains("device id") && why.contains("reissue"), "{why}");
+    assert!(why.contains("device id") && why.contains("ants-server auth user alice --human --web"), "{why}");
 
     let tags = web_tags(device, PERMISSIONS_VERSION);
     let expired = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": tags }), Some(-1));

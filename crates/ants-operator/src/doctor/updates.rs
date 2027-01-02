@@ -82,7 +82,7 @@ pub(super) fn findings(
     let mut fix = Vec::new();
     match &bus {
         Ok(Some(Bus { version, machine })) => {
-            let runs = format!("the bus runs ants {version} (the version `ants signer` runs, on {machine})");
+            let runs = format!("the bus runs ants {version} (the version `ants-server signer` runs, on {machine})");
             match running.cmp(version) {
                 Ordering::Less => {
                     said.push(format!("{runs}: this machine runs behind it"));
@@ -109,8 +109,9 @@ pub(super) fn findings(
                 Ordering::Equal => said.push(format!("{runs}, as this machine does")),
             }
         }
-        Ok(None) => said
-            .push(format!("the version the bus runs is unknown: no `ants signer` recorded one in {MACHINES_BUCKET}")),
+        Ok(None) => said.push(format!(
+            "the version the bus runs is unknown: no `ants-server signer` recorded one in {MACHINES_BUCKET}"
+        )),
         Err(e) => said.push(format!("the version the bus runs is unread: {e}")),
     }
     if known.is_none() && newer.is_some() {
@@ -122,7 +123,7 @@ pub(super) fn findings(
         match update::decide(mode, running, latest, known.map(|bus| &bus.version)) {
             Decision::Install(target) => said.push(format!("auto_update = \"install\" takes ants {target}")),
             Decision::BusUnknown => {
-                said.push("auto_update = \"install\" takes none while the version the bus runs is unknown: the daemon reads it with the host credentials from `ants auth host`, from the record the signer puts in `ants_machines`".to_owned());
+                said.push("auto_update = \"install\" takes none while the version the bus runs is unknown: the daemon reads it with the host credentials from `ants-server auth host`, from the record the signer puts in `ants_machines`".to_owned());
             }
             Decision::Nothing | Decision::Warn => {}
         }

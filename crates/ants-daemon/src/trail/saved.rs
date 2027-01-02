@@ -24,7 +24,7 @@ use crate::records::direct_kv::{DirectKv, Lookup};
 const UNREACHABLE: &str = "the colony's saved trails are unreachable from this ant's daemon";
 /// Why a save or a removal went unanswered.
 const NO_KEEPER: &str = "`ants keeper` did not answer, and only it saves an ant's trails: run it with the credentials \
-                         of `ants auth keeper` (scripts/install-units.sh --keeper-only CREDS), then ask again";
+                         of `ants-server auth keeper` (scripts/install-units.sh --keeper-only CREDS), then ask again";
 
 /// Where the script of a trail an ant saves comes from.
 #[derive(Debug, Clone)]

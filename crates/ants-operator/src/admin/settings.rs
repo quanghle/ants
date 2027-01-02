@@ -348,7 +348,7 @@ async fn decided(js: &jetstream::Context, ant: &UserId, id: Uuid, wait: Duration
 /// and wait up to `wait` for its outcome.
 pub async fn set(nats: &Nats<'_>, ant: &UserId, assignments: &[Assignment], wait: Duration) -> Result<()> {
     if !may_order(nats) {
-        bail!("`ants ant set` needs a human device's admin credentials (`ants auth user NAME --human --admin`)");
+        bail!("`ants ant set` needs a human device's admin credentials (`ants-server auth user NAME --human --admin`)");
     }
     let (_, js) = nats.connect("ants-ant-set").await?;
     let reading = read(nats, &js, ant, READ_WAIT).await?;

@@ -63,7 +63,7 @@ async fn starting(settings: &NatsServer, port: u16) -> Result<Option<Managed>> {
     eventually_within(Duration::from_secs(5), "the port and the lock are free", async || {
         let result = start(settings, &url(port), FAST, std::future::pending()).await;
         let contended = result.as_ref().is_err_and(|e| {
-            ["a server already listens", "another ants daemon"].iter().any(|m| e.to_string().starts_with(m))
+            ["a server already listens", "another ants-node daemon"].iter().any(|m| e.to_string().starts_with(m))
         });
         started = (!contended).then_some(result);
         started.is_some()
@@ -165,7 +165,7 @@ async fn a_second_owner_starts_nothing() {
     let stub = script(&dir, "stub", &format!("touch {ran:?}\nexec sleep 30"));
     let e = start(&settings(&stub, &conf), &url(port), FAST, std::future::pending()).await.err().unwrap();
     let expected =
-        format!("another ants daemon (pid {}) runs the nats-server of {}", std::process::id(), conf.display());
+        format!("another ants-node daemon (pid {}) runs the nats-server of {}", std::process::id(), conf.display());
     assert_eq!(e.to_string(), expected);
     assert!(!ran.exists());
     managed.stop().await;
@@ -331,13 +331,13 @@ async fn leaf_reloads_reach_the_managed_server() {
     let port = free_port();
     let conf = server_conf(&dir, port);
     let (mut managed, first) = started(&settings("nats-server", &conf), port).await;
-    let done = format!("kill -HUP {first} (the nats-server ants daemon runs)");
+    let done = format!("kill -HUP {first} (the nats-server ants-node daemon runs)");
     assert_eq!(apply(&conf, Action::Reload), Outcome::Done(done));
     quiet_for(Duration::from_millis(200), "a reload that restarted the server shows").await;
     assert!(alive(first) && probe("127.0.0.1", port).await);
     assert_eq!(managed.pid(), Some(first));
 
-    let done = format!("kill -TERM {first} (the nats-server ants daemon runs, which starts it again)");
+    let done = format!("kill -TERM {first} (the nats-server ants-node daemon runs, which starts it again)");
     assert_eq!(apply(&conf, Action::Restart), Outcome::Done(done));
     let again = async {
         eventually_within(WAIT, "another server answers", async || {

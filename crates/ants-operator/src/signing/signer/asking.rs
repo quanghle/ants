@@ -16,7 +16,7 @@ use nkeys::KeyPair;
 use crate::auth;
 use crate::credentials::enroll::Leaf;
 
-const UNANSWERED: &str = "no answer from `ants signer` in time: it is not running on the machine holding the bus's \
+const UNANSWERED: &str = "no answer from `ants-server signer` in time: it is not running on the machine holding the bus's \
                           account key, or its log says what it waits for";
 
 /// Who asks the signer, and how: over the manager's connection `client`, as the manager its credentials' user JWT

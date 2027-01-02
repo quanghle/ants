@@ -52,7 +52,7 @@ pub async fn retire(
     }
     if let Some(error) = result["push_error"].as_str() {
         lines.push(format!(
-            "Pushing the revocation failed ({error}): `ants auth push` where the account key is pushes it."
+            "Pushing the revocation failed ({error}): `ants-server auth push` where the account key is pushes it."
         ));
     }
     if let Some(home) = result["home"].as_str() {

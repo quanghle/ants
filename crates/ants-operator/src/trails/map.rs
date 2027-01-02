@@ -35,7 +35,7 @@ const CREDIT_TRIES: usize = 8;
 pub(crate) async fn read(js: &jetstream::Context, now: DateTime<Utc>) -> Result<TrailMap> {
     let entries = latest_in(js, TRAIL_MAP_BUCKET, &subject::kv(TRAIL_MAP_BUCKET, ">"))
         .await
-        .context("reading ants_trail_map (`ants init` creates it)")?;
+        .context("reading ants_trail_map (`ants-server init` creates it)")?;
     Ok(listing::read(now, entries))
 }
 
@@ -217,7 +217,8 @@ pub(crate) async fn mark(
         Some(MapRecord::Mark(earlier)) => Some(earlier),
         _ => None,
     };
-    let kv = js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants init` creates it)")?;
+    let kv =
+        js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants-server init` creates it)")?;
     let Some(mark) = mark else {
         if earlier.is_none() {
             bail!("edge {edge} is neither pinned nor banned");
@@ -283,7 +284,8 @@ pub(crate) async fn retire(
         _ => None,
     };
     let retired = PlaceRetired { place: place.clone(), by: by.clone(), why, at: now };
-    let kv = js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants init` creates it)")?;
+    let kv =
+        js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants-server init` creates it)")?;
     kv.put(&key, serde_json::to_vec(&retired)?.into()).await.with_context(|| format!("retiring place {place}"))?;
     Ok(earlier)
 }
@@ -292,7 +294,8 @@ pub(crate) async fn retire(
 pub(crate) async fn restore(js: &jetstream::Context, place: &Place) -> Result<PlaceRetired> {
     let key = trail_map_retired_key(place);
     let Some(MapRecord::Retired(retired)) = stored(js, &key).await? else { bail!("place {place} is not retired") };
-    let kv = js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants init` creates it)")?;
+    let kv =
+        js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants-server init` creates it)")?;
     kv.delete(&key).await.with_context(|| format!("restoring place {place}"))?;
     Ok(retired)
 }
@@ -366,7 +369,7 @@ pub(crate) async fn credit(
                 _ => None,
             },
             Lookup::NoValue => None,
-            Lookup::NoBucket => bail!("no {TRAIL_MAP_BUCKET} bucket: `ants init` creates it"),
+            Lookup::NoBucket => bail!("no {TRAIL_MAP_BUCKET} bucket: `ants-server init` creates it"),
         };
         if kv.update(&key, value.clone(), last).await.with_context(|| format!("crediting run {}", run.run))? {
             return Ok(Credited { credit, replaced });

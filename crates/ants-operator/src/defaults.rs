@@ -112,9 +112,9 @@ pub fn cli() -> Result<CliDefaults> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Active {
     pub name: String,
-    /// Where `ants auth` and the commands taking `--dir` look without it ([`crate::auth::team_dir`]).
+    /// Where `ants-server auth` and the commands taking `--dir` look without it ([`crate::auth::team_dir`]).
     pub auth_dir: Option<PathBuf>,
-    /// The daemon config `ants doctor`, `ants signer` and `ants auth` read without `--config` ([`config_file`]).
+    /// The daemon config `ants doctor`, `ants signer` and `ants-server auth` read without `--config` ([`config_file`]).
     pub config: Option<PathBuf>,
     /// The origin of the colony's forge, if the profile names one.
     pub forge: Option<String>,
@@ -157,7 +157,7 @@ fn apply(cli: &mut Cli, matches: &ArgMatches, path: &Path) -> Result<Option<Acti
     let colony = cli.colony.clone();
     let mut active = None;
     if matches!(cli.command, Some(Command::Add(_))) {
-        // The flags of `ants add` describe the ant, so the colony gives none of them; it gives the config file and the
+        // The flags of `ants-node add` describe the ant, so the colony gives none of them; it gives the config file and the
         // auth directory, and the daemon the ant is added to.
         active = active_of(CliDefaults::load_in(path, colony.as_deref())?.colony);
     } else if !matches!(cli.command, Some(Command::Daemon(_))) {
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn ants_daemon_parses_the_same_without_the_other_commands() {
         let args = |line: &str| line.split(' ').map(OsString::from).collect::<Vec<_>>();
-        for line in ["ants daemon", "ants --nats nats://hub:4222 --creds=a.creds daemon --ant a --harness h"] {
+        for line in ["ants-node daemon", "ants --nats nats://hub:4222 --creds=a.creds daemon --ant a --harness h"] {
             assert!(is_daemon(args(line)), "{line}");
             let lean = daemon(Ants::try_parse_from(args(line)).unwrap());
             let whole = Cli::try_parse_from(args(line)).unwrap();
@@ -243,7 +243,7 @@ mod tests {
         for line in ["ants", "ants --nats daemon", "ants --compact daemon", "ants --help daemon", "ants ask daemon"] {
             assert!(!is_daemon(args(line)), "{line}");
         }
-        for line in ["ants daemon --help", "ants --js-domain hub daemon --ant", "ants daemon --bogus"] {
+        for line in ["ants-node daemon --help", "ants --js-domain hub daemon --ant", "ants-node daemon --bogus"] {
             let lean = Ants::<DaemonCommand>::try_parse_from(args(line)).err().unwrap();
             let whole = Cli::try_parse_from(args(line)).err().unwrap();
             assert_eq!((lean.kind(), lean.to_string()), (whole.kind(), whole.to_string()), "{line}");
@@ -374,7 +374,11 @@ mod tests {
         );
 
         let (add, active) = resolved_in("--colony work add dev-a", &file).unwrap();
-        assert_eq!(connection(&add), ("nats://127.0.0.1:4222", None, None), "the flags of `ants add` describe the ant");
+        assert_eq!(
+            connection(&add),
+            ("nats://127.0.0.1:4222", None, None),
+            "the flags of `ants-node add` describe the ant"
+        );
         let active = active.unwrap();
         assert_eq!((active.name.as_str(), active.config), ("work", Some(path("work.toml"))), "its config and daemon");
 

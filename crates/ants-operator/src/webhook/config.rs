@@ -490,7 +490,7 @@ pub(crate) fn check_creds(kind: &str, name: &UserId, path: Option<&Path>, destin
             Destination::Channel(channel) => format!("--channel {channel}"),
             Destination::Board(board) => format!("--board {board}"),
         };
-        anyhow!("credentials {} {what}; issue them with `ants auth user {name} --webhook {to}`", path.display())
+        anyhow!("credentials {} {what}; issue them with `ants-server auth user {name} --webhook {to}`", path.display())
     };
     if claims["name"].as_str() != Some(name.as_str()) {
         return Err(issue(&format!("are not {kind} {name}'s")));

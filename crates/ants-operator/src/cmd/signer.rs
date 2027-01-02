@@ -11,7 +11,7 @@ use crate::credentials::approver;
 use crate::release::upgrade;
 use crate::signing::signer;
 
-/// `ants signer`.
+/// `ants-server signer`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct SignerArgs {
     /// Config file whose [[ant_template]] tables are the policy; the rest of it is ignored

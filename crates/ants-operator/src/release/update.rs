@@ -109,7 +109,7 @@ async fn poll(mode: AutoUpdate, upgrade_check: Duration) -> Result<bool> {
         }
         Decision::BusUnknown => {
             tracing::warn!(
-                "ants {version} is available (running {running}), but auto_update = \"install\" installs nothing while the bus version is unknown: the daemon reads it with the host credentials from `ants auth host`, from the record the signer puts in `ants_machines`"
+                "ants {version} is available (running {running}), but auto_update = \"install\" installs nothing while the bus version is unknown: the daemon reads it with the host credentials from `ants-server auth host`, from the record the signer puts in `ants_machines`"
             );
             Ok(false)
         }

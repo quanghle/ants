@@ -102,7 +102,7 @@ pub fn choose(detected: &[Detected], prompt: Option<(&mut dyn BufRead, &mut dyn 
     match (installed(detected).as_slice(), prompt) {
         ([name], _) => Ok(((*name).to_owned(), format!("{name}, the only built-in harness installed here"))),
         ([], _) => bail!(
-            "no built-in harness is installed here; install one and sign it in, then run `ants setup` again, or pass \
+            "no built-in harness is installed here; install one and sign it in, then run `ants-node setup` again, or pass \
              --harness NAME:\n{}",
             listing(detected)
         ),

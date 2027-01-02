@@ -24,10 +24,10 @@ pub(crate) enum EnrollCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Sign the credentials an ant asks for, with the rights `ants auth user` gives, for the hub's --js-domain if
+    /// Sign the credentials an ant asks for, with the rights `ants-server auth user` gives, for the hub's --js-domain if
     /// it has one, and send them to the asking machine, with the machine's host credentials when it asks for them too
-    /// (`ants add --enroll` on a machine without any) and nothing tells they are another machine's. With --webhook,
-    /// those of a webhook asking with `ants webhook add --enroll`.
+    /// (`ants-node add --enroll` on a machine without any) and nothing tells they are another machine's. With --webhook,
+    /// those of a webhook asking with `ants-server webhook add --enroll`.
     #[command(group = clap::ArgGroup::new("targets").args(["to", "channels", "boards"]).multiple(true))]
     Approve {
         /// The ant, or with --webhook the webhook.
@@ -38,7 +38,7 @@ pub(crate) enum EnrollCommand {
         /// Approve the ant alone, without the host credentials its machine asks for too.
         #[arg(long, conflicts_with = "webhook")]
         no_host: bool,
-        /// Sign a webhook's credentials, with the rights `ants auth user --webhook` gives: it may only message the
+        /// Sign a webhook's credentials, with the rights `ants-server auth user --webhook` gives: it may only message the
         /// ants of --to, post to the channels of --channel and create tasks of untrusted origin on the boards of
         /// --board.
         #[arg(long, requires = "targets")]
@@ -57,7 +57,7 @@ pub(crate) enum EnrollCommand {
         dir: Option<PathBuf>,
     },
     /// List the renewal requests heard (`ants renew`), the latest of each name and key, but those of credentials a
-    /// registration granted (`ants login`), which `ants signer` renews.
+    /// registration granted (`ants login`), which `ants-server signer` renews.
     Renewals {
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
         #[arg(long, env = "ANTS_AUTH_DIR")]
@@ -69,7 +69,7 @@ pub(crate) enum EnrollCommand {
     /// Renew the credentials NAME asks for (`ants renew`): valid, unrevoked credentials of the bus, for the new key,
     /// with the same name, kind, members, device and --js-domain, and the permissions their kind has in this version.
     /// With --auto, renew all credentials asking, as they ask, until stopped. Credentials a registration granted
-    /// (`ants login`) are left to `ants signer`.
+    /// (`ants login`) are left to `ants-server signer`.
     Renew {
         /// The name the credentials carry: an ant, a human, a webhook, an observer, channel-manager or leaf-<machine>.
         #[arg(required_unless_present = "auto")]
@@ -127,7 +127,7 @@ pub(crate) async fn run(conn: &Connection<'_>, command: EnrollCommand) -> Result
                 if leaf.outbox {
                     println!("the hub's stream takes {ant}'s messages from the outbox of {}", leaf.machine);
                 } else {
-                    println!("{} has no outbox (`ants leaf outbox`) to admit {ant} from", leaf.machine);
+                    println!("{} has no outbox (`ants-node leaf outbox`) to admit {ant} from", leaf.machine);
                 }
             }
             Ok(())

@@ -80,36 +80,36 @@ pub(crate) fn operator(command: clap::Command) -> clap::Command {
 }
 
 /// The global options and the commands of `C`: [`Command`] for all of them, or [`DaemonCommand`] alone, which spares
-/// `ants daemon` building every other command at startup.
+/// `ants-node daemon` building every other command at startup.
 #[derive(Parser)]
 #[command(name = "ants", version, about = "Agent teams messaging over NATS")]
 pub(crate) struct Ants<C: Subcommand> {
     /// NATS server: nats://, tls://, ws:// or wss://. Point it at the local leaf node where there is one.
-    /// Unset, the config file's `[cli]` or top-level `nats` applies, except to `ants daemon` and `ants add`.
+    /// Unset, the config file's `[cli]` or top-level `nats` applies, except to `ants-node daemon` and `ants-node add`.
     #[arg(long, global = true, env = "ANTS_NATS_URL", default_value = DEFAULT_NATS)]
     pub(crate) nats: String,
 
-    /// NATS credentials file (`ants auth user` writes one). Needed when the server enforces per-user permissions.
+    /// NATS credentials file (`ants-server auth user` writes one). Needed when the server enforces per-user permissions.
     /// The CLI acts as the human they name, and registers it in `ants_humans` on connecting; without them, as the
     /// human `ANTS_HUMAN` names, else the config file's `[cli]` or top-level `human`.
-    /// Unset, the config file's `[cli]` `creds` apply, except to `ants daemon` and `ants add`. To `ants daemon` they
+    /// Unset, the config file's `[cli]` `creds` apply, except to `ants-node daemon` and `ants-node add`. To `ants-node daemon` they
     /// are the credentials of the ant --ant names, else of the file's one [[ant]] where it sets none.
-    /// A human's also create the hub's stream and buckets that are missing on connecting, as `ants init` does.
+    /// A human's also create the hub's stream and buckets that are missing on connecting, as `ants-server init` does.
     #[expect(rustdoc::broken_intra_doc_links, reason = "clap help text: brackets name config tables")]
     #[arg(long, global = true, env = "ANTS_CREDS")]
     pub(crate) creds: Option<PathBuf>,
 
     /// JetStream domain of the hub (its `jetstream { domain }`), needed to reach JetStream from a leaf node without
-    /// JetStream. Set it for every ants process, and when issuing credentials with `ants auth`.
-    /// Unset, the config file's `[cli]` or top-level `js_domain` applies, except to `ants daemon` and `ants add`.
+    /// JetStream. Set it for every ants process, and when issuing credentials with `ants-server auth`.
+    /// Unset, the config file's `[cli]` or top-level `js_domain` applies, except to `ants-node daemon` and `ants-node add`.
     #[arg(long, global = true, env = "ANTS_JS_DOMAIN")]
     pub(crate) js_domain: Option<JsDomain>,
 
     /// The colony of the config file's `[colonies]` to act in, which sets the server, credentials and JetStream domain
-    /// that none of the options above give, and the auth directory and daemon config of `ants auth`, `ants signer`
+    /// that none of the options above give, and the auth directory and daemon config of `ants-server auth`, `ants-server signer`
     /// and `ants doctor`. Unset, `[cli]` `colony` applies; without one, `[cli]` and the top level, as before.
-    /// `ants login` registers a device in it, writing its credentials apart from the other colonies'; `ants daemon`,
-    /// `ants add` and `ants colony list|use|add|remove` take no connection from it.
+    /// `ants login` registers a device in it, writing its credentials apart from the other colonies'; `ants-node daemon`,
+    /// `ants-node add` and `ants colony list|use|add|remove` take no connection from it.
     #[arg(long, global = true, env = "ANTS_COLONY", value_name = "NAME", value_parser = crate::defaults::colony_name, add = ArgValueCandidates::new(completions::colonies))]
     pub(crate) colony: Option<String>,
 
@@ -156,7 +156,7 @@ pub(crate) enum Command {
     /// One ant at a glance, as the ant view of `ants chat` shows it.
     #[command(subcommand)]
     Ant(AntCommand),
-    /// List the machines whose daemons recorded the ants they serve, with host credentials (`ants auth host`): kept
+    /// List the machines whose daemons recorded the ants they serve, with host credentials (`ants-server auth host`): kept
     /// when an ant goes offline and its colony entry expires. With ANT, the machine serving it, or that last did.
     Machines {
         /// Only the machines of this ant.
@@ -184,7 +184,7 @@ pub(crate) enum Command {
     #[command(subcommand)]
     Team(TeamCommand),
     /// Tasks: the work of a board, each assigned to an ant, a team, a human or none, changed through
-    /// `ants keeper` with a human's credentials. Which tasks are ready, and why the others are not, is read from the task
+    /// `ants-server keeper` with a human's credentials. Which tasks are ready, and why the others are not, is read from the task
     /// log, the same for every reader. How tasks start, wait and stall: docs/tasks.md.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -282,7 +282,7 @@ pub(crate) enum Command {
     /// Files attached to messages (`--attach` of `ants ask`, `ants post` and `ants notes`): save one.
     #[command(subcommand)]
     Attachment(AttachmentCommand),
-    /// Hold back the notifications `ants webhook serve` pushes to the CLI's human for a while, on every device of the
+    /// Hold back the notifications `ants-server webhook serve` pushes to the CLI's human for a while, on every device of the
     /// human: snooze them, resume them, or show what is held. Needs a human's credentials.
     #[command(subcommand)]
     Notify(NotifyCommand),
@@ -408,9 +408,9 @@ pub(crate) enum Command {
     /// account; remove its credentials file, and its worktrees nothing would be lost by removing (uncommitted changes,
     /// commits on no remote and unmerged ones stay, listed). Its home stays: a later `request_ant` of the same name
     /// from the same template brings it back with its memory, task database and the worktrees kept. Other ants are
-    /// refused: edit the config file and run `ants auth revoke NAME` instead.
+    /// refused: edit the config file and run `ants-server auth revoke NAME` instead.
     Retire(Box<retire::RetireArgs>),
-    /// Enrollment requests (credentials asked for with `ants add --enroll`), on the machine holding the account key:
+    /// Enrollment requests (credentials asked for with `ants-node add --enroll`), on the machine holding the account key:
     /// list them, approve or reject one; and renewal requests (`ants renew`): list them, renew one or all.
     #[command(subcommand)]
     Enroll(EnrollCommand),
@@ -427,11 +427,11 @@ pub(crate) enum Command {
     /// Keep the colony's tasks, teams, saved trails and reactions for its ants, holding no account key, until stopped:
     /// answer ants' task changes, team changes (`manage_team`), trail saves (`save_trail`, `remove_trail`) and
     /// reactions requests (`react`, `list_reactions`), and put the version it runs for `ants doctor`. Connect with
-    /// the credentials of `ants auth keeper` as --creds on the hub, which also create the buckets held in memory again
-    /// after a restart of nats-server; behind a leaf node whose uplink carries `ants auth leaf --keeper`, without
+    /// the credentials of `ants-server auth keeper` as --creds on the hub, which also create the buckets held in memory again
+    /// after a restart of nats-server; behind a leaf node whose uplink carries `ants-server auth leaf --keeper`, without
     /// credentials. Run one per colony, on a machine whose user cannot read the auth directory.
     Keeper(keeper::KeeperArgs),
-    /// Register a device of a human with a GitHub sign-in: generate its NKey here, ask `ants signer` on the hub with
+    /// Register a device of a human with a GitHub sign-in: generate its NKey here, ask `ants-server signer` on the hub with
     /// the bus's bootstrap credentials, show GitHub's device login page and the code to enter there, and wait for
     /// the credentials or a refusal (repeating the request every 5 s, for up to 15 min, until Ctrl-C). Then write
     /// ~/.config/ants/auth/NAME.creds and set `creds` and `nats` of [cli] in the config file when [cli] names no
@@ -439,10 +439,10 @@ pub(crate) enum Command {
     #[expect(rustdoc::broken_intra_doc_links, reason = "clap help text: brackets name config tables")]
     Login(login::LoginArgs),
     /// Renew credentials over NATS: generate a new user NKey here, ask for the credentials of the file renewed for it,
-    /// signed with their key, and wait for `ants enroll renew NAME` on the machine holding the account key (or, for
-    /// a device registered with `ants login`, for `ants signer` there, which may refuse). Then
+    /// signed with their key, and wait for `ants-server enroll renew NAME` on the machine holding the account key (or, for
+    /// a device registered with `ants login`, for `ants-server signer` there, which may refuse). Then
     /// replace the file and reload the daemon serving an ant with it, or restart the leaf node whose uplink it is.
-    /// Expired credentials are renewed with `ants auth` instead.
+    /// Expired credentials are renewed with `ants-server auth` instead.
     Renew(renew::RenewArgs),
     /// Keep the NKey seeds of credentials files in the OS credential store (macOS keychain, Linux Secret Service,
     /// Windows Credential Manager) instead of the files, move them back, or remove credentials from the machine.
@@ -467,7 +467,7 @@ pub(crate) enum Command {
     /// the command fixing each warning or failure, and exits with status 1 when one fails. Changes nothing.
     Doctor(doctor::DoctorArgs),
     /// Bring up ants on this machine, each step skipped when already done: write a local nats-server configuration
-    /// with JetStream (~/.config/ants/nats.conf) and install its service, run `ants init`, write the config file with
+    /// with JetStream (~/.config/ants/nats.conf) and install its service, run `ants-server init`, write the config file with
     /// the messenger and the ant of --ant, check the harness, install the daemon service and the independent CLI's shell completions,
     /// then run `ants doctor`. Never overwrites a file; one already there is reported and kept. Exits with status 1
     /// when a step or a check fails.
@@ -501,7 +501,7 @@ pub(crate) enum Command {
     /// Take events from outside services over HTTP and deliver each to the ant or channel its webhook names.
     #[command(subcommand)]
     Webhook(WebhookCommand),
-    /// Run commands on bus events, with observer credentials (`ants auth user NAME --observer`).
+    /// Run commands on bus events, with observer credentials (`ants-server auth user NAME --observer`).
     #[command(subcommand)]
     Hook(HookCommand),
 }

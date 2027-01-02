@@ -30,7 +30,7 @@ pub struct Manager {
     /// The manager's credentials, which sign its requests.
     pub creds: Option<PathBuf>,
     pub js_domain: Option<JsDomain>,
-    /// Where the added ants' credentials go, as `<name>.creds` (`ants add` puts them there too).
+    /// Where the added ants' credentials go, as `<name>.creds` (`ants-node add` puts them there too).
     pub keys: PathBuf,
     /// The configuration of the machine's leaf node, when it has one there.
     pub leaf_config: Option<PathBuf>,
@@ -130,7 +130,7 @@ impl Manager {
                 };
                 break format!(
                     " The uplink credentials of {machine} changed meanwhile and were left as they are ({why:#}): until a \
-                     human runs `ants auth leaf {machine} --add-ant {name}` where the account key is, {name} reaches \
+                     human runs `ants-server auth leaf {machine} --add-ant {name}` where the account key is, {name} reaches \
                      only the ants of this machine."
                 );
             };
@@ -179,7 +179,7 @@ impl Manager {
         let env = unlisted.as_ref().map(|u| u.env.clone());
         let key = key.with_context(|| {
             format!(
-                "{name} is unlisted, but its credentials {} do not read: a human retires it with `ants retire {name}`",
+                "{name} is unlisted, but its credentials {} do not read: a human retires it with `ants-node retire {name}`",
                 path.display()
             )
         })?;
@@ -232,7 +232,7 @@ impl Manager {
         if let Some(e) = &retired.push_error {
             said.push(format!(
                 "Pushing the revocation to the hub failed ({e}): the hub refuses the credentials once a human runs \
-                 `ants auth push` where the account key is, or it reloads."
+                 `ants-server auth push` where the account key is, or it reloads."
             ));
         }
         if let Some((conf, leaf)) = &leaf {
@@ -271,7 +271,7 @@ async fn shrunk<'a>(
     again: impl Fn() -> BoxFuture<'a, Result<signer::Retired>>,
 ) -> Result<Option<String>> {
     let remedy = format!(
-        "until a human runs `ants auth leaf {machine} --remove-ant {name}` and `ants leaf outbox {machine} \
+        "until a human runs `ants-server auth leaf {machine} --remove-ant {name}` and `ants-node leaf outbox {machine} \
          --remove-ant {name}`, they keep {name}'s rights"
     );
     loop {

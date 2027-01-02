@@ -485,7 +485,7 @@ async fn on_a_leaf_node_s_machine_the_signer_renews_the_uplink_to_carry_the_ant_
         let (old, _) = auth::read_creds(&m1_uplink).unwrap();
         assert!(auth::allows_all(&renewed, &old).unwrap() && !auth::allows_all(&old, &renewed).unwrap());
         let kept = members::issued(&team, &m1).unwrap().unwrap();
-        assert_eq!(kept.ants, [p("dev-a"), p("dev-c")], "a later `ants auth leaf m1` keeps dev-c");
+        assert_eq!(kept.ants, [p("dev-a"), p("dev-c")], "a later `ants-server auth leaf m1` keeps dev-c");
         assert_eq!(members::issued(&team, &m2).unwrap().unwrap().ants, [p("dev-a")]);
 
         let (_, uplink_key) = auth::read_creds(&m1_uplink).unwrap();

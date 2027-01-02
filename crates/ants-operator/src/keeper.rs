@@ -1,4 +1,4 @@
-//! `ants keeper`: the colony's keeper, holding no account key. With the credentials of `ants auth keeper`
+//! `ants keeper`: the colony's keeper, holding no account key. With the credentials of `ants-server auth keeper`
 //! ([`ants_proto::Permissions::for_keeper`]), or none behind a leaf node whose uplink carries them, it answers ants'
 //! reactions requests ([`reactions::serve`]), trail saves ([`ants_daemon::trail::keeper::serve`]), team changes
 //! ([`ants_daemon::teams::keeper::serve`]) and task changes ([`ants_daemon::tasks::keeper::serve`]), puts the version
@@ -164,7 +164,7 @@ fn check(path: &Path) -> Result<()> {
     let finding = creds::check(path)?;
     if finding.kind != creds::Kind::Keeper {
         bail!(
-            "{} holds {}'s credentials, not the keeper's: give --creds the file of `ants auth keeper`",
+            "{} holds {}'s credentials, not the keeper's: give --creds the file of `ants-server auth keeper`",
             path.display(),
             finding.name
         );

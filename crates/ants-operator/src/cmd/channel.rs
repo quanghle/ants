@@ -13,7 +13,7 @@ use crate::release::upgrade;
 use crate::threads::{thread, thread_meta};
 pub(crate) use ants_tui::cmd::channel::ChannelCommand;
 
-/// `ants channel serve`, which runs as the channel manager rather than as a human.
+/// `ants-server channel serve`, which runs as the channel manager rather than as a human.
 async fn serve(conn: &Connection<'_>, upgrade: &upgrade::UpgradeArgs) -> Result<()> {
     Box::pin(upgrade::or_exit(channel::serve(conn.nats, conn.creds, conn.js_domain), upgrade)).await
 }

@@ -73,12 +73,12 @@ fn named<'a>(checks: &'a [Check], name: &str) -> Vec<&'a Check> {
 
 #[test]
 fn a_check_renders_on_one_line_with_its_fixes_indented() {
-    let check = Check::fail("hub", "stream ANTS is missing", vec!["ants init".to_owned()]);
-    assert_eq!(check.to_string(), "fail  hub: stream ANTS is missing\n      fix: ants init");
+    let check = Check::fail("hub", "stream ANTS is missing", vec!["ants-server init".to_owned()]);
+    assert_eq!(check.to_string(), "fail  hub: stream ANTS is missing\n      fix: ants-server init");
     assert_eq!(Check::ok("server", "connected").to_string(), "ok    server: connected");
     assert_eq!(
         serde_json::to_string(&check).unwrap(),
-        r#"{"check":"hub","status":"fail","detail":"stream ANTS is missing","fix":["ants init"]}"#
+        r#"{"check":"hub","status":"fail","detail":"stream ANTS is missing","fix":["ants-server init"]}"#
     );
     assert_eq!(
         serde_json::to_string(&Check::skip("leaf", "none")).unwrap(),

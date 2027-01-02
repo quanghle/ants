@@ -171,7 +171,7 @@ impl Unreached {
             Self::Refused => format!("the server at {} refused a connection without credentials", host(url)),
         };
         format!(
-            "{what}. On a first machine, `ants setup` sets up a local server and an ant; to join a hub, `ants login`; \
+            "{what}. On a first machine, `ants-node setup` sets up a local server and an ant; to join a hub, `ants login`; \
              `ants --help` lists the commands"
         )
     }
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(Unreached::of(&e, true), Some(Unreached::NoServer), "{e:#}");
         let hint = Unreached::NoServer.hint("nats://127.0.0.1:1");
         assert!(hint.starts_with("no ants server answered at 127.0.0.1:1 within 5s."), "{hint}");
-        assert!(hint.contains("`ants setup`") && hint.contains("`ants login`") && hint.contains("`ants --help`"));
+        assert!(hint.contains("`ants-node setup`") && hint.contains("`ants login`") && hint.contains("`ants --help`"));
         assert_eq!(Unreached::of(&anyhow!("reading the stream"), false), None);
     }
 }

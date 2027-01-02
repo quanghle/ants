@@ -161,7 +161,7 @@ fn is_home(ant: &UserId, workdir: &Path, home: Option<&Path>) -> bool {
 pub(crate) fn signing_creds<'a>(nats: &Nats<'a>) -> Result<&'a Path> {
     match nats.creds {
         Some(creds) if nats.me.role.is_human() && nats.device.is_some() => Ok(creds),
-        _ => bail!("signing a grant needs a human device's credentials (`ants auth user NAME --human`)"),
+        _ => bail!("signing a grant needs a human device's credentials (`ants-server auth user NAME --human`)"),
     }
 }
 

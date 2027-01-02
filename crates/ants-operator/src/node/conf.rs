@@ -1,5 +1,5 @@
 //! The text of a nats-server configuration: a string quoted for one ([`quote`]), the entries of any one, a user's own
-//! included, read leniently ([`uncommented`], [`entries`], [`unquote`]), and a value of one `ants leaf config` wrote,
+//! included, read leniently ([`uncommented`], [`entries`], [`unquote`]), and a value of one `ants-node leaf config` wrote,
 //! read back as written ([`value`]).
 
 use std::path::Path;
@@ -85,12 +85,12 @@ pub(crate) fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("a string serializes")
 }
 
-/// The quoted value of the first `key: "..."` line of `text`, the configuration at `path` as `ants leaf config`
+/// The quoted value of the first `key: "..."` line of `text`, the configuration at `path` as `ants-node leaf config`
 /// writes one: each such value alone on its line, quoted by [`quote`].
 pub(crate) fn value(text: &str, path: &Path, key: &str) -> Result<String> {
     let line = text
         .lines()
         .find_map(|line| line.trim().strip_prefix(key)?.trim_start().strip_prefix(':'))
-        .with_context(|| format!("{}: no {key} (written by `ants leaf config`?)", path.display()))?;
+        .with_context(|| format!("{}: no {key} (written by `ants-node leaf config`?)", path.display()))?;
     serde_json::from_str(line.trim()).with_context(|| format!("{}: unreadable {key}", path.display()))
 }

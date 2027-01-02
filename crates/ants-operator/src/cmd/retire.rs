@@ -12,7 +12,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RetireArgs) -> Result<()> {
     retire::retire(args, &user_home, colony.as_ref(), retire::STOP_WAIT, conn.nats, conn.js_domain).await
 }
 
-/// The colony `ants retire` waits on for `name` to stop, None (said) when it cannot be read.
+/// The colony `ants-node retire` waits on for `name` to stop, None (said) when it cannot be read.
 async fn colony(conn: &Connection<'_>, name: &impl std::fmt::Display) -> Option<async_nats::jetstream::Context> {
     let connected = match conn.nats() {
         Ok(nats) => nats.connect("ants-retire").await,

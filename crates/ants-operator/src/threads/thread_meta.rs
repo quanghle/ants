@@ -31,7 +31,7 @@ use crate::people::sealed::{self, Keyring, Sealer, Sealing};
 use crate::threads::thread::{self, Pick};
 
 /// Why titles and marks cannot be had when the hub has no bucket for them.
-pub const MISSING: &str = "there is no bucket ants_threads: `ants init` as a human creates it";
+pub const MISSING: &str = "there is no bucket ants_threads: `ants-server init` as a human creates it";
 /// How many times a change of the marks is tried again when another device changed them meanwhile.
 const CONFLICTS: usize = 16;
 /// How many titles are read at once.
@@ -59,7 +59,7 @@ pub async fn open(nats: &crate::connection::Nats<'_>, js: &jetstream::Context) -
     if !nats.rights.may_publish(&own_right(me)) {
         bail!(
             "the credentials of {me} may not read thread titles, pins and archives: those of a human may, from \
-             `ants auth user NAME --human`"
+             `ants-server auth user NAME --human`"
         );
     }
     let mut meta =

@@ -169,7 +169,7 @@ pub(crate) enum ThreadCommand {
         #[arg(add = ArgValueCandidates::new(completions::threads))]
         thread: thread::Pick,
     },
-    /// Hold back every notification `ants webhook serve` pushes to the CLI's human about a thread, on every device of
+    /// Hold back every notification `ants-server webhook serve` pushes to the CLI's human about a thread, on every device of
     /// the human, whatever the human's `bypass` lets through. Held notices are dropped, not sent later.
     Mute {
         /// The thread: its id, a unique start of one, or `last`.

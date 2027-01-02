@@ -1345,7 +1345,7 @@ fn setup_brings_a_machine_up_once_and_completions_name_its_ants_channels_and_thr
     for line in [
         "done   harness choice: codex, the only built-in harness installed here",
         "done   nats-server config",
-        "done   ants init",
+        "done   ants-server init",
         "done   config",
         "ok    config",
     ] {

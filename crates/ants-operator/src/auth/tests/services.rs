@@ -57,7 +57,7 @@ async fn a_webhook_posts_as_itself_to_its_destinations_only_and_reads_no_message
         assert!(v.contains(&format!("Publish to \"{info}\"")), "{v}");
     }
 
-    // Yet it finds JetStream on connecting, and records and reads its own events by key, as `ants webhook serve`.
+    // Yet it finds JetStream on connecting, and records and reads its own events by key, as `ants-server webhook serve`.
     let connecting = bus::connect_retrying(&server.url, Some(&creds), None, &hook, "test", std::future::pending());
     let (_, mut hook_js) = timeout(WAIT, connecting).await.expect("github reaches JetStream").unwrap().unwrap();
     hook_js.set_timeout(PATIENT);

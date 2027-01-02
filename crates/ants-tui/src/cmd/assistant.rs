@@ -6,7 +6,7 @@ use std::{path::PathBuf, time::Duration};
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum AssistantCommand {
     /// Create the human's dedicated assistant ant and designate it, in one step: its credentials naming the human
-    /// (`ants auth user ANT --assistant-of HUMAN`), an [[ant]] working in its own home with an assistant's whoami and
+    /// (`ants-server auth user ANT --assistant-of HUMAN`), an [[ant]] working in its own home with an assistant's whoami and
     /// no fetch or execute rules, and the grant; then reload the daemon. Needs the bus's account key; run again,
     /// it keeps what is in place and completes the rest.
     #[expect(rustdoc::broken_intra_doc_links, reason = "clap help text: brackets name config tables")]
@@ -16,7 +16,7 @@ pub enum AssistantCommand {
     Disable(DisableArgs),
     /// Designate ANT as the human's assistant, in place of any other. Refused for an ant added from a template; a
     /// warning for one with a workdir other than its home or tools allowed without asking. ANT acts for the human only while its
-    /// credentials also name the human (`ants auth user ANT --assistant-of HUMAN`).
+    /// credentials also name the human (`ants-server auth user ANT --assistant-of HUMAN`).
     Set {
         #[arg(value_name = "ANT")]
         ant: UserId,
@@ -95,9 +95,9 @@ pub struct EnableArgs {
     /// The assistant ant (default: <human>-assistant).
     #[arg(long, value_name = "NAME")]
     pub name: Option<UserId>,
-    /// Create the assistant on MACHINE by admin order instead of here: its daemon has `ants signer` sign the
+    /// Create the assistant on MACHINE by admin order instead of here: its daemon has `ants-server signer` sign the
     /// assistant's credentials and lists it with the settings given, paths being MACHINE's. Needs a human device's
-    /// admin credentials, and `ants signer` running.
+    /// admin credentials, and `ants-server signer` running.
     #[arg(long = "on", value_name = "MACHINE", conflicts_with_all = ["config", "dir", "out", "store_key"])]
     pub on: Option<Machine>,
     /// With --on: how long to wait for the daemon's outcome (a duration such as 90s, 10m or 1h).
@@ -157,7 +157,7 @@ pub struct DisableArgs {
     /// ~/.config/ants/auth). Without the account key there, the revocation to run where it is gets printed.
     #[arg(long, env = "ANTS_AUTH_DIR")]
     pub dir: Option<PathBuf>,
-    /// With --retire: only record the revocation and write server.conf; push later with `ants auth push`.
+    /// With --retire: only record the revocation and write server.conf; push later with `ants-server auth push`.
     #[arg(long)]
     pub no_push: bool,
 }

@@ -21,7 +21,7 @@ pub(super) use self::keys::check_uplink_keys;
 #[cfg(test)]
 pub(super) use self::keys::{Reported, UplinkFile, compare, leaf_users, uplink_files};
 
-/// The machine's leaf node, as `ants leaf config` wrote its configuration.
+/// The machine's leaf node, as `ants-node leaf config` wrote its configuration.
 pub(super) struct Leaf {
     pub(super) path: PathBuf,
     text: String,
@@ -62,7 +62,7 @@ fn check_leaf_store(leaf: &Leaf, generic: String, now: u64) -> Check {
             leaf.path.display(),
             store.display()
         );
-        return Check::fail(check, detail, vec![format!("ants leaf config {machine} --uplink URL ...")]);
+        return Check::fail(check, detail, vec![format!("ants-node leaf config {machine} --uplink URL ...")]);
     }
     match creds::check(&store) {
         Ok(finding) if finding.kind == (Kind::LeafStore { machine: machine.clone() }) => {
@@ -83,7 +83,7 @@ fn check_leaf_store(leaf: &Leaf, generic: String, now: u64) -> Check {
 fn check_store_seed(leaf: &Leaf) -> Check {
     let check = "leaf store";
     let machine = &leaf.machine;
-    let rewrite = format!("ants leaf config {machine} --uplink URL ... (writes it)");
+    let rewrite = format!("ants-node leaf config {machine} --uplink URL ... (writes it)");
     match leaf::store_seed(&leaf.path) {
         Ok(seed) => {
             let dir = seed.parent().unwrap_or(&seed);
@@ -117,7 +117,7 @@ fn check_leaf_system(
     let path = setup.leaf_config.display();
     let machine = &leaf.machine;
     let system = auth::leaf_system_creds(&leaf.uplink);
-    let rewrite = format!("ants leaf config {machine} --uplink URL ... (picks up {})", system.display());
+    let rewrite = format!("ants-node leaf config {machine} --uplink URL ... (picks up {})", system.display());
     if !system.is_file() {
         let detail = format!(
             "no system account credentials at {}: revocations pushed to the hub do not reach this leaf",
@@ -160,7 +160,7 @@ pub(super) async fn check_leaf(
     let leaf = match leaf {
         None => return vec![Check::skip("leaf", format!("no leaf node configuration at {path}"))],
         Some(Err(e)) => {
-            let fix = "ants leaf config MACHINE --uplink URL".to_owned();
+            let fix = "ants-node leaf config MACHINE --uplink URL".to_owned();
             return vec![Check::fail("leaf", format!("{e:#}"), vec![fix])];
         }
         Some(Ok(leaf)) => leaf,
@@ -169,8 +169,9 @@ pub(super) async fn check_leaf(
     let mut checks = vec![Check::ok("leaf", format!("{path}: machine {machine}, listening on {}", leaf.listen))];
 
     let uplink = creds::check(&leaf.uplink);
-    let generic =
-        format!("ants auth leaf {machine} --ant ANT... --human HUMAN..., then ants leaf config {machine} ...");
+    let generic = format!(
+        "ants-server auth leaf {machine} --ant ANT... --human HUMAN..., then ants-node leaf config {machine} ..."
+    );
     let (check, members) = check_uplink(setup, &leaf, &uplink, ants, human, &generic, now);
     checks.push(check);
     if ants.is_empty() {
@@ -286,7 +287,7 @@ async fn check_outbox(
     }
     let admit = uplink
         .and_then(|f| f.renew().into_iter().nth(1))
-        .unwrap_or_else(|| format!("ants leaf outbox {machine} --ant ANT... --human HUMAN..."));
+        .unwrap_or_else(|| format!("ants-node leaf outbox {machine} --ant ANT... --human HUMAN..."));
     let sourcing = tokio::time::timeout(NETWORK_TIMEOUT * 2, outbox::sourcing(&connected.js, machine, members)).await;
     match sourcing {
         Err(_) => Check::warn(check, "no stream info within 10s", vec![admit]),

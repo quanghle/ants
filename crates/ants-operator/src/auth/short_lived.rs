@@ -114,8 +114,8 @@ pub(crate) fn device_entry_remover_creds(
     short_lived_creds(dir, js_domain, Permissions::for_device_entry_remover(entries))
 }
 
-/// Short-lived credentials that read and write the team directory ([`Permissions::for_team_keeper`]): `ants auth
-/// revoke` takes a revoked ant off its team with them, and `ants auth user` reads which names teams hold.
+/// Short-lived credentials that read and write the team directory ([`Permissions::for_team_keeper`]): `ants-server auth
+/// revoke` takes a revoked ant off its team with them, and `ants-server auth user` reads which names teams hold.
 pub(crate) fn team_keeper_creds(dir: &Path, js_domain: Option<&JsDomain>) -> Result<String> {
     short_lived_creds(dir, js_domain, Permissions::for_team_keeper())
 }

@@ -208,14 +208,14 @@ fn with_device(issued: Issued, device: Option<DeviceId>, label: Option<&str>, xk
     }
 }
 
-/// The permissions of the credentials of `webhook` in `dir`, `<webhook>.creds` as `ants auth user WEBHOOK --webhook`
+/// The permissions of the credentials of `webhook` in `dir`, `<webhook>.creds` as `ants-server auth user WEBHOOK --webhook`
 /// writes them ([`Permissions::for_webhook`]): issued by the bus's account, for `webhook`, hearing only its own reply
 /// inboxes as a webhook's do.
 pub fn webhook_permissions(dir: &Path, webhook: &UserId) -> Result<Permissions> {
     let path = dir.join(format!("{webhook}.creds"));
     let text = fs::read_to_string(&path).with_context(|| {
         format!(
-            "reading {} (issue them first: `ants auth user {webhook} --webhook --to ANT` or `--channel CHANNEL`)",
+            "reading {} (issue them first: `ants-server auth user {webhook} --webhook --to ANT` or `--channel CHANNEL`)",
             path.display()
         )
     })?;
@@ -231,7 +231,7 @@ pub fn webhook_permissions(dir: &Path, webhook: &UserId) -> Result<Permissions> 
     let (inbox, renewal) =
         (format!("{}.>", ants_proto::inbox_prefix(webhook)), ants_proto::subject::renew_reply(webhook.as_str()));
     if !permissions.subscribe.contains(&inbox) || permissions.subscribe.iter().any(|s| *s != inbox && *s != renewal) {
-        bail!("{} are no webhook's: issue them with `ants auth user {webhook} --webhook`", path.display());
+        bail!("{} are no webhook's: issue them with `ants-server auth user {webhook} --webhook`", path.display());
     }
     Ok(permissions)
 }

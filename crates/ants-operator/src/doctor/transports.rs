@@ -46,8 +46,8 @@ pub(super) async fn check_transports(transports: Vec<Api>, now: u64) -> Vec<Chec
         let (check, what) = match service {
             Service::DevTunnel => ("devtunnel service", "devtunnel connect"),
             Service::DevTunnelHost => ("devtunnel host service", "devtunnel host"),
-            Service::Bridge => ("bridge service", "ants bridge connect"),
-            _ => ("bridge serve service", "ants bridge serve"),
+            Service::Bridge => ("bridge service", "ants-server bridge connect"),
+            _ => ("bridge serve service", "ants-server bridge serve"),
         };
         checks.push(match state {
             State::Running => Check::ok(check, format!("running `{what}`")),
@@ -205,7 +205,7 @@ async fn check_bridge(service: Service, unit: &Unit, restart: &str) -> Vec<Check
                 format!("write a long random token into {} (mode 0600), then {restart}", file.display())
             } else {
                 format!(
-                    "the token of the hub's `ants bridge serve` into {} (mode 0600), then {restart}",
+                    "the token of the hub's `ants-server bridge serve` into {} (mode 0600), then {restart}",
                     file.display()
                 )
             };
@@ -251,7 +251,9 @@ async fn check_bridge(service: Service, unit: &Unit, restart: &str) -> Vec<Check
     let unreachable = if serving {
         restart.to_owned()
     } else {
-        format!("check that the hub's `ants bridge serve` runs and is reached at {url}, through the proxy if any")
+        format!(
+            "check that the hub's `ants-server bridge serve` runs and is reached at {url}, through the proxy if any"
+        )
     };
     let answers = matches!(probed, Ok(Probe::Answers));
     checks.push(match probed {
@@ -259,7 +261,7 @@ async fn check_bridge(service: Service, unit: &Unit, restart: &str) -> Vec<Check
         Ok(Probe::Refused(answer)) => {
             let fix = match unit.flag("--token-file") {
                 Some(file) => {
-                    format!("the same token in {file} as the hub's `ants bridge serve` takes, then {restart}")
+                    format!("the same token in {file} as the hub's `ants-server bridge serve` takes, then {restart}")
                 }
                 None => "scripts/install-units.sh with --bridge-token FILE holding the hub's bridge token".to_owned(),
             };
@@ -307,16 +309,16 @@ async fn check_pipe(check: &str, remote: &bridge::Remote, url: &str, end: End<'_
     let (unopened, elsewhere) = match end {
         End::Serve { upstream } => (
             format!(
-                "start the hub's nats-server, whose leafnodes listen on {upstream}, or give `ants bridge serve` the \
+                "start the hub's nats-server, whose leafnodes listen on {upstream}, or give `ants-server bridge serve` the \
                  --upstream of its leafnode port, then {restart}"
             ),
-            format!("give `ants bridge serve` the --upstream of the hub's leafnode port, then {restart}"),
+            format!("give `ants-server bridge serve` the --upstream of the hub's leafnode port, then {restart}"),
         ),
         End::Connect { .. } => (
-            "on the hub, start nats-server, whose leafnodes listen where `ants bridge serve --upstream` points \
+            "on the hub, start nats-server, whose leafnodes listen where `ants-server bridge serve --upstream` points \
              (127.0.0.1:7422 by default); `ants doctor` there checks the bridge serve pipe"
                 .to_owned(),
-            "on the hub, give `ants bridge serve` the --upstream of its nats-server's leafnode port".to_owned(),
+            "on the hub, give `ants-server bridge serve` the --upstream of its nats-server's leafnode port".to_owned(),
         ),
     };
     let server = match carried {
@@ -329,7 +331,7 @@ async fn check_pipe(check: &str, remote: &bridge::Remote, url: &str, end: End<'_
             return Check::fail(
                 check,
                 detail,
-                vec![format!("route every request under {url} to one `ants bridge serve`")],
+                vec![format!("route every request under {url} to one `ants-server bridge serve`")],
             );
         }
         Carried::Line(line) => match leafnode_info(&line) {
@@ -353,7 +355,7 @@ async fn check_pipe(check: &str, remote: &bridge::Remote, url: &str, end: End<'_
             return Check::ok(check, detail);
         }
         Ok(Err(what)) => format!(
-            "{listen} carries {what}, though {url} carries the hub's INFO: the running `ants bridge connect` took \
+            "{listen} carries {what}, though {url} carries the hub's INFO: the running `ants-server bridge connect` took \
              another token, URL or proxy at its start"
         ),
         Err(e) => format!("nothing carries the leaf node's uplink at {listen}: {e}"),

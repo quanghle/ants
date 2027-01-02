@@ -77,7 +77,7 @@ fn answered(check: String, answer: anyhow::Result<Option<TaskOutcome>>, wait: Du
         Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })) => Check::warn(
             check,
             format!("ants-server answers, but the bus keeps no {TASKS_BUCKET}: task changes fail"),
-            vec!["ants init".to_owned()],
+            vec!["ants-server init".to_owned()],
         ),
         Ok(Some(TaskOutcome::Refused {
             refusal: refusal @ (TaskRefusal::Expired | TaskRefusal::Unreadable { .. } | TaskRefusal::Invalid { .. }),
@@ -86,7 +86,7 @@ fn answered(check: String, answer: anyhow::Result<Option<TaskOutcome>>, wait: Du
         Ok(None) => Check::warn(
             check,
             format!("nothing answers {asker} task changes within {}s: task changes fail", wait.as_secs()),
-            vec!["ants-server serve with [server] colony, nats and creds (issue ants auth server)".to_owned()],
+            vec!["ants-server serve with [server] colony, nats and creds (issue ants-server auth server)".to_owned()],
         ),
         Err(e) => Check::skip(check, format!("asking: {e:#}")),
     }

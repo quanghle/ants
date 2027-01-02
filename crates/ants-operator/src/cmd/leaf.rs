@@ -1,4 +1,4 @@
-//! `ants leaf`: a machine's leaf node, and its outbox on the hub.
+//! `ants-node leaf`: a machine's leaf node, and its outbox on the hub.
 
 use std::path::PathBuf;
 
@@ -23,9 +23,9 @@ pub(crate) enum LeafCommand {
     /// seconds of the leaf node or the hub returning. Run it again when the machine's ants or humans change; without
     /// members, it takes those its uplink credentials carry, and to have the hub ask for the outbox at once after it
     /// stopped hearing from it. Fails if the hub does not hear from the outbox within 10 s, as without the feature
-    /// flag js_api_reply_v2 on the hub, which the server.conf of `ants auth init` turns on.
+    /// flag js_api_reply_v2 on the hub, which the server.conf of `ants-server auth init` turns on.
     Outbox {
-        /// Machine name, as given to `ants leaf config`.
+        /// Machine name, as given to `ants-node leaf config`.
         machine: Machine,
         #[command(flatten)]
         members: members::OutboxArgs,
@@ -39,31 +39,31 @@ pub(crate) enum LeafCommand {
     },
 }
 
-/// `ants leaf config`.
+/// `ants-node leaf config`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct ConfigArgs {
-    /// Machine name, as given to `ants auth leaf`.
+    /// Machine name, as given to `ants-server auth leaf`.
     pub(crate) machine: Machine,
     /// Hub URL: nats-leaf:// or tls:// for its leafnode port (also through `devtunnel connect`), ws:// or wss://
     /// for its websocket listener (a leaf node asks for <path>/leafnode). Repeatable, all of one scheme.
     #[arg(long = "uplink", value_name = "URL", required = true)]
     pub(crate) uplinks: Vec<String>,
-    /// Uplink credentials from `ants auth leaf` (default: <dir>/leaf-<machine>.creds).
+    /// Uplink credentials from `ants-server auth leaf` (default: <dir>/leaf-<machine>.creds).
     #[arg(long)]
     pub(crate) uplink_creds: Option<PathBuf>,
-    /// System account credentials from `ants auth leaf`, for the third uplink bringing the account updates
-    /// `ants auth push` sends the hub, revocations included (default: leaf-<machine>.system.creds beside the
+    /// System account credentials from `ants-server auth leaf`, for the third uplink bringing the account updates
+    /// `ants-server auth push` sends the hub, revocations included (default: leaf-<machine>.system.creds beside the
     /// uplink credentials). A colony on a shared cluster has none: with no such file beside the uplink credentials
     /// and a leaf-server.conf, the leaf node has two uplinks only.
     #[arg(long, conflicts_with = "no_system")]
     pub(crate) system_creds: Option<PathBuf>,
-    /// A colony on a shared cluster (`ants auth init --shared`): no third uplink to the hub's system account, and
-    /// the leaf-server.conf of `ants auth leaf` in place of server.conf, which the leaf node checks its clients'
+    /// A colony on a shared cluster (`ants-server auth init --shared`): no third uplink to the hub's system account, and
+    /// the leaf-server.conf of `ants-server auth leaf` in place of server.conf, which the leaf node checks its clients'
     /// credentials against, revocations included.
     #[arg(long)]
     pub(crate) no_system: bool,
-    /// The bus's server.conf from `ants auth init`, or for a colony on a shared cluster the leaf-server.conf from
-    /// `ants auth leaf` (default: <dir>/server.conf, or <dir>/leaf-server.conf when the leaf has no system account
+    /// The bus's server.conf from `ants-server auth init`, or for a colony on a shared cluster the leaf-server.conf from
+    /// `ants-server auth leaf` (default: <dir>/server.conf, or <dir>/leaf-server.conf when the leaf has no system account
     /// credentials).
     #[arg(long)]
     pub(crate) server_conf: Option<PathBuf>,
@@ -124,7 +124,7 @@ fn trust(
     Trust { system_creds, server_conf, shared }
 }
 
-/// `ants leaf config`, for the hub's JetStream `domain` if it has one.
+/// `ants-node leaf config`, for the hub's JetStream `domain` if it has one.
 fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
     let ConfigArgs {
         machine,
@@ -177,14 +177,14 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
         "{}\n{taken}\n\
          switch the uplink: run this again\n\
          clients on this machine: nats://{listen} (the default) with the hub's --js-domain{revocations}\n\
-         once the leaf is up: ants leaf outbox {machine}{1}",
+         once the leaf is up: ants-node leaf outbox {machine}{1}",
         out.display(),
         if default_out { String::new() } else { format!(" --leaf-config {}", out.display()) }
     );
     Ok(())
 }
 
-/// `ants leaf outbox`.
+/// `ants-node leaf outbox`.
 async fn outbox(
     conn: &Connection<'_>,
     machine: Machine,
@@ -227,7 +227,7 @@ async fn outbox(
 
 #[cfg(test)]
 mod tests {
-    //! Tests of `ants leaf config`'s choice between a self-hosted colony's leaf node and a shared cluster's.
+    //! Tests of `ants-node leaf config`'s choice between a self-hosted colony's leaf node and a shared cluster's.
 
     use ants_proto::{Machine, Role};
     use ants_test_support::{remove_scratch, scratch_dir};

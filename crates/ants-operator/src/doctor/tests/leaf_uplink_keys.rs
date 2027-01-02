@@ -48,7 +48,7 @@ fn uplinks_on_their_files_keys_pass_and_one_on_an_old_key_fails_naming_the_resta
     assert_eq!(check.status, Status::Ok, "{check}");
     assert!(check.detail.contains("3 uplinks"), "{check}");
 
-    // The store uplink kept the user it connected as before `ants auth leaf` reissued its file.
+    // The store uplink kept the user it connected as before `ants-server auth leaf` reissued its file.
     let stale = [reported("m1", "ABUS", "UNEW1"), reported("m1", "ASTORE", "UOLD2"), reported("m1", "ASYS", "UNEW3")];
     let check = compare(&files, &stale, &[]);
     assert_eq!(check.status, Status::Fail, "{check}");
@@ -57,7 +57,7 @@ fn uplinks_on_their_files_keys_pass_and_one_on_an_old_key_fails_naming_the_resta
     assert!(!check.detail.contains("leaf-m1.creds holds"), "{check}");
     assert_eq!(check.fix.len(), 1, "{check}");
     assert!(check.fix[0].starts_with("on m1: restart the leaf node's nats-server"), "{check}");
-    assert!(check.fix[0].contains("ants leaf config m1 --uplink URL ..."), "{check}");
+    assert!(check.fix[0].contains("ants-node leaf config m1 --uplink URL ..."), "{check}");
 
     // Another machine's uplink, or one in another account, is no match.
     let elsewhere = [reported("m2", "ABUS", "UNEW1"), reported("m1", "ASTORE", "UNEW1")];
@@ -76,7 +76,7 @@ fn a_team_copy_passes_for_an_uplink_renewed_since_and_fails_for_one_its_reissue_
     assert_eq!(renewed.status, Status::Ok, "{renewed}");
     assert!(renewed.detail.contains("1 renewed since"), "{renewed}");
 
-    // The uplink still runs on a renewal of the key before `ants auth leaf` reissued the copy.
+    // The uplink still runs on a renewal of the key before `ants-server auth leaf` reissued the copy.
     let replaced = compare(&copy, &[reported("m1", "ABUS", "UOLD_RENEWED")], &issued);
     assert_eq!(replaced.status, Status::Fail, "{replaced}");
     assert!(replaced.detail.contains("connected as UOLD_RENEWED"), "{replaced}");
@@ -179,7 +179,7 @@ fn all_three_ok(check: &Check) -> bool {
     check.status == Status::Ok && check.detail.contains("3 uplinks")
 }
 
-/// Uplink credentials `ants auth leaf` reissues in place: a SIGHUP of the unchanged leaf.conf keeps all three uplinks
+/// Uplink credentials `ants-server auth leaf` reissues in place: a SIGHUP of the unchanged leaf.conf keeps all three uplinks
 /// on their old users (nats-server 2.15.3, as in the ants-u0i.6 rehearsal), which the doctor fails naming the restart;
 /// connecting them again by respelling their credentials paths moves them to the new users.
 #[tokio::test]

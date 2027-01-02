@@ -1,4 +1,4 @@
-//! Credentials past `ants auth` issuing them: enrollment and renewal asked over NATS and the approver answering them,
+//! Credentials past `ants-server auth` issuing them: enrollment and renewal asked over NATS and the approver answering them,
 //! the registry of issued keys and its listings, revoking them and pushing the account that carries the revocations,
 //! seeds kept in the OS credential store, and the passphrase-encrypted backup of the account keys.
 

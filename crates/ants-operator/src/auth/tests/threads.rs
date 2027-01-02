@@ -13,7 +13,7 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
     let (_, b_js) = server.connect_as(&bob, Role::Human).await;
     let (_, d_js) = server.connect(&dev_a).await;
     let missing = Meta::open(&a_js, None, &alice).await.unwrap().title(&thread).await.unwrap_err();
-    assert_eq!(missing.to_string(), MISSING, "no bucket before `ants init`");
+    assert_eq!(missing.to_string(), MISSING, "no bucket before `ants-server init`");
     assert!(denied(d_js.create_stream(ants_daemon::hub::threads_config())).await, "only a human creates it");
     a_js.create_stream(ants_daemon::hub::threads_config()).await.unwrap();
     let (alice_meta, bob_meta) =

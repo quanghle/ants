@@ -11,7 +11,7 @@ pub const FILE: &str = "site.json";
 pub struct Site {
     /// The WebSocket address of the NATS server the page connects to: ws:// or wss://.
     pub server: String,
-    /// The text of the hub's bootstrap credentials file (`ants auth bootstrap`), public, with which the page asks
+    /// The text of the hub's bootstrap credentials file (`ants-server auth bootstrap`), public, with which the page asks
     /// `ants signer` to register its device; none on a server the page connects to without credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<String>,

@@ -13,7 +13,7 @@ use crate::credentials::approver::Approver;
 use crate::credentials::issued::Kind;
 use crate::node::members::Members;
 
-/// A JetStream context, of `domain` if any, for the forge, whose credentials `ants auth user --forge` issues, replies
+/// A JetStream context, of `domain` if any, for the forge, whose credentials `ants-server auth user --forge` issues, replies
 /// under [`FORGE_INBOX`].
 async fn connect_forge(dir: &Path, url: &str, domain: Option<&JsDomain>) -> jetstream::Context {
     let team = dir.join("auth");

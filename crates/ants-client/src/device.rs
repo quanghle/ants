@@ -220,7 +220,7 @@ impl Credentials {
         let tags = || user.tags.iter().map(String::as_str);
         if !is_web(tags()) {
             return Err(Error::Credentials(format!(
-                "credentials of {} that are no web device's: issue them with `ants auth user {} --human --web \
+                "credentials of {} that are no web device's: issue them with `ants-server auth user {} --human --web \
                  --public-key {public_key}`",
                 user.id, user.id
             )));
@@ -229,7 +229,7 @@ impl Credentials {
         let Some(device) = DeviceId::from_tags(tags()) else {
             return Err(Error::Credentials(format!(
                 "web credentials require a device id; reissue with \
-                 `ants auth user {} --human --web --public-key {public_key}`",
+                 `ants-server auth user {} --human --web --public-key {public_key}`",
                 user.id
             )));
         };
@@ -275,7 +275,7 @@ impl Credentials {
 
     /// The command that revokes the device, on the machine holding the account keys.
     pub fn revoke_command(&self) -> String {
-        format!("ants auth revoke --key {}", self.public_key)
+        format!("ants-server auth revoke --key {}", self.public_key)
     }
 }
 
@@ -292,7 +292,7 @@ pub fn unauthenticated(human: UserId) -> Session {
     }
 }
 
-/// The bus's public bootstrap credentials (`ants auth bootstrap`), with which a device asks `ants signer` to register
+/// The bus's public bootstrap credentials (`ants-server auth bootstrap`), with which a device asks `ants signer` to register
 /// it. Their seed is public: the account's signature limits them to registration requests.
 #[derive(Clone)]
 pub struct Bootstrap {

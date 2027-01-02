@@ -167,7 +167,7 @@ pub fn unlist(path: &Path, name: &UserId, manager: Option<&UserId>, user_home: &
         }
         (None, _, None) => bail!(
             "{name} was not added from a template: remove its [[ant]] entry from {} by hand and revoke its \
-             credentials with `ants auth revoke {name}` where the account key is",
+             credentials with `ants-server auth revoke {name}` where the account key is",
             path.display()
         ),
     };
@@ -280,7 +280,7 @@ pub async fn clean_worktrees(
     cleaned.lines()
 }
 
-/// Drop `ant`, whose keys `ants retire` or `ants auth revoke` revoked in the auth directory `dir`, from the leaf nodes
+/// Drop `ant`, whose keys `ants retire` or `ants-server auth revoke` revoked in the auth directory `dir`, from the leaf nodes
 /// whose members the registry keeps it among ([`members::behind`]), as a retire order does. For this machine's leaf
 /// node (the active colony’s leaf config): renew its uplink credentials for the same key without what they allowed only for
 /// the ant ([`auth::shrink_leaf`]), have the node reconnect its uplink with them ([`crate::node::leaf::uplink::shrink_and_reconnect`]), and
@@ -313,8 +313,8 @@ async fn leave_leaves_with(
         Ok(machines) => machines,
         Err(e) => {
             return vec![format!(
-                "reading the leaf nodes {ant} is behind from {} failed ({e:#}): `ants auth leaf M --remove-ant {ant}` \
-                 and `ants leaf outbox M --remove-ant {ant}` drop it from the leaf node of M",
+                "reading the leaf nodes {ant} is behind from {} failed ({e:#}): `ants-server auth leaf M --remove-ant {ant}` \
+                 and `ants-node leaf outbox M --remove-ant {ant}` drop it from the leaf node of M",
                 dir.display()
             )];
         }
@@ -329,7 +329,7 @@ async fn leave_leaves_with(
     });
     let remedy = |machine: &Machine| {
         format!(
-            "until a human runs `ants auth leaf {machine} --remove-ant {ant}` where the account key is and `ants leaf \
+            "until a human runs `ants-server auth leaf {machine} --remove-ant {ant}` where the account key is and `ants-node leaf \
              outbox {machine} --remove-ant {ant}`, they keep {ant}'s rights"
         )
     };
@@ -401,7 +401,7 @@ async fn leave_here(
     let mut said = vec![renewed];
     if let Err(e) = members::retired(dir, machine, ant) {
         said.push(format!(
-            "dropping {ant} from the members of {machine} in {} failed ({e:#}): a later `ants auth leaf {machine}` \
+            "dropping {ant} from the members of {machine} in {} failed ({e:#}): a later `ants-server auth leaf {machine}` \
              without `--remove-ant {ant}` gives the uplink {ant}'s rights back",
             dir.display()
         ));
@@ -414,7 +414,7 @@ async fn leave_here(
         Ok(true) => said.push(format!("the hub no longer takes {ant}'s messages from the outbox of {machine}")),
         Ok(false) => {}
         Err(e) => said.push(format!(
-            "dropping {ant} from what the hub takes from the outbox of {machine} failed ({e:#}): `ants leaf outbox \
+            "dropping {ant} from what the hub takes from the outbox of {machine} failed ({e:#}): `ants-node leaf outbox \
              {machine}` on {machine} drops it, if the hub takes from that outbox"
         )),
     }
@@ -433,7 +433,7 @@ pub struct RetireArgs {
     /// ~/.config/ants/auth). Without the account key there, the revocation to run where it is gets printed.
     #[arg(long, env = "ANTS_AUTH_DIR")]
     pub dir: Option<PathBuf>,
-    /// Only record the revocation and write server.conf; push later with `ants auth push`.
+    /// Only record the revocation and write server.conf; push later with `ants-server auth push`.
     #[arg(long)]
     pub no_push: bool,
     /// The https:// endpoint of the NATS host of a colony on a shared cluster, which closes the connections of the
@@ -538,8 +538,8 @@ pub async fn retire(
         ),
         Err(_) => {
             let revoke = match &key {
-                Some(key) => format!("ants auth revoke --key {key} --earlier"),
-                None => format!("ants auth revoke {name}"),
+                Some(key) => format!("ants-server auth revoke --key {key} --earlier"),
+                None => format!("ants-server auth revoke {name}"),
             };
             println!(
                 "no account key in {}: revoke the credentials of {name} where it is, with `{revoke}`, which also \
@@ -563,7 +563,7 @@ pub async fn retire(
     if let Some(revoked) = revoked {
         if args.no_push {
             if !revoked.is_empty() {
-                println!("push the revocation to the hub with `ants auth push --nats URL`");
+                println!("push the revocation to the hub with `ants-server auth push --nats URL`");
             }
         } else {
             if !revoked.is_empty() {
@@ -699,7 +699,7 @@ mod tests {
         let said = leave_leaves_with(&team, &p("dev-c"), None, local(&conf, &m1, &m1_uplink), reload).await;
         let [said] = said.as_slice() else { panic!("{said:?}") };
         assert!(said.contains("renewed without dev-c: the leaf node reloaded"), "{said}");
-        assert!(said.contains("not connected to the hub): `ants leaf outbox m1` on m1 drops it"), "{said}");
+        assert!(said.contains("not connected to the hub): `ants-node leaf outbox m1` on m1 drops it"), "{said}");
         let (shrunk, shrunk_key) = auth::read_creds(&m1_uplink).unwrap();
         assert_eq!(shrunk_key.public_key(), key.public_key());
         assert!(auth::allows_all(&old, &shrunk).unwrap() && !auth::allows_all(&shrunk, &old).unwrap());
@@ -712,9 +712,9 @@ mod tests {
         let said = leave_leaves_with(&team, &p("dev-a"), None, local(&conf, &m2, &missing), reload).await;
         let [elsewhere, here] = said.as_slice() else { panic!("{said:?}") };
         assert!(elsewhere.starts_with("dev-a is behind the leaf node m1, whose uplink credentials are on another"));
-        assert!(elsewhere.contains("`ants auth leaf m1 --remove-ant dev-a`"), "{elsewhere}");
+        assert!(elsewhere.contains("`ants-server auth leaf m1 --remove-ant dev-a`"), "{elsewhere}");
         assert!(here.starts_with("the uplink credentials of the leaf node m2 were left as they are"), "{here}");
-        assert!(here.contains("`ants leaf outbox m2 --remove-ant dev-a`"), "{here}");
+        assert!(here.contains("`ants-node leaf outbox m2 --remove-ant dev-a`"), "{here}");
         assert_eq!(members::issued(&team, &m1).unwrap().unwrap().ants, [p("dev-a")]);
         assert_eq!(members::issued(&team, &m2).unwrap().unwrap().ants, [p("dev-a")]);
         std::fs::remove_dir_all(dir).unwrap();

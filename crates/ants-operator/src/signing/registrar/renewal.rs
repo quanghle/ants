@@ -1,6 +1,6 @@
 //! Renewals of the credentials a registration granted, answered from the signer's own records alone: renewed while
 //! their grant holds, else refused. GitHub is never asked, so a renewal works while GitHub is unreachable; a member
-//! who left an organization or team loses access through revocation (the membership sweep or `ants auth revoke`).
+//! who left an organization or team loses access through revocation (the membership sweep or `ants-server auth revoke`).
 
 use ants_daemon::config::registration::{GithubAccount, Grant};
 use ants_proto::{RenewReply, RenewRequest};

@@ -75,7 +75,7 @@ pub async fn enable(nats: &Nats<'_>, args: EnableArgs, say: &mut Say) -> Result<
         bail!(
             "creating an assistant ant needs the bus's account key, which signs its credentials, and {} holds none: \
              run `ants assistant enable` on the machine holding it (or give --dir), or designate an existing ant \
-             with `ants auth user ANT --assistant-of {human}` there and `ants assistant set ANT`",
+             with `ants-server auth user ANT --assistant-of {human}` there and `ants assistant set ANT`",
             dir.display()
         );
     }
@@ -167,7 +167,7 @@ fn serve_through(services: &mut Services, name: &UserId, path: &Path, say: &mut 
         Outcome::Done(command) => say.line(format!("daemon reloaded to serve {name} ({command})")),
         Outcome::NotRunning => say.line(format!("the daemon service is not running; it serves {name} once started")),
         outcome => say.line(format!(
-            "{}serve {name}: reload `ants daemon` with SIGHUP, or its service ({}); the ants it serves carry on",
+            "{}serve {name}: reload `ants-node daemon` with SIGHUP, or its service ({}); the ants it serves carry on",
             failure(outcome),
             services.manual(Service::Daemon, Action::Reload)
         )),
@@ -267,7 +267,7 @@ fn held(out: &Path, dir: &Path, ant: &UserId, human: &UserId) -> Result<Held> {
         Ok(user) => bail!("{} holds the credentials of {}, not {ant}", out.display(), user.id),
         Err(e) => bail!(
             "{} holds credentials that do not make {ant} the assistant of {human} ({e}): `ants assistant set {ant}` \
-             designates an existing ant, once `ants auth user {ant} --assistant-of {human}` issued its credentials; \
+             designates an existing ant, once `ants-server auth user {ant} --assistant-of {human}` issued its credentials; \
              else give another --name",
             out.display()
         ),
@@ -371,7 +371,7 @@ pub(crate) async fn disable_with(
         bail!(
             "{candidate} is not a dedicated assistant of {human} on this machine (an [[ant]] of {} working in its \
              home, its credentials naming {human}), so nothing changed: `ants assistant disable` withdraws the grant \
-             alone; unlist the ant and revoke its credentials (`ants auth revoke {candidate}`) by hand",
+             alone; unlist the ant and revoke its credentials (`ants-server auth revoke {candidate}`) by hand",
             path.display()
         );
     }
@@ -390,7 +390,7 @@ pub(crate) async fn disable_with(
     let Some(dedicated) = dedicated else {
         if let Some(before) = &withdrawn {
             say.line(format!(
-                "Its credentials still name {human}: `ants auth revoke {before}` where the account key is revokes them."
+                "Its credentials still name {human}: `ants-server auth revoke {before}` where the account key is revokes them."
             ));
         }
         return Ok(());
@@ -479,7 +479,7 @@ impl Dedicated {
             }
             Err(_) => {
                 say.line(format!(
-                    "no account key in {}: revoke the credentials of {name} where it is, with `ants auth revoke --key \
+                    "no account key in {}: revoke the credentials of {name} where it is, with `ants-server auth revoke --key \
                      {} --earlier`",
                     dir.display(),
                     self.key
@@ -511,7 +511,7 @@ impl Dedicated {
                 Ok(())
             }
             (true, true) => {
-                say.line("push the revocation to the hub with `ants auth push --nats URL`");
+                say.line("push the revocation to the hub with `ants-server auth push --nats URL`");
                 Ok(())
             }
             (false, _) => Ok(()),

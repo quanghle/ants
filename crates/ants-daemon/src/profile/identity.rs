@@ -62,7 +62,7 @@ pub async fn forget(js: &jetstream::Context, js_domain: Option<&JsDomain>, ant: 
 }
 
 /// Forget up to when `ant` heard its messages, before its consumers of new ones are deleted on purpose: created again,
-/// they start with what is stored from then on. `js` has the credentials `ants auth revoke` forgets ants with.
+/// they start with what is stored from then on. `js` has the credentials `ants-server auth revoke` forgets ants with.
 pub async fn forget_heard(js: &jetstream::Context, js_domain: Option<&JsDomain>, ant: &UserId) -> Result<()> {
     let kv = DirectKv::new(js, js_domain, IDENTITIES_BUCKET).await?;
     Identity { kv, ant: ant.clone(), id: Arc::default() }.hear(|heard| *heard = Heard::default()).await
@@ -325,7 +325,7 @@ impl Identity {
             if !told {
                 let until = match mark.moving {
                     Some(_) => "that move ends",
-                    None => "`ants ant unseal` or `ants auth revoke`",
+                    None => "`ants ant unseal` or `ants-server auth revoke`",
                 };
                 tracing::warn!(
                     ant = %self.ant,

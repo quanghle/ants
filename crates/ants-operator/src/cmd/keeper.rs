@@ -9,7 +9,7 @@ use crate::connection::Connection;
 use crate::keeper;
 use crate::release::upgrade;
 
-/// `ants keeper`.
+/// `ants-server keeper`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct KeeperArgs {
     /// Serve GET /healthz and GET /metrics (Prometheus text format) for reply feedback (default: off).

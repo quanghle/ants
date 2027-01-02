@@ -310,7 +310,7 @@ pub async fn export(
         mark_moved(&kv, ant, Some(mark), None).await?;
         println!(
             "{ant} marked moved: its daemon drains it and leaves the colony, and no daemon starts it; \
-             `ants ant unseal {ant}` undoes the move, `ants auth revoke {ant}` ends it on this bus once the import \
+             `ants ant unseal {ant}` undoes the move, `ants-server auth revoke {ant}` ends it on this bus once the import \
              succeeded"
         );
     }
@@ -397,7 +397,7 @@ async fn wait_between_prompts(js: &async_nats::jetstream::Context, ant: &UserId)
 pub(crate) async fn read(kv: &DirectKv, ant: &UserId) -> Result<(Option<AntIdentity>, u64)> {
     let (found, last) = kv.lookup_last(ant.as_str()).await?;
     match found {
-        Lookup::NoBucket => bail!("no {IDENTITIES_BUCKET} bucket: `ants init` creates it"),
+        Lookup::NoBucket => bail!("no {IDENTITIES_BUCKET} bucket: `ants-server init` creates it"),
         Lookup::NoValue => Ok((None, last)),
         Lookup::Value(value) => {
             let record: AntIdentity =
@@ -459,12 +459,12 @@ pub fn moved_line(ant: &UserId, mark: &MovedMark, now: DateTime<Utc>) -> String 
         ),
         None => format!(
             "{ant} was moved to another bus by {by} {ago}: no daemon serves it; `ants ant unseal {ant}` undoes the \
-             move, `ants auth revoke {ant}` ends it on this bus"
+             move, `ants-server auth revoke {ant}` ends it on this bus"
         ),
     }
 }
 
-/// `ants ant import`'s arguments: `ants add`'s but the name.
+/// `ants ant import`'s arguments: `ants-node add`'s but the name.
 #[derive(clap::Args, Debug)]
 pub struct ImportArgs {
     /// The file `ants ant export` wrote.
@@ -479,15 +479,15 @@ pub struct ImportArgs {
     /// as <name>.nk, until they are complete.
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Keep the ant's NKey seed in the OS credential store, never in a file, as `ants add --store-key` does.
+    /// Keep the ant's NKey seed in the OS credential store, never in a file, as `ants-node add --store-key` does.
     #[arg(long)]
     pub store_key: bool,
-    /// Complete the credentials with the user JWT `ants auth user NAME --public-key ...` printed: the JWT, a file
+    /// Complete the credentials with the user JWT `ants-server auth user NAME --public-key ...` printed: the JWT, a file
     /// holding it, or `-` to read it from stdin.
     #[arg(long, value_name = "JWT", conflicts_with = "enroll")]
     pub jwt: Option<String>,
-    /// Ask for the credentials over NATS with these enrollment credentials (`ants auth enroll NAME`), and wait for
-    /// `ants enroll approve NAME` on the machine holding the account key.
+    /// Ask for the credentials over NATS with these enrollment credentials (`ants-server auth enroll NAME`), and wait for
+    /// `ants-server enroll approve NAME` on the machine holding the account key.
     #[arg(long, value_name = "CREDS")]
     pub enroll: Option<PathBuf>,
     /// Server to send the enrollment request to (default: --nats, the machine's leaf node or the hub).
@@ -682,7 +682,7 @@ async fn create(js: &async_nats::jetstream::Context, kv: &DirectKv, identity: &A
     if let Some(same) = held.values().find(|record| record.id == identity.id) {
         bail!(
             "the bus holds this ant already, as {}: one bus never holds two copies of an ant; after a move, \
-             `ants auth revoke {}` ends the copy here",
+             `ants-server auth revoke {}` ends the copy here",
             same.ant,
             same.ant
         );

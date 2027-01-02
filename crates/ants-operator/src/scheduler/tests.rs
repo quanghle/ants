@@ -49,7 +49,7 @@ fn credentials_must_be_the_schedule_s_own() {
     .unwrap();
     let err = format!("{:#}", resolve(vec![schedule("nightly", Some(out), to)], "nats://hub", None).unwrap_err());
     assert!(err.contains("schedule nightly") && err.contains("are not schedule nightly's"), "{err}");
-    assert!(err.contains("ants auth user nightly --webhook --to dev-a"), "{err}");
+    assert!(err.contains("ants-server auth user nightly --webhook --to dev-a"), "{err}");
 
     let ok = resolve(vec![schedule("nightly", None, Destination::Ant(p("dev-a")))], "nats://hub", None).unwrap();
     assert_eq!(ok[0].nats.as_deref(), Some("nats://hub"));

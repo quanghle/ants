@@ -31,7 +31,7 @@ pub struct Approver {
     js_domain: Option<JsDomain>,
     /// The bus's account, which must have issued the credentials a request proves.
     pub(crate) account: String,
-    /// User keys revoked in the auth directory (`ants auth revoke`), whose credentials prove nothing.
+    /// User keys revoked in the auth directory (`ants-server auth revoke`), whose credentials prove nothing.
     pub(crate) revoked: HashSet<String>,
     pub(crate) listen: Duration,
     /// The auth directory, whose registry tells which credentials a registration granted.

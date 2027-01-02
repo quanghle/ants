@@ -269,7 +269,7 @@ async fn use_renewed((leaf, machine, renewed): Renewal<'_>, ant: &UserId) -> Res
         }
     };
     let why = format!(
-        "{why}; until a human runs `ants auth leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches \
+        "{why}; until a human runs `ants-server auth leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches \
          only the ants of this machine"
     );
     Err(Left { why, changed })

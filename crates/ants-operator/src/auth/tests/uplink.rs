@@ -516,7 +516,7 @@ fn each_assistant_added_grows_the_uplink_by_the_same_measure() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The longest uplink credentials `ants auth leaf` issues, far over the hub's max_control_line, still connect.
+/// The longest uplink credentials `ants-server auth leaf` issues, far over the hub's max_control_line, still connect.
 #[tokio::test]
 async fn the_longest_uplink_credentials_connect() {
     let leaf_port = free_port();
@@ -554,7 +554,7 @@ async fn the_longest_uplink_credentials_connect() {
     .await;
 }
 
-/// A hub with a JetStream domain, and a leaf node without JetStream whose uplink uses `ants auth leaf` credentials
+/// A hub with a JetStream domain, and a leaf node without JetStream whose uplink uses `ants-server auth leaf` credentials
 /// for dev-a and the webhook github: dev-a reaches the hub's stream through the domain, and github delivers there
 /// (to dev-b, elsewhere); dev-b and the webhook alerts, also valid on the leaf, get nothing across.
 #[tokio::test]
@@ -597,7 +597,7 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     let on_m1 = members(std::slice::from_ref(&dev_a), &[]);
     let missing =
         issue_leaf(&team, &m1, &on_m1, &[p("ci")], EnrollApprover::Without, Some(&domain), &leaf_creds).unwrap_err();
-    assert!(format!("{missing:#}").contains("ants auth user ci --webhook"), "{missing:#}");
+    assert!(format!("{missing:#}").contains("ants-server auth user ci --webhook"), "{missing:#}");
     issue(&team, &p("dev-c"), Role::Ant, Some(&domain), &team.join("dev-c.creds")).unwrap();
     let ant =
         issue_leaf(&team, &m1, &on_m1, &[p("dev-c")], EnrollApprover::Without, Some(&domain), &leaf_creds).unwrap_err();
@@ -633,7 +633,7 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     let usages = ants_daemon::monitoring::storage::measure(&a_js, Some(&domain), &Default::default()).await.unwrap();
     assert!(usages.iter().all(|u| !u.leaf && u.domain.as_deref() == Some("hub")), "{usages:?}");
 
-    // github, as `ants webhook serve` on the leaf, keeps its events in the bucket and delivers to dev-b's inbox.
+    // github, as `ants-server webhook serve` on the leaf, keeps its events in the bucket and delivers to dev-b's inbox.
     let hook_js = connect_to(&leaf.url, &team.join("github.creds"), Some(&domain), &github).await;
     let seen = DirectKv::new(&hook_js, Some(&domain), ants_proto::WEBHOOKS_BUCKET).await.unwrap();
     ants_test_support::eventually("github on the leaf reaches the hub's webhooks bucket", async || {

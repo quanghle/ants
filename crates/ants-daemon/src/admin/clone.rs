@@ -83,7 +83,7 @@ pub(super) async fn apply(
                 order,
                 &format!(
                     "{e:#}; all undone, but the clone's key {key} that `ants signer` signed stays valid, held by no \
-                     one, until `ants auth revoke --key {key}` where the account key is"
+                     one, until `ants-server auth revoke --key {key}` where the account key is"
                 ),
             ),
             None => refused(order, &format!("{e:#}; all undone")),

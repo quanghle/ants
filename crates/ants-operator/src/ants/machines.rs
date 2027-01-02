@@ -36,7 +36,7 @@ pub async fn holder(js: &jetstream::Context) -> Result<Option<AccountHolder>> {
 pub fn held_on(holder: &AccountHolder, now: chrono::DateTime<Utc>) -> String {
     let host = if holder.hostname.is_empty() { String::new() } else { format!(" (host {})", holder.hostname) };
     let ago = short(since(holder.updated_at, now));
-    format!("machine {}{host}, as `ants signer` there recorded {ago} ago", holder.machine)
+    format!("machine {}{host}, as `ants-server signer` there recorded {ago} ago", holder.machine)
 }
 
 /// The key and value of each live entry of [`MACHINES_BUCKET`] on `filter` (a subject under `$KV.ants_machines.`), in

@@ -81,6 +81,10 @@ fn service_help_and_operator_flags_keep_their_names() {
     assert!(keeper.status.success());
     let keeper = String::from_utf8(keeper.stdout).unwrap();
     assert!(keeper.contains("--colony") && keeper.contains("ANTS_COLONY") && keeper.contains("profile"), "{keeper}");
+    let auth = run(&["auth", "revoke", "--help"]);
+    assert!(auth.status.success(), "{auth:?}");
+    let auth = String::from_utf8(auth.stdout).unwrap();
+    assert!(auth.contains("--key") && auth.contains("--earlier"), "{auth}");
     let daemon = run(&["daemon", "--help"]);
     assert!(!daemon.status.success());
 }

@@ -1,4 +1,4 @@
-//! `ants auth`: the account keys, and the credentials they sign.
+//! `ants-server auth`: the account keys, and the credentials they sign.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,7 +25,7 @@ pub(crate) enum AuthCommand {
     /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them and turns
     /// on the feature flags js_ack_fc_v2 and js_api_reply_v2 their credentials need. With --shared, create only the
     /// bus account and the store account, for a colony on a NATS cluster whose host holds the operator: the seeds stay
-    /// in the auth directory, and the host signs the two accounts from `ants auth keys` and `ants auth host-spec`.
+    /// in the auth directory, and the host signs the two accounts from `ants-server auth keys` and `ants-server auth host-spec`.
     Init {
         /// Create the seeds of the two accounts only: no operator, system account or server.conf.
         #[arg(long)]
@@ -60,7 +60,7 @@ pub(crate) enum AuthCommand {
     },
     /// Issue credentials for an ant, allowing only the subjects of its role, with --human for a human, a CLI user,
     /// with --human --web for a human's web device, a page of the web client, with only the rights the page uses,
-    /// with --webhook for a webhook of `ants webhook serve`, with --observer for a hook observing the bus's
+    /// with --webhook for a webhook of `ants-server webhook serve`, with --observer for a hook observing the bus's
     /// events, with --forge for anthub, or with --assistant-of for an ant assisting a human.
     /// `human` always gets a human's. Give the hub's
     /// --js-domain, if it has one, so they work with it.
@@ -83,7 +83,7 @@ pub(crate) enum AuthCommand {
         store_key: bool,
     },
     /// Issue enrollment credentials for a new ant: they may only ask for the ant's credentials, with
-    /// `ants add NAME --enroll FILE` on its machine, and hear the answer `ants enroll approve` or `reject`
+    /// `ants-node add NAME --enroll FILE` on its machine, and hear the answer `ants-server enroll approve` or `reject`
     /// gives here. They expire after --ttl, or never with --ttl 0.
     Enroll {
         ant: UserId,
@@ -97,9 +97,9 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Issue the bus's public bootstrap credentials, which may only ask `ants signer` to register a human's new
+    /// Issue the bus's public bootstrap credentials, which may only ask `ants-server signer` to register a human's new
     /// device (`ants login`) and hear its answers: no JetStream, messages of at most 4 KiB. The file is meant to be
-    /// shared, and readable by all; revoke them with `ants auth revoke bootstrap` and issue new ones here.
+    /// shared, and readable by all; revoke them with `ants-server auth revoke bootstrap` and issue new ones here.
     Bootstrap {
         /// How long the bootstrap credentials stay valid (a duration such as 30d or 1h; 0 for no expiry).
         #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse, default_value = "0")]
@@ -111,7 +111,7 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Issue the credentials of the keeper, `ants keeper`: it hears the requests of tasks, teams, trails and
+    /// Issue the credentials of the keeper, `ants-server keeper`: it hears the requests of tasks, teams, trails and
     /// reactions and answers each, and keeps the buckets held in memory.
     Keeper {
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
@@ -120,7 +120,7 @@ pub(crate) enum AuthCommand {
         /// Where to write the credentials (default: <dir>/keeper.creds).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Keep the NKey seed in the OS credential store, never in a file, as `ants auth user --store-key` does.
+        /// Keep the NKey seed in the OS credential store, never in a file, as `ants-server auth user --store-key` does.
         #[arg(long)]
         store_key: bool,
     },
@@ -136,7 +136,7 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         store_key: bool,
     },
-    /// Issue the credentials of the channel manager, `ants channel serve`: it hears channel management requests and
+    /// Issue the credentials of the channel manager, `ants-server channel serve`: it hears channel management requests and
     /// answers each once, reads the colony and the humans, writes the channels and posts in them.
     ChannelManager {
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
@@ -145,7 +145,7 @@ pub(crate) enum AuthCommand {
         /// Where to write the credentials (default: <dir>/channel-manager.creds).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Keep the NKey seed in the OS credential store, never in a file, as `ants auth user --store-key` does.
+        /// Keep the NKey seed in the OS credential store, never in a file, as `ants-server auth user --store-key` does.
         #[arg(long)]
         store_key: bool,
     },
@@ -168,8 +168,8 @@ pub(crate) enum AuthCommand {
     /// Issue the uplink credentials of a machine's leaf node (leafnodes.remotes[].credentials), allowing what the
     /// ants and humans on the machine may do and usable only by a leaf node connection, the store account credentials
     /// of its second uplink, through which the hub sources the machine's outbox, and the system account credentials of
-    /// its third, which only hears the account updates `ants auth push` sends the hub, both recorded and revoked with
-    /// the uplink (`ants auth revoke leaf-<machine>`) and as long-lived. For a colony on a shared cluster (`ants auth
+    /// its third, which only hears the account updates `ants-server auth push` sends the hub, both recorded and revoked with
+    /// the uplink (`ants-server auth revoke leaf-<machine>`) and as long-lived. For a colony on a shared cluster (`ants-server auth
     /// init --shared`), which has no system account of the hub's to join, it writes no system account credentials,
     /// but leaf-server.conf instead: the trust file of the leaf node, naming the colony's accounts and their
     /// revocations; copy it to the leaf node's machine, and again after a revocation.
@@ -203,19 +203,19 @@ pub(crate) enum AuthCommand {
         /// Name the credentials carry; every key issued to it is revoked.
         #[arg(required_unless_present = "keys")]
         name: Option<String>,
-        /// Public user NKey to revoke (repeatable), as `ants auth revoked` or the credentials' JWT shows it.
+        /// Public user NKey to revoke (repeatable), as `ants-server auth revoked` or the credentials' JWT shows it.
         #[arg(long = "key", value_name = "KEY")]
         keys: Vec<String>,
         /// Also revoke the live keys each --key was renewed from (`ants renew`), and those they were renewed from in
-        /// turn, which stay valid until they expire otherwise: what `ants retire`, `ants keys remove`, `ants login`
+        /// turn, which stay valid until they expire otherwise: what `ants-node retire`, `ants keys remove`, `ants login`
         /// and renewals print for a key retired, so its holder keeps no live key of it.
         #[arg(long, requires = "keys")]
         earlier: bool,
         /// Revoke only this device of the human NAME (repeatable): its id, its label when no other device of NAME
-        /// has it, or its key, as `ants auth devices NAME` lists them.
+        /// has it, or its key, as `ants-server auth devices NAME` lists them.
         #[arg(long = "device", value_name = "DEVICE", requires = "name")]
         devices: Vec<String>,
-        /// Only record the revocation and write server.conf; push later with `ants auth push`.
+        /// Only record the revocation and write server.conf; push later with `ants-server auth push`.
         #[arg(long)]
         no_push: bool,
         /// The https:// endpoint of the NATS host of a colony on a shared cluster, which closes the connections of
@@ -226,7 +226,7 @@ pub(crate) enum AuthCommand {
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
     },
-    /// List the devices of a human, one per set of credentials issued to it with `ants auth user NAME --human`: id,
+    /// List the devices of a human, one per set of credentials issued to it with `ants-server auth user NAME --human`: id,
     /// label, key, when issued, and whether revoked.
     Devices {
         human: UserId,
@@ -267,7 +267,7 @@ pub(crate) enum AuthCommand {
         dir: Option<PathBuf>,
     },
     /// Push the bus's account, with its revocations, to the server of --nats (the hub) and through it to the leaf
-    /// nodes connected with a system account uplink, as `ants auth revoke` does. A colony on a shared cluster records its
+    /// nodes connected with a system account uplink, as `ants-server auth revoke` does. A colony on a shared cluster records its
     /// revocations in the hub's devices bucket and tells its host, when it has a revocation endpoint (host.toml,
     /// --revocation-url).
     Push {
@@ -297,7 +297,7 @@ pub(crate) enum AuthCommand {
     /// The humans with the admin role: list them, or drop the role of one.
     #[command(subcommand)]
     Admin(AdminCommand),
-    /// Restore the account keys and files of a backup of `ants auth backup` into the auth directory, as files there.
+    /// Restore the account keys and files of a backup of `ants-server auth backup` into the auth directory, as files there.
     /// Keys issued and revocations made after the backup are not restored.
     Restore {
         /// The backup file.
@@ -314,7 +314,7 @@ pub(crate) enum AuthCommand {
     },
 }
 
-/// `ants auth user`.
+/// `ants-server auth user`.
 #[derive(clap::Args, Debug)]
 #[command(group = clap::ArgGroup::new("targets").args(["to", "channels", "boards"]).multiple(true))]
 pub(crate) struct UserArgs {
@@ -329,7 +329,7 @@ pub(crate) struct UserArgs {
     /// --public-key, the key the page shows.
     #[arg(long, conflicts_with_all = ["observer", "webhook", "admin", "xkey", "store_key"])]
     web: bool,
-    /// Issue an observer's read-only credentials, for hooks (`ants hook run`, docs/hooks.md): it reads approval
+    /// Issue an observer's read-only credentials, for hooks (`ants-node hook run`, docs/hooks.md): it reads approval
     /// requests and decisions, dead letters, every ant's status updates (escalations among them) and the colony, and
     /// publishes nothing.
     #[arg(long, conflicts_with_all = ["human", "webhook", "label"])]
@@ -359,8 +359,8 @@ pub(crate) struct UserArgs {
     /// print it).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Sign this public user NKey (U...), from `ants add` on the ant's machine, instead of generating a key:
-    /// the JWT, given to `ants add --jwt` there, completes the credentials.
+    /// Sign this public user NKey (U...), from `ants-node add` on the ant's machine, instead of generating a key:
+    /// the JWT, given to `ants-node add --jwt` there, completes the credentials.
     #[arg(long, value_name = "KEY")]
     public_key: Option<String>,
     /// With --public-key, for a human: the public encryption key (X...) generated on the device beside its NKey,
@@ -370,7 +370,7 @@ pub(crate) struct UserArgs {
     #[arg(long, value_name = "XKEY", requires = "public_key")]
     xkey: Option<DeviceKey>,
     /// With --human (or for `human`): a label for the device the credentials are for, such as "Quang's laptop",
-    /// shown by `ants auth devices`. Each human's credentials are for a new device with a generated id.
+    /// shown by `ants-server auth devices`. Each human's credentials are for a new device with a generated id.
     #[arg(long, conflicts_with = "webhook")]
     label: Option<String>,
     /// Keep the NKey seed in the OS credential store (macOS keychain, Linux Secret Service, Windows Credential
@@ -384,7 +384,7 @@ pub(crate) struct UserArgs {
     github: Option<String>,
     /// With --human (or for `human`): give the human the admin role, carried in the user JWT of the new device's
     /// credentials: it may order any ant's daemon to change the ant. Revoking the credentials withdraws it
-    /// (`ants auth admin drop`, `ants auth revoke`).
+    /// (`ants-server auth admin drop`, `ants-server auth revoke`).
     #[arg(long, conflicts_with_all = ["observer", "webhook"])]
     admin: bool,
     /// Issue the credentials of the assistant of HUMAN, a human the registry knows: an ant that also reads what a
@@ -403,7 +403,7 @@ pub(crate) struct UserArgs {
     config: Option<PathBuf>,
 }
 
-/// `ants auth admin`. The role comes with a human's credentials: `ants auth user NAME --human --admin` issues a device's.
+/// `ants-server auth admin`. The role comes with a human's credentials: `ants-server auth user NAME --human --admin` issues a device's.
 #[derive(Subcommand, Debug)]
 pub(crate) enum AdminCommand {
     /// List the credentials carrying the admin role that are neither revoked nor expired: human, device, label, key,
@@ -416,12 +416,12 @@ pub(crate) enum AdminCommand {
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
     },
-    /// Drop the admin role of a human: revoke every key of its credentials carrying it, as `ants auth revoke --key`
-    /// does, and push the account. Its other devices keep working; issue a device without the role with `ants auth
+    /// Drop the admin role of a human: revoke every key of its credentials carrying it, as `ants-server auth revoke --key`
+    /// does, and push the account. Its other devices keep working; issue a device without the role with `ants-server auth
     /// user NAME --human`.
     Drop {
         human: UserId,
-        /// Only record the revocation and write server.conf; push later with `ants auth push`.
+        /// Only record the revocation and write server.conf; push later with `ants-server auth push`.
         #[arg(long)]
         no_push: bool,
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
@@ -531,7 +531,7 @@ pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<(
                 .collect();
             if keys.is_empty() {
                 bail!(
-                    "{human} holds no live admin credentials (neither revoked nor expired); `ants auth admin list` \
+                    "{human} holds no live admin credentials (neither revoked nor expired); `ants-server auth admin list` \
                      lists them"
                 );
             }
@@ -572,7 +572,7 @@ async fn builtin_creds(
     Ok(())
 }
 
-/// `ants auth user`.
+/// `ants-server auth user`.
 async fn issue_user(args: UserArgs, conn: &Connection<'_>) -> Result<()> {
     let UserArgs {
         user,
@@ -668,7 +668,7 @@ async fn check_name_free(dir: &Path, user: &UserId, kind: issued::Kind, conn: &C
     if let Some(held) = live.iter().find(|i| i.name == user.as_str() && other.contains(&i.kind)) {
         let (holder, wanted) = if held.kind == Human { ("a human", "an ant's") } else { ("an ant", "a human's") };
         bail!(
-            "{user} is {holder} of the bus (key {}): no {wanted} credentials take its name; `ants auth revoke {user}` \
+            "{user} is {holder} of the bus (key {}): no {wanted} credentials take its name; `ants-server auth revoke {user}` \
              frees it",
             held.key
         );
@@ -683,7 +683,7 @@ async fn check_name_free(dir: &Path, user: &UserId, kind: issued::Kind, conn: &C
     }
 }
 
-/// `ants auth keys`.
+/// `ants-server auth keys`.
 fn show_keys(dir: Option<PathBuf>, json: bool) -> Result<()> {
     let keys = auth::public_keys(&team_dir(dir)?)?;
     if json {
@@ -699,7 +699,7 @@ fn show_keys(dir: Option<PathBuf>, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `ants auth host-spec`.
+/// `ants-server auth host-spec`.
 fn host_spec(dir: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
     let mut spec = serde_json::to_string_pretty(&auth::host_spec(&team_dir(dir)?)?)?;
     spec.push('\n');
@@ -713,7 +713,7 @@ fn host_spec(dir: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `ants auth init`.
+/// `ants-server auth init`.
 fn init(dir: Option<PathBuf>, shared: bool) -> Result<()> {
     let dir = team_dir(dir)?;
     if shared {
@@ -721,7 +721,7 @@ fn init(dir: Option<PathBuf>, shared: bool) -> Result<()> {
         let keys = auth::public_keys(&dir)?;
         println!(
             "account keys in {}: the bus account and the store account, the only keys a colony on a shared cluster \
-             keeps\nbus:   {}\nstore: {}\ngive both keys and the output of `ants auth host-spec` to the host of the \
+             keeps\nbus:   {}\nstore: {}\ngive both keys and the output of `ants-server auth host-spec` to the host of the \
              cluster, which signs the two accounts' JWTs; give anthub and ants-web the bus key only",
             dir.display(),
             keys.bus,
@@ -733,7 +733,7 @@ fn init(dir: Option<PathBuf>, shared: bool) -> Result<()> {
     println!(
         "account keys in {0}\ncopy {0}/{1} next to the hub's nats-server configuration and include \"{1}\" from it \
          (include paths are relative), followed by `resolver {{ type: full, dir: \"/ABSOLUTE/DIR\" }}` so the \
-         hub keeps the accounts `ants auth push` sends it across restarts\n{1} turns on the feature flags \
+         hub keeps the accounts `ants-server auth push` sends it across restarts\n{1} turns on the feature flags \
          js_ack_fc_v2 and js_api_reply_v2: whichever feature_flags block comes last, the hub's own or {1}'s, \
          replaces the other whole, so leave the hub's own out, or keep both flags in it; restart the hub after a change of flags, which nats-server does not reload",
         dir.display(),
@@ -742,7 +742,7 @@ fn init(dir: Option<PathBuf>, shared: bool) -> Result<()> {
     Ok(())
 }
 
-/// The kind of credentials `ants auth user` was asked for, by its flags.
+/// The kind of credentials `ants-server auth user` was asked for, by its flags.
 struct Kind<'a> {
     human: bool,
     web: bool,
@@ -752,7 +752,7 @@ struct Kind<'a> {
     assistant_of: Option<&'a UserId>,
 }
 
-/// The kind of credentials `ants auth user` issues, and their rights.
+/// The kind of credentials `ants-server auth user` issues, and their rights.
 fn user_rights(
     user: &UserId,
     asked: Kind<'_>,
@@ -794,7 +794,7 @@ pub(crate) fn webhook_destinations(
     to.chain(channels).chain(boards.into_iter().map(Destination::Board)).collect()
 }
 
-/// `ants auth enroll`.
+/// `ants-server auth enroll`.
 fn enrollment(ant: &UserId, ttl: std::time::Duration, dir: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
     let dir = team_dir(dir)?;
     let out = out.unwrap_or_else(|| dir.join(format!("{}.creds", ants_proto::enrollment_user(ant))));
@@ -806,8 +806,8 @@ fn enrollment(ant: &UserId, ttl: std::time::Duration, dir: Option<PathBuf>, out:
         None => "valid with no expiry".to_owned(),
     };
     println!(
-        "{}\n{expires}; on the ant's machine: ants add {ant} --enroll FILE ...\n\
-         then here: ants enroll approve {ant}",
+        "{}\n{expires}; on the ant's machine: ants-node add {ant} --enroll FILE ...\n\
+         then here: ants-server enroll approve {ant}",
         out.display()
     );
     Ok(())
@@ -838,7 +838,7 @@ async fn github_binding(
     Ok(account)
 }
 
-/// `ants auth bootstrap`.
+/// `ants-server auth bootstrap`.
 fn bootstrap(ttl: std::time::Duration, dir: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
     let dir = team_dir(dir)?;
     let out = out.unwrap_or_else(|| dir.join(format!("{}.creds", ants_proto::BOOTSTRAP_USER)));
@@ -856,7 +856,7 @@ fn bootstrap(ttl: std::time::Duration, dir: Option<PathBuf>, out: Option<PathBuf
     Ok(())
 }
 
-/// Issue the host credentials of `machine` (`ants auth host`).
+/// Issue the host credentials of `machine` (`ants-server auth host`).
 fn host_creds(machine: &Machine, dir: Option<PathBuf>, out: Option<PathBuf>, domain: Option<&JsDomain>) -> Result<()> {
     let dir = team_dir(dir)?;
     let out = out.unwrap_or_else(|| dir.join(format!("{}.creds", ants_proto::host_user(machine))));
@@ -866,7 +866,7 @@ fn host_creds(machine: &Machine, dir: Option<PathBuf>, out: Option<PathBuf>, dom
     Ok(())
 }
 
-/// `ants auth leaf`.
+/// `ants-server auth leaf`.
 fn leaf_creds(
     machine: Machine,
     members: members::UplinkArgs,
@@ -916,12 +916,12 @@ fn reissued_uplinks(machine: &Machine, conf: Option<&Path>, reissued: &[PathBuf]
             .unwrap_or_else(|e| format!("{e:#}; {}", leaf::restart_for_reissued(""))),
         None => format!(
             "on {machine}, once the files are in place: {}",
-            leaf::restart_for_reissued("or run `ants leaf config` there again, which connects them again")
+            leaf::restart_for_reissued("or run `ants-node leaf config` there again, which connects them again")
         ),
     }
 }
 
-/// `ants auth revoke`.
+/// `ants-server auth revoke`.
 pub(crate) async fn revoke_credentials(
     name: Option<String>,
     keys: Vec<String>,
@@ -1002,7 +1002,7 @@ pub(crate) async fn revoke_credentials_to(
     }
     if no_push {
         println!(
-            "push them to the hub with `ants auth push --nats URL` (leaf nodes with a system account uplink get \
+            "push them to the hub with `ants-server auth push --nats URL` (leaf nodes with a system account uplink get \
              them with the push and keep them)"
         );
         if let Some(ant) = &ant {
@@ -1038,7 +1038,7 @@ pub(crate) async fn revoke_credentials_to(
     Ok(())
 }
 
-/// What `ants auth revoke` and the membership sweep say of a human revoked whole once out of the humans bucket.
+/// What `ants-server auth revoke` and the membership sweep say of a human revoked whole once out of the humans bucket.
 pub(crate) fn forgotten_note(human: &str) -> String {
     format!(
         "{human}'s entry, assistant grant, pre-allow rules and confirmations deleted from {HUMANS_BUCKET}: no daemon \
@@ -1114,13 +1114,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn an_issued_name_names_the_service_command_that_frees_it() {
+        let dir = ants_test_support::scratch_dir("auth-name-free");
+        let team = dir.join("auth");
+        auth::init(&team).unwrap();
+        let human = "alice".parse().unwrap();
+        let out = dir.join("alice.creds");
+        let conn = Connection { nats: "nats://127.0.0.1:1", creds: None, js_domain: None, human: None };
+        crate::test_support::issue(&team, &human, Role::Human, None, &out).unwrap();
+        let err = check_name_free(&team, &human, issued::Kind::Ant, &conn).await.unwrap_err().to_string();
+        assert!(err.contains("alice is a human") && err.contains("`ants-server auth revoke alice`"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[derive(clap::Parser)]
     struct UserCli {
         #[command(flatten)]
         args: UserArgs,
     }
 
-    /// `ants auth user NAME --human --web` signs web credentials for the key a page shows, and is refused with
+    /// `ants-server auth user NAME --human --web` signs web credentials for the key a page shows, and is refused with
     /// --admin, with an encryption key and for any other than a human.
     #[tokio::test]
     async fn auth_user_web_issues_a_human_s_web_device_refused_with_admin_or_an_encryption_key() {
@@ -1155,7 +1169,7 @@ mod tests {
         let jwt = std::fs::read_to_string(&out).unwrap();
         let finding = ants_daemon::secrets::creds::Finding::from_jwt(jwt.trim()).unwrap();
         assert_eq!((finding.key.as_str(), finding.web, finding.admin, finding.xkey), (key.as_str(), true, false, None));
-        assert_eq!(finding.expires_at, None, "as other credentials `ants auth user` issues");
+        assert_eq!(finding.expires_at, None, "as other credentials `ants-server auth user` issues");
         let claims = ants_proto::verified_jwt(&jwt).unwrap().1;
         let may = |subject: &str| crate::people::humans::may_publish(&claims, subject);
         assert!(may("ants.inbox.*.alice") && !may("$JS.API.STREAM.CREATE.ANTS"));

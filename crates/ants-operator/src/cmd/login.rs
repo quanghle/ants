@@ -75,7 +75,7 @@ pub struct LoginArgs {
     /// Stable UUID for in-process creation retries or retrying the same decision after a lost response.
     #[arg(long, value_name = "UUID")]
     pub idempotency_key: Option<uuid::Uuid>,
-    /// A label for the device, such as "Quang's laptop", shown by `ants auth devices`.
+    /// A label for the device, such as "Quang's laptop", shown by `ants-server auth devices`.
     #[arg(long)]
     pub label: Option<String>,
     /// Keep the seeds in the OS credential store (macOS keychain, Linux Secret Service, Windows Credential Manager),
@@ -499,7 +499,7 @@ async fn write(login: &Login<'_>, jwt: &str, key: &KeyPair, xkey: &XKey, store: 
     if let Ok(finding) = Finding::from_creds(&earlier) {
         eprintln!(
             "replaced the earlier credentials of {} (key {}) in {}: they stay valid until they expire, or \
-             `ants auth revoke --key {} --earlier` on the machine holding the account keys",
+             `ants-server auth revoke --key {} --earlier` on the machine holding the account keys",
             finding.holder(),
             finding.key,
             out.display(),

@@ -42,7 +42,7 @@ impl Steps<'_> {
             _ => None,
         };
         let Some(summary) = summary else {
-            let mut text = String::from("# The ants of this machine (docs/config.md), written by `ants setup`.\n");
+            let mut text = String::from("# The ants of this machine (docs/config.md), written by `ants-node setup`.\n");
             if let Some(harness) = harness {
                 let _ = writeln!(text, "harness = {}", quoted(harness));
             }
@@ -110,7 +110,7 @@ impl Steps<'_> {
 /// The `[nats_server]` table of a new config file: the daemon runs nats-server, `command` when given, with `conf`.
 pub(super) fn nats_server_table(conf: &Path, command: Option<&Path>) -> String {
     let mut table = format!(
-        "\n# The local nats-server, which `ants daemon` starts and stops itself; no other service runs it.\n\
+        "\n# The local nats-server, which `ants-node daemon` starts and stops itself; no other service runs it.\n\
          [nats_server]\nconfig = {}\n",
         quoted(&conf.to_string_lossy())
     );

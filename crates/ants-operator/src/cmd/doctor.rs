@@ -15,7 +15,7 @@ pub(crate) struct DoctorArgs {
     #[arg(long, env = "ANTS_CONFIG")]
     pub(crate) config: Option<PathBuf>,
     /// Leaf node configuration (default: the one the config file's daemon inspects: its `leaf_config`, else its
-    /// `[nats_server]` configuration, else the one `ants leaf config` writes, ~/.config/ants/leaf.conf, with the default
+    /// `[nats_server]` configuration, else the one `ants-node leaf config` writes, ~/.config/ants/leaf.conf, with the default
     /// auth directory, else leaf.conf in its `auth_dir`).
     #[arg(long)]
     pub(crate) leaf_config: Option<PathBuf>,
@@ -25,11 +25,11 @@ pub(crate) struct DoctorArgs {
     /// Print one JSON object per check.
     #[arg(long)]
     pub(crate) json: bool,
-    /// Auth directory of `ants auth` (default: ~/.config/ants/auth); where it holds the account keys, the hub is asked
+    /// Auth directory of `ants-server auth` (default: ~/.config/ants/auth); where it holds the account keys, the hub is asked
     /// whether it keeps pushed accounts across restarts.
     #[arg(long = "dir", env = "ANTS_AUTH_DIR")]
     pub(crate) team: Option<PathBuf>,
-    /// Config file of `ants webhook serve` (default: ~/.ants/webhooks.toml), checked when it is there.
+    /// Config file of `ants-server webhook serve` (default: ~/.ants/webhooks.toml), checked when it is there.
     #[arg(long)]
     pub(crate) webhook_config: Option<PathBuf>,
     /// A nats-server configuration kept outside ants' directories, such as a hub's in /etc or a container's, whose

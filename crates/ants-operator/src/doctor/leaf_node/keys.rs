@@ -1,6 +1,6 @@
 //! `leaf uplink keys`: whether the hub sees each leaf node's uplinks connected as the users of their credentials files.
 //! A leaf node reads those files only when an uplink connects, and a reload of an unchanged configuration keeps the
-//! uplinks connected, so credentials `ants auth leaf` reissued in place take effect only once the uplinks connect
+//! uplinks connected, so credentials `ants-server auth leaf` reissued in place take effect only once the uplinks connect
 //! again: until then the hub goes on with the users before, members and revocations of the old credentials included.
 
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub(crate) struct UplinkFile {
     pub(crate) account: String,
     /// The public key of the user the file holds.
     pub(crate) key: String,
-    /// Whether the leaf node configured here reads the file; otherwise it is the copy `ants auth leaf` left in the
+    /// Whether the leaf node configured here reads the file; otherwise it is the copy `ants-server auth leaf` left in the
     /// team's directory, which renewals on the leaf node's machine leave behind.
     pub(crate) configured: bool,
 }
@@ -48,7 +48,7 @@ pub(crate) struct Reported {
 }
 
 /// Whether the hub sees the uplinks of the leaf node configured here (`leaf`) and of the leaf nodes whose uplink
-/// credentials `ants auth leaf` wrote in the team's directory connected as the users of those files: asked, like the
+/// credentials `ants-server auth leaf` wrote in the team's directory connected as the users of those files: asked, like the
 /// resolver check, as a user of the bus's system account, so only where the operator's keys are and the CLI reaches
 /// the hub itself.
 pub(in crate::doctor) async fn check_uplink_keys(setup: &Setup, leaf: Option<&Leaf>, through_leaf: bool) -> Check {
@@ -255,7 +255,7 @@ pub(crate) fn compare(files: &[UplinkFile], reported: &[Reported], issued: &[Iss
                 format!(
                     "on {machine}: {}",
                     leaf::restart_for_reissued(&format!(
-                        "or run `ants leaf config {machine} --uplink URL ...` again there, which connects them again"
+                        "or run `ants-node leaf config {machine} --uplink URL ...` again there, which connects them again"
                     ))
                 )
             })

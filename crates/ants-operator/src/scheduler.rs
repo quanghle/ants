@@ -2,7 +2,7 @@
 //! its timetable as a new thread, to an ant or a channel, or asking an ant to start a saved trail on one
 //! ([`ants_proto::Envelope::trail_start`]).
 //!
-//! A schedule sends as a NATS user of its own, with credentials from `ants auth user NAME --webhook --to ANT` or
+//! A schedule sends as a NATS user of its own, with credentials from `ants-server auth user NAME --webhook --to ANT` or
 //! `--channel CHANNEL`, exactly as a webhook does ([`crate::webhook`]): its messages are a webhook's, delivered once
 //! per firing. Several daemons serving the same file, or one restarted, never send a firing twice: each firing has
 //! its key `<schedule>.<unix time>` in [`ants_proto::WEBHOOKS_BUCKET`] and its `Nats-Msg-Id`. A firing goes out up to

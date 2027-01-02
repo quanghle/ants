@@ -62,7 +62,7 @@ fn a_leaf_of_a_shared_cluster_has_two_uplinks_and_trusts_its_own_leaf_server_con
     assert!(wrong.to_string().contains("--no-system"), "{wrong:#}");
 }
 
-/// Write `revoked.json` of `dir` revoking `key` now: what `ants auth revoke` records.
+/// Write `revoked.json` of `dir` revoking `key` now: what `ants-server auth revoke` records.
 fn revoke_key(dir: &Path, key: &str) {
     let entry = serde_json::json!([{ "key": key, "revoked_at": auth::now().unwrap() }]);
     fs::write(dir.join(crate::credentials::revoke::REVOKED), entry.to_string()).unwrap();

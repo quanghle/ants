@@ -11,7 +11,7 @@
 //! retirement revokes only keys of an ant that was there when the admin sent the order. An order never grants host
 //! credentials ([`EnrollRequest::host_creds`]): only a human approving does. An add order naming a human the ant is to
 //! assist ([`AdminOp::Add`]'s `assistant_of`) has the key signed as that human's assistant only when the human sent
-//! it, and as `ants auth user ANT --assistant-of HUMAN` would.
+//! it, and as `ants-server auth user ANT --assistant-of HUMAN` would.
 //!
 //! On a machine behind a leaf node, the request of an add or clone order also carries the leaf's live uplink
 //! credentials, which sign it too: the signer renews them to carry the ant, keeps the ant among the leaf's members and
@@ -277,15 +277,15 @@ async fn sign(
         members::enrolled(dir, machine, ant)
             .with_context(|| format!("keeping {ant} among the members of {machine}"))?;
         // The key is signed already: a failed admission is left to the request sent again when the error may pass, else
-        // to `ants leaf outbox`, rather than refusing.
+        // to `ants-node leaf outbox`, rather than refusing.
         match outbox::admit_ant(approver.hub(), machine, ant).await {
             Ok(true) => {}
             Ok(false) => {
-                tracing::info!(%machine, %ant, "the hub does not source the machine's outbox: `ants leaf outbox` sets it up");
+                tracing::info!(%machine, %ant, "the hub does not source the machine's outbox: `ants-node leaf outbox` sets it up");
             }
             Err(e) if bus::passing(&e) => return Err(e.context("admitting the ant from the machine's outbox")),
             Err(e) => {
-                tracing::warn!(%machine, %ant, "admitting the ant from the machine's outbox failed: {e:#}; `ants leaf outbox` admits it");
+                tracing::warn!(%machine, %ant, "admitting the ant from the machine's outbox failed: {e:#}; `ants-node leaf outbox` admits it");
             }
         }
     }
@@ -391,7 +391,7 @@ async fn leave_leaf(
 /// Drop `ant`, retired or moved away, in `role`, from the leaf node of `machine` whose uplink user JWT is `jwt`: renew
 /// the JWT for the same key without what it allows only for the ant ([`auth::shrink_leaf`]), drop the ant from the
 /// leaf's members in the registry and from what the hub takes from the machine's outbox. Returns the renewed JWT, none
-/// when it allowed nothing only for the ant. A failure to drop the outbox sourcing is only logged: `ants leaf outbox`
+/// when it allowed nothing only for the ant. A failure to drop the outbox sourcing is only logged: `ants-node leaf outbox`
 /// drops it.
 pub(super) async fn drop_from_leaf(
     approver: &Approver,
@@ -409,7 +409,7 @@ pub(super) async fn drop_from_leaf(
         Ok(false) => tracing::info!(%machine, %ant, "the hub does not source the machine's outbox"),
         Err(e) => tracing::warn!(
             %machine, %ant,
-            "dropping the ant from the machine's outbox sourcing failed: {e:#}; `ants leaf outbox` drops it"
+            "dropping the ant from the machine's outbox sourcing failed: {e:#}; `ants-node leaf outbox` drops it"
         ),
     }
     Ok(shrunk)
@@ -430,7 +430,7 @@ fn print(order: &AdminOrder, machine: &Machine, reply: &EnrollReply) {
         }
         EnrollReply::Retired { revoked, push_error, leaf_jwt, leaf_error, .. } => {
             let pushed = match push_error {
-                Some(e) => format!(", but pushing the account failed: {e}; run `ants auth push`"),
+                Some(e) => format!(", but pushing the account failed: {e}; run `ants-server auth push`"),
                 None => String::new(),
             };
             let uplink = match (leaf_jwt, leaf_error) {

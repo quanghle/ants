@@ -124,7 +124,7 @@ pub(super) async fn purge(js: &jetstream::Context, name: &TrailName) -> Result<u
     let stream = js
         .get_stream(subject::kv_stream(TRAIL_RATINGS_BUCKET))
         .await
-        .context("opening ants_trail_ratings (`ants init` creates it)")?;
+        .context("opening ants_trail_ratings (`ants-server init` creates it)")?;
     super::saved::purge_keys(&stream, &subject::kv(TRAIL_RATINGS_BUCKET, format_args!("{name}.>"))).await
 }
 

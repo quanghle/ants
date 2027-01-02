@@ -69,11 +69,10 @@ version, and `ants --server https://ants.example doctor` checks that it answers.
 global options are also available (`ANTS_CREDS` and `ANTS_COLONY`). `ants completions --install` registers dynamic
 bash, zsh or fish completions per user for `$SHELL`; `ants completions SHELL` prints the script instead
 ([CLI](docs/cli.md#identity-setup-completions-and-doctor)). The remaining user commands, including `ants chat`,
-are moving to this CLI separately; the existing NATS-based operator commands are still available in `ants-node` and
-`ants-server` ([CLI](docs/cli.md#service-connection)). The operator examples below retain the legacy `ants` spelling;
-use `ants-node` for worker commands or `ants-server` for hub commands when running the split binaries.
+are moving to this CLI separately; the existing NATS-based operator commands are available in `ants-node` and
+`ants-server` ([CLI](docs/cli.md#service-connection)). The operator examples below name the binary that owns each command.
 
-`ants setup --managed-nats` instead has `ants daemon` start, supervise and stop that `nats-server` itself, with no separate NATS service ([docs/operations.md](docs/operations.md#managed-nats-server)). ants serves no page of the web client: ants-web is released and hosted on its own ([docs/operations.md](docs/operations.md#the-web-clients-page)).
+`ants-node setup --managed-nats` instead has `ants-node daemon` start, supervise and stop that `nats-server` itself, with no separate NATS service ([docs/operations.md](docs/operations.md#managed-nats-server)). ants serves no page of the web client: ants-web is released and hosted on its own ([docs/operations.md](docs/operations.md#the-web-clients-page)).
 
 Boards plan milestones, a release with a version per board or an initiative with none, and a board's focus decides what its ants start first; bugs can start in any milestone or none at their usual rank, even with spillover and backlog off. [docs/tasks.md](docs/tasks.md#milestones) runs one across three boards, and no milestone action publishes a release.
 
@@ -88,20 +87,20 @@ Connect a worker machine to a hub through a local store-and-forward leaf node an
 
 ```sh
 # On the hub / auth machine: issue leaf uplink and one-time enrollment credentials
-ants auth leaf worker-1 --ant dev-b --human alice --js-domain hub
-ants auth enroll dev-b
+ants-server auth leaf worker-1 --ant dev-b --human alice --js-domain hub
+ants-server auth enroll dev-b
 # Copy server.conf, leaf-worker-1*.creds, and enroll-dev-b.creds from ~/.config/ants/auth/ to worker-1
 
 # On worker-1: start the local leaf node, enroll dev-b (and host-worker-1), then start the daemon
 mkdir -p ~/.ants && printf 'harness = "copilot"\njs_domain = "hub"\n' > ~/.ants/config.toml
-ants leaf config worker-1 --uplink wss://hub.example/nats
+ants-node leaf config worker-1 --uplink wss://hub.example/nats
 scripts/install-units.sh --no-daemon                # or: nats-server -c ~/.config/ants/leaf.conf &
-ants add dev-b --workdir ~/src/some-repo --enroll ~/.config/ants/auth/enroll-dev-b.creds
-scripts/install-units.sh                            # once approved below (or: ants daemon)
+ants-node add dev-b --workdir ~/src/some-repo --enroll ~/.config/ants/auth/enroll-dev-b.creds
+scripts/install-units.sh                            # once approved below (or: ants-node daemon)
 
 # On the hub / auth machine: approve enrollment, wire the offline outbox, and message @dev-b
-ants enroll approve dev-b --js-domain hub
-ants leaf outbox worker-1 --ant dev-b --human alice --js-domain hub
+ants-server enroll approve dev-b --js-domain hub
+ants-node leaf outbox worker-1 --ant dev-b --human alice --js-domain hub
 ants ask --wait @dev-b "run the test suite"
 ```
 

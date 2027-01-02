@@ -89,7 +89,7 @@ pub fn select<'a>(devices: &'a [Device], name: &str, selector: &str) -> Result<&
     let labelled: Vec<&Device> = devices.iter().filter(|d| d.label.as_deref() == Some(selector)).collect();
     match labelled.as_slice() {
         [device] => Ok(device),
-        [] => bail!("{name} has no device {selector:?}; `ants auth devices {name}` lists them"),
+        [] => bail!("{name} has no device {selector:?}; `ants-server auth devices {name}` lists them"),
         several => {
             let ids: Vec<String> = several.iter().map(|d| d.device.to_string()).collect();
             bail!("{name} has {} devices labelled {selector:?}; name one by id: {}", several.len(), ids.join(", "))
@@ -126,7 +126,7 @@ pub fn rename(dir: &Path, name: &str, selector: &str, label: &str) -> Result<Dev
     Ok(Device { label: Some(label.to_owned()), ..device.clone() })
 }
 
-/// What marks `device` in the list of `ants auth devices`: `admin` for an admin's, `web` for a web device.
+/// What marks `device` in the list of `ants-server auth devices`: `admin` for an admin's, `web` for a web device.
 pub(crate) fn marks(device: &Device) -> String {
     let marks = [(device.admin, "  admin"), (device.web, "  web")];
     marks.into_iter().filter_map(|(marked, mark)| marked.then_some(mark)).collect()

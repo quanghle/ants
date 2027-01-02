@@ -140,7 +140,10 @@ async fn the_reactions_check_names_who_answers_an_ants_requests() {
     let none = named(&checks, "ant dev-a reactions")[0];
     assert_eq!(none.status, Status::Warn, "{none}");
     assert!(none.detail.starts_with("nothing answers its reactions requests within 2s"), "{none}");
-    assert!(none.fix[0].starts_with("ants keeper") && none.fix[1].contains("ants webhook serve"), "{none}");
+    assert!(
+        none.fix[0].starts_with("ants-server keeper") && none.fix[1].contains("ants-server webhook serve"),
+        "{none}"
+    );
     assert!(none.fix[0].contains("scripts/install-units.sh --keeper-only CREDS"), "{none}");
 
     let (human, js) = server.connect_as(&"alice".parse().unwrap(), Role::Human).await;
@@ -149,7 +152,7 @@ async fn the_reactions_check_names_who_answers_an_ants_requests() {
     let lists = named(&checks, "ant dev-a reactions")[0];
     assert_eq!(lists.status, Status::Warn, "{lists}");
     assert!(
-        lists.detail.starts_with("ants webhook serve answers list_reactions, but nothing answers react"),
+        lists.detail.starts_with("ants-server webhook serve answers list_reactions, but nothing answers react"),
         "{lists}"
     );
     webhook.abort();
@@ -160,7 +163,10 @@ async fn the_reactions_check_names_who_answers_an_ants_requests() {
         tokio::spawn(serve(as_keeper.client.clone(), as_keeper.hub().clone(), None, Answering::ListsAndChanges));
     let checks = checked().await;
     let both = named(&checks, "ant dev-a reactions")[0];
-    assert_eq!((both.status, both.detail.as_str()), (Status::Ok, "ants keeper answers list_reactions and react"));
+    assert_eq!(
+        (both.status, both.detail.as_str()),
+        (Status::Ok, "ants-server keeper answers list_reactions and react")
+    );
     serving.abort();
 }
 
@@ -202,7 +208,7 @@ async fn the_trail_saves_check_tells_whether_the_keeper_answers() {
     let answered = named(&checks, "ant dev-a trail saves")[0];
     assert_eq!(
         (answered.status, answered.detail.as_str()),
-        (Status::Ok, "ants keeper answers save_trail and remove_trail")
+        (Status::Ok, "ants-server keeper answers save_trail and remove_trail")
     );
     serving.abort();
 }
@@ -485,7 +491,7 @@ fn sense_keeping_none_of_its_ants_data_fails_naming_the_fixes() {
     let failed = check(&host, &ants).unwrap();
     assert_eq!((failed.status, failed.check.as_str()), (Status::Fail, "sense data"), "{failed}");
     assert!(failed.detail.contains("none of the data of dev-a, dev-c: no host credentials"), "{failed}");
-    assert!(failed.fix[0].starts_with("ants auth host box ") && failed.fix[1].contains("provider = \"none\""));
+    assert!(failed.fix[0].starts_with("ants-server auth host box ") && failed.fix[1].contains("provider = \"none\""));
     assert!(check(&host, &[ant("dev-b", true, none)]).is_none(), "no ant uses sense");
     host.creds = Some(PathBuf::from("host.creds"));
     assert!(check(&host, &ants).is_none(), "sense writes the logs with the host credentials");
@@ -513,14 +519,14 @@ fn sense_keeping_none_of_the_data_of_an_ant_its_colony_entry_names_fails_without
     assert_eq!((failed.status, failed.check.as_str()), (Status::Fail, "sense data"), "{failed}");
     let told = "the colony entry of dev-a says sense keeps none of its data: no host credentials on box";
     assert_eq!(failed.detail, told, "a live entry of this machine alone");
-    assert!(failed.fix[0].starts_with("ants auth host box ") && failed.fix.len() == 1, "{failed}");
+    assert!(failed.fix[0].starts_with("ants-server auth host box ") && failed.fix.len() == 1, "{failed}");
     assert!(check_sense_kept(&host, &[], "box.local", &colony[1..], now).is_none());
     host.top_machine = Some("other.local".to_owned());
     let failed = check_sense_kept(&host, &[], "box.local", &colony[1..], now).unwrap();
     assert!(failed.detail.contains("entry of dev-c "), "the config's machine names this one too: {failed}");
     host.creds = Some(PathBuf::from("host.creds"));
     let failed = check_sense_kept(&host, &[], "box.local", &colony[1..], now).unwrap();
-    assert!(failed.fix[0].starts_with("reload `ants daemon` with SIGHUP"), "host credentials now here: {failed}");
+    assert!(failed.fix[0].starts_with("reload `ants-node daemon` with SIGHUP"), "host credentials now here: {failed}");
     assert!(failed.fix[0].ends_with("with the host credentials at host.creds") && failed.fix.len() == 1, "{failed}");
     host.creds = None;
     let ant =

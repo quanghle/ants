@@ -9,7 +9,7 @@ use ants_test_support::{remove_scratch, scratch_dir};
 use super::claims::activation_jwt;
 use super::*;
 
-/// A fresh colony of a shared cluster in `dir` (`ants auth init --shared`) whose two account JWTs the operator of the
+/// A fresh colony of a shared cluster in `dir` (`ants-server auth init --shared`) whose two account JWTs the operator of the
 /// server `host` signs, as its host does from the colony's host spec, with `imports` for the bus account.
 struct Tenant {
     dir: PathBuf,
@@ -312,7 +312,7 @@ async fn a_colony_on_public_exports_upgrades_through_a_push_and_keeps_its_data_a
     a_client.publish(subject::inbox(&dev_a, &dev_a), "queued".into()).await.unwrap();
     a_client.flush().await.unwrap();
 
-    // `ants auth push` writes the private exports and sends the bus account's JWT before the store account's.
+    // `ants-server auth push` writes the private exports and sends the bus account's JWT before the store account's.
     crate::credentials::push::push(&server.url, &team).await.unwrap();
     let after = fs::read_to_string(team.join(SERVER_CONF)).unwrap();
     assert_ne!(after, public, "the server.conf still holds the public exports");

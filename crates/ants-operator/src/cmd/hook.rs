@@ -163,7 +163,7 @@ impl Hook {
             let stream = js.get_stream_no_info(STREAM).await?;
             let reader = bus::durable(&stream, config).await.with_context(|| {
                 format!(
-                    "creating consumer {} (observer credentials: `ants auth user NAME --observer`)",
+                    "creating consumer {} (observer credentials: `ants-server auth user NAME --observer`)",
                     feed.consumer(me)
                 )
             })?;

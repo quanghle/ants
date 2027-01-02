@@ -240,7 +240,7 @@ fn reload_daemon(path: &Path, ant: &UserId) {
         }
         Outcome::NotRunning => println!("the daemon service is not running; {ant} has the rule once started"),
         outcome => println!(
-            "{}reload `ants daemon` with SIGHUP, or its service ({}), for {ant} to take the rule",
+            "{}reload `ants-node daemon` with SIGHUP, or its service ({}), for {ant} to take the rule",
             failure(outcome),
             manual_for(Service::Daemon, Action::Reload, active_colony())
         ),

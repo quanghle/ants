@@ -151,7 +151,7 @@ pub(crate) fn web_refused(path: &Path, human: &UserId) -> String {
     format!(
         "{} holds web credentials of {human} (user JWT tag ants-web), for a page of the web client, allowing only what \
          its views do and not what ants commands need: give --creds (or `creds` of [cli]) a human's credentials of a \
-         device of its own, from `ants login --server URL` here, or `ants auth user {human} --human` on the machine \
+         device of its own, from `ants login --server URL` here, or `ants-server auth user {human} --human` on the machine \
          holding the account keys, and paste these into the page",
         path.display()
     )
@@ -168,14 +168,16 @@ async fn create_missing(js: &async_nats::jetstream::Context, rights: &humans::Ri
         if let hub::Problem::Unchecked(_) = finding.problem {
             tracing::debug!("{finding}");
         } else if !finding.rights().iter().all(|subject| rights.may_publish(subject)) {
-            tracing::warn!("{finding}; `ants init` with a human's current credentials (`ants auth user`) fixes it");
+            tracing::warn!(
+                "{finding}; `ants-server init` with a human's current credentials (`ants-server auth user`) fixes it"
+            );
         } else {
             match hub::apply(js, &finding).await {
                 Ok(()) => {
                     tracing::info!("{}", finding.fixed());
                     created.push(finding);
                 }
-                Err(e) => tracing::warn!("{finding}; `ants init` as a human fixes it: {e:#}"),
+                Err(e) => tracing::warn!("{finding}; `ants-server init` as a human fixes it: {e:#}"),
             }
         }
     }
