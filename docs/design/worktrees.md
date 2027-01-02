@@ -209,9 +209,9 @@ A candidate worktree `W` at `<home>/worktrees/<thread>` passes the check only wh
 
 ### 2. Uncommitted changes and in-progress git operations
 
-- Check `<admin>` (the gitdir named by `W/.git`) for any in-progress operation marker: `MERGE_HEAD`, `REBASE_HEAD`,
+- Check `<admin>` (the gitdir named by `W/.git`) for any in-progress operation marker: `MERGE_HEAD`,
   `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge/`, `rebase-apply/`. If any exists: **keep** and report
-  (e.g., `"rebase in progress"`).
+  (e.g., `"rebase in progress"`). `REBASE_HEAD` alone is not evidence: Git can leave it behind after a rebase.
 - Run:
   ```sh
   git -C <W> status --porcelain=v2 -z --untracked-files=normal --ignored=no

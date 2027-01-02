@@ -618,11 +618,11 @@ fn plural(n: usize, what: &str) -> String {
 
 /// The operation a worktree's registration `admin` shows in progress.
 fn in_progress(admin: &Path) -> Option<&'static str> {
-    const MARKERS: [(&str, &str); 8] = [
+    const MARKERS: [(&str, &str); 7] = [
         ("MERGE_HEAD", "merge"),
+        // Git can leave REBASE_HEAD behind after a rebase; only these directories show it is in progress.
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase"),
-        ("REBASE_HEAD", "rebase"),
         ("CHERRY_PICK_HEAD", "cherry-pick"),
         ("REVERT_HEAD", "revert"),
         ("sequencer", "cherry-pick or revert"),

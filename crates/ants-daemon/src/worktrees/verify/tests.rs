@@ -212,7 +212,7 @@ async fn modified_staged_deleted_and_renamed_files_are_uncommitted_changes() {
 #[tokio::test]
 async fn a_merge_or_rebase_in_progress_keeps_the_worktree() {
     let Some(fx) = fixture("verify-progress", true).await else { return };
-    for (name, rebase) in [("m", false), ("r", true)] {
+    for (name, backend) in [("m", None), ("r", Some("--merge")), ("a", Some("--apply"))] {
         let w = fx.checkout(name).await;
         let own = format!("ants/dev-a/{name}");
         run(&w, &["switch", "--quiet", "-c", &format!("other-{name}")]);
@@ -222,13 +222,62 @@ async fn a_merge_or_rebase_in_progress_keeps_the_worktree() {
         std::fs::write(w.join("sub/file"), "mine").unwrap();
         commit(&w, "mine");
         let other = format!("other-{name}");
-        if rebase {
-            stops(&w, &["rebase", &other]);
+        if let Some(backend) = backend {
+            stops(&w, &["rebase", backend, &other]);
         } else {
             stops(&w, &["merge", &other]);
         }
         let why = fx.kept(name).await;
-        assert_eq!(why, if rebase { "rebase in progress" } else { "merge in progress" });
+        assert_eq!(why, if backend.is_some() { "rebase in progress" } else { "merge in progress" });
+    }
+}
+
+#[tokio::test]
+async fn a_leftover_rebase_head_does_not_keep_a_clean_worktree_or_hide_unsaved_work() {
+    let Some(fx) = fixture("verify-stale-rebase", true).await else { return };
+    let w = fx.checkout("a").await;
+    let admin = match fx.worktrees.registration_of(&w).unwrap() {
+        Registration::Registered(admin) => admin,
+        _ => panic!("not registered"),
+    };
+    let stale = admin.join("REBASE_HEAD");
+    std::fs::write(&stale, head(&w)).unwrap();
+    assert!(!admin.join("rebase-merge").exists());
+    assert!(!admin.join("rebase-apply").exists());
+    fx.safe("a").await;
+
+    std::fs::write(w.join("notes.txt"), "unsaved").unwrap();
+    assert_eq!(fx.kept("a").await, "1 uncommitted change (1 untracked)");
+    std::fs::remove_file(w.join("notes.txt")).unwrap();
+
+    commit(&w, "unpushed");
+    assert_eq!(fx.kept("a").await, "1 commit on branch ants/dev-a/a not on a remote");
+    run(&w, &["push", "--quiet", "origin", "ants/dev-a/a"]);
+    assert!(stale.exists());
+
+    let verified = fx.safe("a").await;
+    assert_eq!(fx.remove("a", &verified).await, Outcome::Removed);
+    assert!(!w.exists());
+    assert!(!fx.branches().iter().any(|branch| branch == "ants/dev-a/a"));
+}
+
+#[tokio::test]
+async fn either_rebase_backend_keeps_the_worktree_without_rebase_head() {
+    let Some(fx) = fixture("verify-rebase-backends", true).await else { return };
+    for (name, backend) in [("merge", "rebase-merge"), ("apply", "rebase-apply")] {
+        let w = fx.checkout(name).await;
+        let admin = match fx.worktrees.registration_of(&w).unwrap() {
+            Registration::Registered(admin) => admin,
+            _ => panic!("not registered"),
+        };
+        std::fs::create_dir(admin.join(backend)).unwrap();
+        assert!(!admin.join("REBASE_HEAD").exists());
+        assert_eq!(fx.kept(name).await, "rebase in progress");
+        assert!(w.exists());
+        std::fs::write(admin.join("REBASE_HEAD"), head(&w)).unwrap();
+        assert_eq!(fx.kept(name).await, "rebase in progress");
+        std::fs::remove_dir(admin.join(backend)).unwrap();
+        fx.safe(name).await;
     }
 }
 
