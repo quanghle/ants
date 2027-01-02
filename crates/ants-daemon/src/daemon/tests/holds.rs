@@ -891,7 +891,13 @@ async fn withdrawing_a_full_disk_hold_keeps_other_holds_and_allows_a_later_outag
         })
         .await;
         bus.until_unmarked(seq2).await;
-        eventually_every(Duration::from_millis(10), WAIT, "the first message is between host retries", async || {
+        // Let any checkout in flight finish; no retry can start between observing the hold and withdrawing it.
+        bus.pause.replace(&crate::pause::Pause::new(true));
+        until("the daemon to pause with nothing in hand", || {
+            bus.workload.paused().is_some() && bus.workload.handling() == 0
+        })
+        .await;
+        eventually_every(Duration::from_millis(10), WAIT, "the first message is held unspent", async || {
             mark_of(&bus, &withdrawn).await.is_none() && !bus.marked(seq1).await
         })
         .await;
@@ -907,6 +913,7 @@ async fn withdrawing_a_full_disk_hold_keeps_other_holds_and_allows_a_later_outag
             .unwrap(),
             None
         );
+        bus.pause.replace(&crate::pause::Pause::new(false));
         let withdrawal = next_envelope(&mut replies).await;
         assert_eq!(withdrawal.notice, Some(NoticeKind::Withdrawn));
         assert_eq!(withdrawal.thread_id, first);
