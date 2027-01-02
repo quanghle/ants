@@ -16,11 +16,11 @@ on:
       baseline:
         description: Expected previous final tag
         required: true
-        default: v0.17.0
+        default: v0.18.0
       baseline_sha:
         description: Full commit SHA of the expected tag
         required: true
-        default: '53df6994fbbe7566f53a319a3d890453b8fed667'
+        default: '288d159d2f3401ce24cba248bc8e7f138746aa57'
       allow_unbumped:
         description: Allow an unbumped version or existing local tag on a manual dry run only
         type: boolean
