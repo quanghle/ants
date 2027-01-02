@@ -90,6 +90,7 @@ async fn ask_through(
 /// the host credentials `host`, a machine and its key, either as given.
 #[derive(Clone, Copy, Default)]
 struct Alongside<'a> {
+    /// Publish once, without retrying when the deadline expires or the replies close.
     once: bool,
     leaf: Option<(&'a str, &'a Path)>,
     host: Option<(&'a str, &'a KeyPair)>,
@@ -106,7 +107,7 @@ async fn ask_full(
     wait: Duration,
 ) -> Option<EnrollReply> {
     let (jwt, signer) = auth::read_creds(creds).unwrap();
-    let mut replies = client.subscribe(subject::enroll_reply(&p(ant))).await.unwrap();
+    let replies = client.subscribe(subject::enroll_reply(&p(ant))).await.unwrap();
     let mut request = EnrollRequest::new(p(ant), key.public_key(), "m1");
     request.enrollment = jwt;
     request.order = Some(Box::new(order.clone()));
@@ -115,24 +116,48 @@ async fn ask_full(
         request.leaf = Some(EnrollLeaf { machine: machine.parse().unwrap(), jwt, signature: String::new() });
         key
     });
+    let publish = || {
+        request.sent_at = chrono::Utc::now();
+        if let Some((machine, host_key)) = host {
+            let public_key = host_key.public_key();
+            request.host_creds = Some(EnrollHost { machine: machine.parse().unwrap(), public_key });
+        }
+        request.signature = auth::sign(&signer, &request.signed()).unwrap();
+        if let Some(key) = &leaf {
+            let signature = auth::sign(key, &request.signed()).unwrap();
+            request.leaf.as_mut().unwrap().signature = signature;
+        }
+        let subject = request.subject();
+        let payload = serde_json::to_vec(&request).unwrap().into();
+        async move { client.publish(subject, payload).await.unwrap() }
+    };
+    ask_replies(replies, &key.public_key(), once, wait, publish).await
+}
+
+/// Publish, then wait for a reply for `key`. Only retrying calls have an inner timeout; a closed stream never retries.
+async fn ask_replies<F: Future<Output = ()>>(
+    mut replies: impl futures::Stream<Item = async_nats::Message> + Unpin,
+    key: &str,
+    once: bool,
+    wait: Duration,
+    mut publish: impl FnMut() -> F,
+) -> Option<EnrollReply> {
     let asking = async {
         loop {
-            request.sent_at = chrono::Utc::now();
-            if let Some((machine, host_key)) = host {
-                let public_key = host_key.public_key();
-                request.host_creds = Some(EnrollHost { machine: machine.parse().unwrap(), public_key });
-            }
-            request.signature = auth::sign(&signer, &request.signed()).unwrap();
-            if let Some(key) = &leaf {
-                let signature = auth::sign(key, &request.signed()).unwrap();
-                request.leaf.as_mut().unwrap().signature = signature;
-            }
-            client.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap();
-            let retry = if once { wait } else { Duration::from_millis(200) };
-            while let Ok(Some(msg)) = tokio::time::timeout(retry, replies.next()).await {
+            publish().await;
+            loop {
+                let next = if once {
+                    replies.next().await
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(200), replies.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    }
+                };
+                let msg = next?;
                 let reply: EnrollReply = serde_json::from_slice(&msg.payload).unwrap();
-                if reply.answers(&key.public_key()) {
-                    return reply;
+                if reply.answers(key) {
+                    return Some(reply);
                 }
                 if !once {
                     break;
@@ -140,7 +165,85 @@ async fn ask_full(
             }
         }
     };
-    tokio::time::timeout(wait, asking).await.ok()
+    tokio::time::timeout(wait, asking).await.ok().flatten()
+}
+
+fn reply_message(reply: &EnrollReply) -> async_nats::Message {
+    let payload = serde_json::to_vec(reply).unwrap().into();
+    async_nats::Message {
+        subject: reply.subject().into(),
+        reply: None,
+        payload,
+        headers: None,
+        status: None,
+        description: None,
+        length: 0,
+    }
+}
+
+fn key_reply(key: &str) -> EnrollReply {
+    EnrollReply::Rejected { ant: p("dev-a"), public_key: Some(key.to_owned()), reason: None }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_send_request_publishes_once_when_its_deadline_expires() {
+    let mut published = 0;
+    let publish = || {
+        published += 1;
+        assert_eq!(published, 1, "one-send must not publish again");
+        std::future::ready(())
+    };
+    let replies = futures::stream::pending();
+    assert_eq!(ask_replies(replies, "key", true, Duration::from_secs(1), publish).await, None);
+    assert_eq!(published, 1);
+}
+
+#[tokio::test]
+async fn a_one_send_request_filters_replies_and_publishes_once_when_its_subscription_closes() {
+    let (wrong, matching) = (key_reply("other"), key_reply("key"));
+    let mut published = 0;
+    let replies = futures::stream::iter([reply_message(&wrong), reply_message(&matching)]);
+    let reply = ask_replies(replies, "key", true, WAIT, || {
+        published += 1;
+        std::future::ready(())
+    })
+    .await;
+    assert_eq!((reply, published), (Some(matching), 1));
+
+    let mut published = 0;
+    let replies = futures::stream::iter([reply_message(&wrong)]);
+    let reply = ask_replies(replies, "key", true, WAIT, || {
+        published += 1;
+        assert_eq!(published, 1, "one-send must not publish again");
+        std::future::ready(())
+    })
+    .await;
+    assert_eq!((reply, published), (None, 1), "closure is not an answer or a retry");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_requests_publish_again_on_a_wrong_key_and_after_200ms() {
+    let (sender, replies) = futures::channel::mpsc::unbounded();
+    let (wrong, matching) = (key_reply("other"), key_reply("key"));
+    let start = tokio::time::Instant::now();
+    let mut published = 0;
+    let reply = ask_replies(replies, "key", false, WAIT, || {
+        published += 1;
+        if published == 1 {
+            sender.unbounded_send(reply_message(&wrong)).unwrap();
+        } else if published == 3 {
+            sender.unbounded_send(reply_message(&matching)).unwrap();
+        }
+        std::future::ready(())
+    })
+    .await;
+    assert_eq!(reply, Some(matching));
+    assert_eq!(published, 3);
+    let elapsed = start.elapsed();
+    assert!(
+        (Duration::from_millis(200)..Duration::from_millis(210)).contains(&elapsed),
+        "retry after 200ms: {elapsed:?}"
+    );
 }
 
 /// A hub keeping identities, whose intake sources the outboxes of the machines `m1` and `m2`, each behind a leaf node,
