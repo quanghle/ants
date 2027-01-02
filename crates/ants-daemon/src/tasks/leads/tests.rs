@@ -156,7 +156,6 @@ impl Case {
                     task.wait = Some(ants_proto::Wait {
                         standing: Vec::new(),
                         gaps: Vec::new(),
-                        told_blockers: Vec::new(),
                         review_target: None,
                         kind: spec.kind,
                         on: spec.on.clone(),
@@ -227,27 +226,6 @@ fn stale_ready_and_parked_rows_cannot_stall_live_attempts() {
     fixture.boards[0].tasks[1].task.wait.as_mut().unwrap().deadline =
         fixture.entries[1].wait.as_ref().unwrap().deadline;
     assert_eq!(stalled(&fixture.plan()), ["sq-waiting"]);
-}
-
-#[test]
-fn the_lead_digest_flags_a_told_pull_blocker_after_ten_minutes_only_on_its_board() {
-    let mut case =
-        Case::new("zelda", "squid", vec![task("parked")], vec![due("parked", ant("dev-b"), DueReason::Parked, 11)]);
-    let wait = case.boards[0].tasks[0].task.wait.as_mut().unwrap();
-    wait.kind = WaitKind::PullRequest;
-    wait.on = Some("https://github.com/o/r/pull/7".into());
-    wait.told_blockers = vec!["checks failing: test".into()];
-    let plan = case.plan();
-    let item = plan.digest.items.iter().find(|i| i.concern == Concern::ToldPullBlocker).unwrap();
-    assert!(item.line.contains("sq-parked") && item.line.contains("checks failing: test"), "{}", item.line);
-    assert!(plan.digest.text().contains("only the ant clears"));
-    let wait = case.boards[0].tasks[0].task.wait.as_mut().unwrap();
-    wait.set_at = ago(9);
-    assert!(!case.plan().digest.items.iter().any(|i| i.concern == Concern::ToldPullBlocker));
-    let wait = case.boards[0].tasks[0].task.wait.as_mut().unwrap();
-    wait.set_at = ago(11);
-    wait.told_blockers.clear();
-    assert!(!case.plan().digest.items.iter().any(|i| i.concern == Concern::ToldPullBlocker));
 }
 
 #[test]

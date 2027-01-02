@@ -418,7 +418,6 @@ fn the_wake_names_the_task_why_and_the_turn_end_rule() {
     waited.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::CiRun,
         on: Some("ci-7".to_owned()),
@@ -444,7 +443,6 @@ fn a_pull_request_wake_names_the_task_s_own_and_fences_what_the_check_saw() {
     waited.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::PullRequest,
         on: None,
@@ -528,7 +526,6 @@ fn a_fired_wait_s_wake_repeats_the_trail_rule_only_while_the_attempt_lacks_a_tra
     task.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Time,
         on: None,
@@ -556,7 +553,6 @@ fn wake_ids_are_one_per_attempt_and_one_per_wait() {
     let mut wait = Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Time,
         on: None,
@@ -623,7 +619,6 @@ fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
                 task.wait = Some(Wait {
                     standing: Vec::new(),
                     gaps: Vec::new(),
-                    told_blockers: Vec::new(),
                     review_target: None,
                     kind: wait.kind,
                     on: wait.on.clone(),

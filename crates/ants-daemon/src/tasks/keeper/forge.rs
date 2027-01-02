@@ -430,13 +430,7 @@ async fn linked_since(tasks: &DirectKv, task: &TaskId, url: &str) -> Result<Opti
 /// would park silently: the pull request is still blocked on what was told and only the ant clears it
 /// ([`waits::told_blockers`]), so no blocker changes to wake it before its deadline. None of a pull request off the
 /// forge or not in its state, or with nothing told still standing.
-pub(super) async fn parks_silently(
-    cache: &Cache,
-    tasks: &DirectKv,
-    url: &str,
-    told: &str,
-    set: &ants_proto::TaskSet,
-) -> Result<Option<String>> {
+pub(super) async fn parks_silently(cache: &Cache, tasks: &DirectKv, url: &str, told: &str) -> Result<Option<String>> {
     if told.is_empty() || ForgePullUrl::parse(url).is_none() {
         return Ok(None);
     }
@@ -448,12 +442,7 @@ pub(super) async fn parks_silently(
     }
     let Some(pull) = state.pull(&target.account, &target.repo, target.number) else { return Ok(None) };
     let redactor = crate::secrets::redact::Redactor::off().with_process_env();
-    let blockers = waits::told_blockers(
-        pull,
-        told,
-        &redactor,
-        waits::asked(&state, set, &waits::Target::Pull(target.clone()).resolved(&state), pull),
-    );
+    let blockers = waits::told_blockers(pull, told, &redactor);
     if blockers.is_empty() {
         return Ok(None);
     }

@@ -2573,7 +2573,6 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     let (outcome, output) = colony.fired(&task).await;
     assert_eq!(outcome, WaitOutcome::Fired);
     assert_eq!(output, "quang/ants#7 is blocked:\n- CI check test failed\n- waiting for review");
-    assert_eq!(colony.task_now(&task).await.wait.unwrap().told_blockers, ["CI check test failed"]);
 
     // The same news is told once: a wait set again while the ant's blocker stands would park until its deadline, so
     // it is refused (sq-dxx).
@@ -5123,57 +5122,4 @@ async fn standing_stale_own_coverage_keeps_a_closed_report() {
 #[tokio::test]
 async fn standing_stale_foreign_board_coverage_keeps_a_closed_report() {
     standing_stale_coverage_after_pull_change(true, true).await;
-}
-
-#[tokio::test]
-async fn a_told_act_blocker_refuses_the_wait_under_a_renamed_account_too() {
-    let Some(server) = NatsServer::start() else { return };
-    let colony = Colony::start(&server).await;
-    let js = colony.js.clone();
-    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
-    put(&js, "rename.old", &json!({"source":"s1","old":"old","new":"quang"})).await;
-    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
-    board.reviews =
-        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
-    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
-    let (asking, fence) = colony.task("Ask first").await;
-    colony.link(&asking, fence, &pull_url(8)).await;
-    let checking = [("mergeability", false, "checking mergeability")];
-    let stale = json!([approval("quang/boss", "abc1234")]);
-    put(&js, "pull.quang.ants.8", &pull_at(8, "89abcde", &checking, stale.clone())).await;
-    colony.park(&asking, fence, WaitKind::Review, Some("89abcde")).await;
-    assert_eq!(colony.stores.descendants(&asking).await.unwrap().len(), 1, "a review of the head is open");
-    let short = [("review", true, "needs 1 approval")];
-    put(&js, "pull.quang.ants.8", &pull_at(8, "89abcde", &short, stale)).await;
-    for url in [pull_url(8), format!("{BASE}/old/ants#8")] {
-        let (task, fence) = colony.task("Wait for it").await;
-        colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
-        let output = colony.fired(&task).await.1;
-        assert!(!output.contains("Approvals fell short"), "a review is asked: {output}");
-        let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &url).await;
-        assert!(why.contains("- needs 1 approval"), "{why}");
-    }
-}
-
-#[tokio::test]
-async fn a_wait_set_again_while_the_forge_settles_is_marked_until_the_told_blocker_clears() {
-    let Some(server) = NatsServer::start() else { return };
-    let colony = Colony::start(&server).await;
-    let js = colony.js.clone();
-    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
-    // Set again during a state the forge passes through, which refuses nothing, the wait parks marked.
-    let (task, fence) = colony.task("Fix the checks").await;
-    put(&js, "pull.quang.ants.9", &pull_at(9, "89abcde", &[("check", true, "CI check test failed")], json!([]))).await;
-    colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(9))).await;
-    colony.fired(&task).await;
-    let checking = [("mergeability", false, "checking mergeability")];
-    put(&js, "pull.quang.ants.9", &pull_at(9, "89abcde", &checking, json!([]))).await;
-    colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(9))).await;
-    assert_eq!(colony.task_now(&task).await.wait.unwrap().told_blockers, ["CI check test failed"]);
-    put(&js, "pull.quang.ants.9", &pull_at(9, "89abcde", &[("check", true, "CI check test failed")], json!([]))).await;
-    colony.stays_waiting(&task).await;
-    assert_eq!(colony.task_now(&task).await.wait.unwrap().told_blockers, ["CI check test failed"]);
-    put(&js, "pull.quang.ants.9", &pull_at(9, "89abcde", &[("review", false, "waiting for review")], json!([]))).await;
-    assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is blocked:\n- waiting for review");
-    assert!(colony.task_now(&task).await.wait.unwrap().told_blockers.is_empty());
 }

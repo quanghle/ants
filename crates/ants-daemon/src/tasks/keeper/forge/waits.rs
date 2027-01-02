@@ -69,7 +69,7 @@ pub(super) enum Target {
 }
 
 impl Target {
-    pub(super) fn resolved(mut self, state: &State) -> Self {
+    fn resolved(mut self, state: &State) -> Self {
         let account = match &mut self {
             Self::Pull(url) => &mut url.account,
             Self::Run(url) => &mut url.account,
@@ -161,8 +161,8 @@ fn is_head(sha: &str, head: &str) -> bool {
 }
 
 /// Whether a review task of the head of `pull` is open on the pull request `target`: someone is asked to review it.
-pub(super) fn asked(state: &State, set: &ants_proto::TaskSet, target: &Target, pull: &ForgePull) -> bool {
-    set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()).any(|t| {
+fn asked(state: &State, view: &crate::tasks::view::View, target: &Target, pull: &ForgePull) -> bool {
+    view.set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()).any(|t| {
         t.review.as_ref().is_some_and(|of| {
             of.pull_request.as_deref().and_then(Target::pull).map(|t| t.resolved(state)).as_ref() == Some(target)
                 && of.head.as_deref().is_none_or(|head| is_head(head, &pull.head))
@@ -465,20 +465,7 @@ impl Engine {
             match &target {
                 Target::Pull(pull) => match self.state.pull_shared(&pull.account, &pull.repo, pull.number) {
                     Some(pull) => {
-                        let requested = asked(&self.state, &view.set, &target, &pull);
-                        if pull.state != ForgePullState::Open || !pull.blockers.iter().any(ForgeBlocker::is_transient) {
-                            let blockers = if pull.state == ForgePullState::Open {
-                                marked(&pull, &self.redactor)
-                            } else {
-                                Vec::new()
-                            };
-                            if task.wait.as_ref().is_some_and(|w| w.told_blockers != blockers) {
-                                let change = TaskChange::WaitMarked { blockers };
-                                if keeper.sign(view, id, Some(fence), change).await? == Signed::Raced {
-                                    return Ok(true);
-                                }
-                            }
-                        }
+                        let requested = asked(&self.state, view, &target, &pull);
                         if pull.state == ForgePullState::Landed
                             && let Some(link) = landing(&self.state, &task, &target, &pull)
                             && keeper.sign(view, id, None, TaskChange::Linked { link }).await? == Signed::Raced
@@ -867,38 +854,13 @@ fn progress(blocker: &ForgeBlocker) -> bool {
 /// the last firing of the attempt's wait on it, already named every one of them as the wake rendered them: what a wait
 /// set again on it would stay parked behind, as the first look wakes only for news. None when one of them is news, the
 /// first look then waking at once, nor of a pull request not open, or one the forge is still checking.
-pub(super) fn told_blockers(pull: &ForgePull, told: &str, redactor: &Redactor, asked: bool) -> Vec<String> {
+pub(super) fn told_blockers(pull: &ForgePull, told: &str, redactor: &Redactor) -> Vec<String> {
     if pull.state != ForgePullState::Open || told.is_empty() || pull.blockers.iter().any(ForgeBlocker::is_transient) {
         return Vec::new();
     }
-    let standing = Standing::of(pull, asked);
-    if standing.news(Standing::default()).iter().any(|note| !told.contains(note)) {
-        return Vec::new();
-    }
-    let acts = actionable(pull, redactor);
+    let acts: Vec<String> =
+        pull.blockers.iter().filter(|b| b.actionable()).map(|b| blocker_line(pull, b, redactor)).collect();
     if acts.iter().all(|said| told.contains(said.as_str())) { acts } else { Vec::new() }
-}
-
-pub(super) fn actionable(pull: &ForgePull, redactor: &Redactor) -> Vec<String> {
-    let mut acts = Vec::new();
-    for blocker in pull.blockers.iter().filter(|b| b.actionable()) {
-        let line = blocker_line(pull, blocker, redactor);
-        if !acts.contains(&line) {
-            acts.push(line);
-        }
-    }
-    acts
-}
-
-fn marked(pull: &ForgePull, redactor: &Redactor) -> Vec<String> {
-    let mut marked = Vec::new();
-    for line in actionable(pull, redactor) {
-        let line = ants_proto::one_line(&line, 199);
-        if !line.is_empty() && !marked.contains(&line) && marked.len() < 20 {
-            marked.push(line);
-        }
-    }
-    marked
 }
 
 fn blocker_line(pull: &ForgePull, blocker: &ForgeBlocker, redactor: &Redactor) -> String {

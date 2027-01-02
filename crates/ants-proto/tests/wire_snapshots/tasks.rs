@@ -75,7 +75,6 @@ fn supplied_wait() -> Wait {
     Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Input,
         on: Some("alice".to_owned()),
@@ -90,19 +89,6 @@ fn supplied_wait() -> Wait {
             output: Some("assets/icon.svg".to_owned()),
         }),
     }
-}
-
-#[test]
-fn told_pull_request_blockers_round_trip_on_the_stored_wait() {
-    let mut wait = supplied_wait();
-    wait.kind = WaitKind::PullRequest;
-    wait.told_blockers = vec!["checks failing: test".into()];
-    let encoded = serde_json::to_value(&wait).unwrap();
-    assert_eq!(encoded["told_blockers"], serde_json::json!(["checks failing: test"]));
-    assert_eq!(serde_json::from_value::<Wait>(encoded).unwrap(), wait);
-    let mut old = serde_json::to_value(&wait).unwrap();
-    old.as_object_mut().unwrap().remove("told_blockers");
-    assert!(serde_json::from_value::<Wait>(old).unwrap().told_blockers.is_empty());
 }
 
 #[test]
@@ -260,7 +246,6 @@ fn task_events_and_every_change() {
         TaskChange::WaitSet { wait: wait_spec() },
         TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None },
         TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: Some(user("quang")) },
-        TaskChange::WaitMarked { blockers: vec!["checks failing: test".into()] },
         TaskChange::InputSupplied { revision: 32, input: "assets/icon.svg".to_owned() },
         TaskChange::Released { reason: "not my area".to_owned(), to: Some(Assignee::Ant { ant: user("lead") }) },
         TaskChange::Stalled { reason: "the build hangs".to_owned(), focus_seq: None },

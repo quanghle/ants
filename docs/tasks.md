@@ -735,13 +735,6 @@ The daemon logs overdue reconciliation and exposes it in the colony snapshot so 
 | `time` | none | needs one | at its deadline |
 | `review` | the head commit under review, optional; `pull_request` names the pull request under review, linked as the task's result | 3 d (`task`'s) | once every review of the round is closed, or one asks for changes or is closed failed ([Reviews](#reviews-and-rulings)) |
 
-An armed `pull_request` wait on blockers the ant was told to clear is marked in `ants board show` and `ants task show`:
-`told blocker: only the ant clears`. The mark is kept on a replacement wait for the same pull request and attempt;
-a new check that clears the blockers removes it. The board's lead's digest flags it after ten minutes parked, with the
-task, pull request and blockers. GitHub and Forgejo waits may be marked this way; on the colony's forge, setting a wait
-again on blockers already told is refused, as [below](#waits-on-the-forges-own-pull-requests-and-runs). A wait on the
-colony's forge is marked too when it was set while the forge was still checking the pull request.
-
 Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request, a CI run or
 reviews, what the check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
 still waits in the ant's queue.

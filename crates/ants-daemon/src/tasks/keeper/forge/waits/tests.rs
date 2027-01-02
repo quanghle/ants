@@ -221,25 +221,9 @@ fn a_standing_change_request_blocker_tells_the_author_to_wait_on_review() {
     }];
     let rendered = render(&pull, &Redactor::off());
     assert!(rendered.text.contains("wait on review to ask them again"), "{}", rendered.text);
-    assert_eq!(told_blockers(&pull, &rendered.text, &Redactor::off(), false), rendered.actionable);
+    assert_eq!(told_blockers(&pull, &rendered.text, &Redactor::off()), rendered.actionable);
     pull.reviews[0].sha = pull.head.clone();
     assert!(!render(&pull, &Redactor::off()).text.contains("wait on review to ask them again"));
-}
-
-#[test]
-fn untold_standing_notes_are_news_even_when_the_act_blocker_text_was_told() {
-    let mut pr = with_kinds(pull(&[("conflicts with main", true)]), &["conflict"]);
-    let redactor = Redactor::off();
-    assert!(told_blockers(&pr, "conflicts with main", &redactor, false).is_empty());
-    assert_eq!(
-        told_blockers(&pr, &format!("conflicts with main\n{CONFLICT}"), &redactor, false),
-        ["conflicts with main"]
-    );
-    pr = with_kinds(pull(&[("needs 1 approval", true)]), &["review"]);
-    pr.reviews = vec![approved("0000000")];
-    assert!(told_blockers(&pr, "needs 1 approval", &redactor, false).is_empty());
-    assert_eq!(told_blockers(&pr, &format!("needs 1 approval\n{SHORT}"), &redactor, false), ["needs 1 approval"]);
-    assert_eq!(told_blockers(&pr, "needs 1 approval", &redactor, true), ["needs 1 approval"]);
 }
 
 #[test]

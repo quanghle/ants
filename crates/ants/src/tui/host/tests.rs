@@ -4797,7 +4797,7 @@ async fn work_supply_input_changed_is_a_failure_not_a_success() {
             });
             task.wait = Some(ants_proto::Wait {
                 kind: ants_proto::WaitKind::Input, on: Some("alice".into()), deadline: Utc::now() + chrono::Duration::hours(1),
-                review_target: None, standing: Vec::new(), gaps: Vec::new(), told_blockers: Vec::new(), fence: 7, set_at: Utc::now(),
+                review_target: None, standing: Vec::new(), gaps: Vec::new(), fence: 7, set_at: Utc::now(),
                 revision: Some(8), fired: None,
             });
             return Some(serde_json::json!({"task": task, "last": 8, "items": [], "events": []}));

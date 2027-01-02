@@ -142,7 +142,6 @@ fn tasks() -> TaskSet {
     waiting.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("https://forge/pr/7".to_owned()),
@@ -506,7 +505,6 @@ fn a_task_shows_the_questions_to_a_human_open_on_its_threads_whatever_it_waits_o
     waiting.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("https://forge/pr/7".to_owned()),
@@ -553,7 +551,6 @@ fn a_board_marks_the_task_in_hand_with_a_question_to_a_human_open_on_its_threads
     waiting.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("https://forge/pr/7".to_owned()),
@@ -654,7 +651,6 @@ fn a_board_does_not_call_an_ant_at_its_cap_when_its_parked_task_waits_on_its_rea
         task.wait = Some(Wait {
             standing: Vec::new(),
             gaps: Vec::new(),
-            told_blockers: Vec::new(),
             review_target: None,
             kind: WaitKind::Time,
             on: None,
@@ -722,7 +718,6 @@ fn a_board_paused_or_a_target_board_focus_hold_keeps_the_cap_in_the_board_view()
     waiting.wait = Some(Wait {
         standing: Vec::new(),
         gaps: Vec::new(),
-        told_blockers: Vec::new(),
         review_target: None,
         kind: WaitKind::Task,
         on: Some("sq-c".to_owned()),
@@ -768,7 +763,6 @@ fn a_fired_wait_shows_who_answered_for_whom_and_who_supplied_input() {
         task.wait = Some(Wait {
             standing: Vec::new(),
             gaps: Vec::new(),
-            told_blockers: Vec::new(),
             review_target: None,
             kind,
             on: Some("bob".to_owned()),

@@ -591,7 +591,7 @@ impl Keeper {
             if matches!(write.record.event.change, TaskChange::WaitFired { .. }) {
                 self.wake_review(view, &mut write.record).await?;
             }
-            if let Err(reason) = self.parks_silently(view, &write.record.task, &write.record.event.change).await? {
+            if let Err(reason) = self.parks_silently(&write.record.task, &write.record.event.change).await? {
                 return refused(reason);
             }
             if matches!(write.record.event.change, TaskChange::Closed { resolution: Resolution::Done, .. })
@@ -942,7 +942,7 @@ impl Keeper {
 
     /// Refuses a wait on a pull request that `change` sets on `task` when it would park silently
     /// ([`forge::parks_silently`]): its attempt was told of blockers on it that only the ant clears and that still stand.
-    async fn parks_silently(&self, view: &View, task: &Task, change: &TaskChange) -> Result<Result<(), TaskRefusal>> {
+    async fn parks_silently(&self, task: &Task, change: &TaskChange) -> Result<Result<(), TaskRefusal>> {
         let TaskChange::WaitSet { wait: set } = change else { return Ok(Ok(())) };
         if set.kind != ants_proto::WaitKind::PullRequest {
             return Ok(Ok(()));
@@ -952,7 +952,7 @@ impl Keeper {
         };
         let Some(history) = self.stores.task(&task.id).await? else { return Ok(Ok(())) };
         let Some(told) = told_before(&history, wait.fence, &url) else { return Ok(Ok(())) };
-        let why = forge::parks_silently(&self.forge_cache, &self.stores.tasks, &url, told, &view.set).await?;
+        let why = forge::parks_silently(&self.forge_cache, &self.stores.tasks, &url, told).await?;
         Ok(why.map_or(Ok(()), |why| Err(TaskRefusal::Invalid { why })))
     }
 

@@ -115,7 +115,6 @@ impl Colony {
         task.wait = Some(Wait {
             standing: Vec::new(),
             gaps: Vec::new(),
-            told_blockers: Vec::new(),
             review_target: None,
             kind: WaitKind::Review,
             on: None,

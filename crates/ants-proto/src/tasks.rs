@@ -39,12 +39,6 @@ pub fn same_review_pull(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    if let (Some(a), Some(b)) = (crate::forge::PullPage::parse(a), crate::forge::PullPage::parse(b)) {
-        return a.github == b.github
-            && a.origin == b.origin
-            && a.number == b.number
-            && if a.github { a.repo.eq_ignore_ascii_case(&b.repo) } else { a.repo == b.repo };
-    }
     let parse = |url: &str| {
         if let Some(pull) = crate::forge::ForgePullUrl::parse(url) {
             return Some(pull);
@@ -897,10 +891,6 @@ pub struct Wait {
     /// Policy aspects or blocking reviewers this round cannot ask, set by the keeper.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<ReviewGap>,
-    /// Pull request blockers the attempt's last wake told it to clear. Kept on a replacement wait on the same pull
-    /// request; a check that sees a different state updates it. Empty means none known, not that none exist.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub told_blockers: Vec<String>,
     /// The attempt it was set under.
     pub fence: u64,
     pub set_at: DateTime<Utc>,
@@ -913,24 +903,6 @@ pub struct Wait {
 }
 
 impl Wait {
-    /// The blockers a checker may mark on an armed pull request wait: bounded, distinct, single-line evidence.
-    pub fn check_blockers(kind: WaitKind, blockers: &[String]) -> Result<(), String> {
-        if !blockers.is_empty() && kind != WaitKind::PullRequest {
-            return Err("only a pull request wait names told blockers".to_owned());
-        }
-        if blockers.len() > 20 {
-            return Err("a pull request wait names at most 20 told blockers".to_owned());
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for blocker in blockers {
-            check_field("pull request blocker", blocker)?;
-            if blocker.chars().count() > 200 || blocker.chars().any(char::is_control) || !seen.insert(blocker) {
-                return Err("a pull request blocker is a distinct single line of at most 200 characters".to_owned());
-            }
-        }
-        Ok(())
-    }
-
     /// Stable ID of this wait's wake, shared by the dispatcher and task status readers.
     pub fn wake_id(&self, task: &TaskId) -> String {
         Self::wake_id_for(task, self.fence, self.set_at, self.revision)
@@ -1160,16 +1132,6 @@ pub struct Acceptance {
 }
 
 impl Task {
-    /// The pull request a wait names, explicitly or as the latest link of this task.
-    pub fn wait_pull<'a>(&'a self, on: Option<&'a str>) -> Option<&'a str> {
-        on.or_else(|| {
-            self.links.iter().rev().find_map(|link| match link {
-                Link::PullRequest { url, .. } => Some(url.as_str()),
-                _ => None,
-            })
-        })
-    }
-
     /// Whether it waits in its board lead's triage: of untrusted origin and not accepted yet. It is ready for no one.
     pub fn in_triage(&self) -> bool {
         self.untrusted && self.accepted.is_none()
@@ -1312,7 +1274,6 @@ impl Task {
         }
         if let Some(wait) = &self.wait {
             WaitSpec::check_target(wait.kind, wait.review_target.as_deref()).map_err(invalid)?;
-            Wait::check_blockers(wait.kind, &wait.told_blockers).map_err(invalid)?;
         }
         if let Some(review) = &self.review {
             check_review(self.kind, review).map_err(invalid)?;

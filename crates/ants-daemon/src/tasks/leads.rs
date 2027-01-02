@@ -52,8 +52,6 @@ pub const TICK: Duration = Duration::from_secs(60);
 /// How long a parked attempt's wait may stay armed past its deadline, for the ant's daemon to fire it, before the
 /// task stalls.
 pub const WAIT_GRACE: TimeDelta = TimeDelta::minutes(10);
-/// How long an armed pull request wait on a told blocker can park before the lead's digest flags it.
-pub const TOLD_PULL_BLOCKER_AFTER: TimeDelta = TimeDelta::minutes(10);
 /// How long a ready task of a pool waits for a member to pull it before it counts as unrouted.
 pub const ROUTE_AFTER: TimeDelta = TimeDelta::minutes(5);
 /// How long after what it tells a notice to a human is still sent: within the stream's duplicate window, so that the
@@ -211,8 +209,6 @@ pub enum Concern {
     FocusHold,
     /// The keeper verified a prolonged missing first approval, including dispatch failures.
     MissingReview,
-    /// An armed pull request wait is parked on blockers the ant alone clears.
-    ToldPullBlocker,
 }
 
 /// One thing a digest lists.
@@ -287,7 +283,6 @@ impl Digest {
             (Concern::ResultUnknown, "Result stack evidence unknown (not blockers):"),
             (Concern::FocusHold, "Focused work held:"),
             (Concern::MissingReview, "Reviews missing:"),
-            (Concern::ToldPullBlocker, "Pull request waits on told blockers only the ant clears:"),
         ];
         let mut listed = 0;
         for (concern, head) in heads {
@@ -583,30 +578,6 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
                 plan.tells.push(stalled_tell(board, &stored.task, chain, since));
             }
         }
-    }
-    for stored in &watched.tasks {
-        let task = &stored.task;
-        if task.state != TaskState::Waiting || mine != 0 {
-            continue;
-        }
-        let Some(wait) = task
-            .wait
-            .as_ref()
-            .filter(|w| w.is_armed() && !w.told_blockers.is_empty() && now - w.set_at >= TOLD_PULL_BLOCKER_AFTER)
-        else {
-            continue;
-        };
-        let marker = ants_client::tasks::told_pull_blockers(wait).expect("the wait is marked");
-        let pull = task.wait_pull(wait.on.as_deref()).unwrap_or("its pull request");
-        let line = format!(
-            "{}: {pull}: {marker}; parked {}. Next: fix the blockers or replace the wait.",
-            heading(task),
-            span(now - wait.set_at)
-        );
-        let mut item = item(Concern::ToldPullBlocker, task, line);
-        item.episode = Some(wait.set_at.timestamp_micros().to_string());
-        item.change = Some(wait.told_blockers.join("\n"));
-        plan.digest.items.push(item);
     }
     for due in entries.iter().filter(|d| d.reason == DueReason::Ready) {
         let (Assignee::Human { human }, Some(stored)) = (&due.holder, task(&due.task)) else { continue };

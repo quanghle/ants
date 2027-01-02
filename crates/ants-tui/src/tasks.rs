@@ -244,13 +244,22 @@ pub fn show_lines(
     }
     if let Some(wait) = &task.wait {
         field("wait", wait_text(wait, now));
-        if task.state == TaskState::Waiting
-            && let Some(marker) = ants_client::tasks::told_pull_blockers(wait)
-        {
-            field("wait blocker", marker);
-        }
     }
-    task_conversations(task, asked, now, &mut field);
+    for question in on_task(asked, task) {
+        let gist = one_line(&ants_proto::lines(&question.gist()), 200);
+        let ago = ago(question.at, now);
+        field(
+            "asks",
+            format!(
+                "{} asked {} {ago}, open: message {} on {}: {gist}",
+                question.from, question.to, question.id, question.thread
+            ),
+        );
+    }
+    for thread in &task.threads {
+        let place = thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in #{c}"));
+        field("thread", format!("{} for {}{place}", thread.thread, thread.assignee));
+    }
     if task.attempts > 0 {
         field("attempts", format!("{} ({} missed)", task.attempts, task.misses));
     }
@@ -273,24 +282,6 @@ pub fn show_lines(
         }
     }
     lines
-}
-
-fn task_conversations(task: &Task, asked: &[Open], now: DateTime<Utc>, field: &mut impl FnMut(&str, String)) {
-    for question in on_task(asked, task) {
-        let gist = one_line(&ants_proto::lines(&question.gist()), 200);
-        let ago = ago(question.at, now);
-        field(
-            "asks",
-            format!(
-                "{} asked {} {ago}, open: message {} on {}: {gist}",
-                question.from, question.to, question.id, question.thread
-            ),
-        );
-    }
-    for thread in &task.threads {
-        let place = thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in #{c}"));
-        field("thread", format!("{} for {}{place}", thread.thread, thread.assignee));
-    }
 }
 
 fn attempt_text(task: &Task, attempt: &Attempt, now: DateTime<Utc>) -> String {
@@ -428,8 +419,6 @@ pub struct WaitView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
     pub deadline: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub told_blockers: Vec<String>,
 }
 
 /// A task in a line of the board's lists.
@@ -790,12 +779,7 @@ fn in_hand(task: &Task, now: DateTime<Utc>) -> InHand {
         title: task.title.clone(),
         state: task.state,
         since,
-        wait: waiting.map(|w| WaitView {
-            kind: w.kind,
-            on: w.on.clone(),
-            deadline: w.deadline,
-            told_blockers: w.told_blockers.clone(),
-        }),
+        wait: waiting.map(|w| WaitView { kind: w.kind, on: w.on.clone(), deadline: w.deadline }),
         resume: Resume::of(task, &[], now),
         branch: attempt.branch.clone(),
         trail: trail_mark(task),
@@ -809,12 +793,7 @@ fn in_hand_text(hand: &InHand, now: DateTime<Utc>) -> String {
     let long = short(since(hand.since, now));
     let status = hand.resume.as_ref().map_or_else(|| format!("{} for {long}", hand.state.as_str()), |r| r.label(now));
     let wait = hand.wait.as_ref().map_or_default(|w| {
-        let blockers = if w.told_blockers.is_empty() {
-            String::new()
-        } else {
-            format!(" [told blocker: only the ant clears: {}]", w.told_blockers.join("; "))
-        };
-        format!(" on {} (deadline in {}){blockers}", waits_on(w.kind, w.on.as_deref()), left(w.deadline, now))
+        format!(" on {} (deadline in {})", waits_on(w.kind, w.on.as_deref()), left(w.deadline, now))
     });
     let branch = hand.branch.as_ref().filter(|b| b.unpushed).map_or_default(|b| format!(" [{} not pushed]", b.name));
     let trail = hand.trail.map_or_default(|m| format!(" {}", m.as_str()));

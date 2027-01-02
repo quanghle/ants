@@ -140,12 +140,6 @@ expression: value
     "answered_by": "quang"
   },
   {
-    "op": "wait_marked",
-    "blockers": [
-      "checks failing: test"
-    ]
-  },
-  {
     "op": "input_supplied",
     "revision": 32,
     "input": "assets/icon.svg"
