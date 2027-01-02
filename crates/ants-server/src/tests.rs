@@ -19,6 +19,7 @@ mod chat_sse;
 mod chat_sse_scale;
 mod colony_moves;
 mod events_permissions;
+mod home_scale;
 mod messaging_http;
 mod presence;
 mod presence_contract;
@@ -1688,9 +1689,13 @@ async fn event(body: &mut hyper::body::Incoming) -> (Option<String>, String, Val
 }
 
 async fn wire_frame(body: &mut hyper::body::Incoming) -> Option<Bytes> {
+    wire_frame_within(body, std::time::Duration::from_secs(8)).await
+}
+
+async fn wire_frame_within(body: &mut hyper::body::Incoming, limit: std::time::Duration) -> Option<Bytes> {
     let mut data = Vec::new();
     loop {
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(8), body.frame()).await.unwrap()?;
+        let frame = tokio::time::timeout(limit, body.frame()).await.unwrap()?;
         let frame = frame.unwrap();
         if let Ok(bytes) = frame.into_data() {
             data.extend_from_slice(&bytes);
@@ -1702,8 +1707,15 @@ async fn wire_frame(body: &mut hyper::body::Incoming) -> Option<Bytes> {
 }
 
 async fn initial_event(body: &mut hyper::body::Incoming) -> (Option<String>, String, Value) {
+    initial_event_within(body, std::time::Duration::from_secs(8)).await
+}
+
+async fn initial_event_within(
+    body: &mut hyper::body::Incoming,
+    limit: std::time::Duration,
+) -> (Option<String>, String, Value) {
     loop {
-        let data = wire_frame(body).await.unwrap();
+        let data = wire_frame_within(body, limit).await.unwrap();
         let text = std::str::from_utf8(&data).unwrap();
         if let Some(name) = text.lines().find_map(|line| line.strip_prefix("event: ")) {
             let id = text.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);

@@ -2106,17 +2106,19 @@ async fn state_value<T: serde::de::DeserializeOwned>(kv: &DirectKv, key: &str) -
     }
 }
 
-struct HomeSource {
+pub(super) struct HomeSource {
     human: UserId,
     facts: Facts,
     threads: Vec<ThreadId>,
     humans: HashSet<UserId>,
+    history: u64,
     marker: ReadMarker,
     reminders: Reminders,
     marks: ThreadMarks,
     done: HashMap<ThreadId, ThreadDone>,
-    requests: Vec<ApprovalRequest>,
-    decisions: HashSet<Uuid>,
+    requests: BTreeMap<Uuid, ApprovalRequest>,
+    decisions: HashMap<Uuid, u64>,
+    decisions_read: bool,
 }
 
 impl home::Source for HomeSource {
@@ -2143,9 +2145,9 @@ impl home::Source for HomeSource {
     }
     fn requests(&self, now: DateTime<Utc>) -> Vec<(ApprovalRequest, Option<()>)> {
         self.requests
-            .iter()
+            .values()
             .filter(|request| !request.is_expired(now) && request.cancelled_at.is_none())
-            .filter(|request| !self.decisions.contains(&request.id))
+            .filter(|request| !self.decisions.contains_key(&request.id))
             .cloned()
             .map(|request| (request, None))
             .collect()
@@ -2165,48 +2167,48 @@ fn add(fingerprint: &mut u64, key: &str, rev: u64) {
     *fingerprint = fingerprint.wrapping_mul(31).wrapping_add(rev);
 }
 
-async fn home_inputs(
-    js: &jetstream::Context,
-    threads: &DirectKv,
-    humans: &DirectKv,
-    human: &UserId,
-    head: u64,
-    source: &mut HomeSource,
-    fingerprint: &mut u64,
-) -> ApiResult<()> {
-    let mut keys = humans.keys("*").await.map_err(unavailable)?;
-    keys.sort();
-    for key in keys {
-        if key.parse::<UserId>().is_err() {
+async fn home_humans(humans: &DirectKv, source: &mut HomeSource, fingerprint: &mut u64) -> ApiResult<()> {
+    source.humans.clear();
+    let mut entries = humans.lasts("*").await.map_err(unavailable)?.messages;
+    entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    for message in entries {
+        if message.key.parse::<UserId>().is_err() {
             continue;
         }
-        let (value, rev) = humans.lookup_last(&key).await.map_err(unavailable)?;
-        add(fingerprint, &key, rev);
-        if let Lookup::Value(value) = value {
+        add(fingerprint, &message.key, message.seq);
+        if let Some(value) = message.value {
             let entry: HumanEntry = match serde_json::from_slice(&value) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    tracing::warn!(%error, %key, "ignoring malformed Home human entry");
+                    tracing::warn!(%error, key = %message.key, "ignoring malformed Home human entry");
                     continue;
                 }
             };
-            if entry.check_key(&key).is_ok() {
+            if entry.check_key(&message.key).is_ok() {
                 source.humans.insert(entry.human);
             }
         }
     }
+    Ok(())
+}
+
+pub(super) async fn home_history(
+    js: &jetstream::Context,
+    human: &UserId,
+    head: u64,
+    source: &mut HomeSource,
+) -> ApiResult<()> {
     let mut parser = Parser::default();
     let mut entries = Vec::new();
     let mut revision = 0;
+    let mut fingerprint = 0;
+    let mut threads = HashSet::new();
     for filter in [subject::inbox_of(human), subject::ALL_CHANNELS.to_owned(), subject::ALL_NOTES.to_owned()] {
         reading::read_back_until(js, &filter, DeliverPolicy::All, head, |seq, at, subject, payload| {
             revision = revision.max(seq);
-            add(fingerprint, subject, seq);
-            for byte in payload {
-                *fingerprint = fingerprint.wrapping_mul(31).wrapping_add(u64::from(*byte));
-            }
+            add(&mut fingerprint, subject, seq);
             if let Some(entry) = parser.entry(seq, DateTime::<Utc>::from(at), subject, payload) {
-                if !source.threads.contains(&entry.thread_id) {
+                if threads.insert(entry.thread_id.clone()) {
                     source.threads.push(entry.thread_id.clone());
                 }
                 entries.push(entry);
@@ -2217,15 +2219,7 @@ async fn home_inputs(
         .map_err(unavailable)?;
     }
     source.facts.add_many(&entries, human);
-    add(fingerprint, "messages", revision);
-    for thread in &source.threads {
-        let (value, rev) = threads.lookup_last(&done_key(thread)).await.map_err(unavailable)?;
-        add(fingerprint, &done_key(thread), rev);
-        if let Lookup::Value(value) = value {
-            let done = serde_json::from_slice(&value).map_err(unavailable)?;
-            source.done.insert(thread.clone(), done);
-        }
-    }
+    add(&mut fingerprint, "messages", revision);
     reading::read_back_until(
         js,
         subject::ALL_APPROVAL_REQUESTS,
@@ -2235,18 +2229,43 @@ async fn home_inputs(
             if let Ok(request) = serde_json::from_slice::<ApprovalRequest>(payload)
                 && request.check_subject(subject).is_ok()
             {
-                add(fingerprint, &request.id.to_string(), seq);
-                if let Some(prior) = source.requests.iter_mut().find(|prior| prior.id == request.id) {
-                    *prior = request;
-                } else {
-                    source.requests.push(request);
-                }
+                add(&mut fingerprint, &request.id.to_string(), seq);
+                source.requests.insert(request.id, request);
             }
             ControlFlow::Continue(())
         },
     )
     .await
     .map_err(unavailable)?;
+    source.history = fingerprint;
+    Ok(())
+}
+
+async fn home_done(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    source: &mut HomeSource,
+    fingerprint: &mut u64,
+) -> ApiResult<()> {
+    source.done.clear();
+    if source.threads.is_empty() {
+        return Ok(());
+    }
+    let threads = DirectKv::whole(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
+    let latest = threads.lasts("done.*").await.map_err(unavailable)?;
+    let mut keys = HashMap::new();
+    for message in latest.messages {
+        keys.insert(message.key, (message.seq, message.value));
+    }
+    for thread in &source.threads {
+        let key = done_key(thread);
+        let (revision, value) = keys.remove(&key).unwrap_or_default();
+        add(fingerprint, &key, revision);
+        if let Some(value) = value {
+            let done = serde_json::from_slice(&value).map_err(unavailable)?;
+            source.done.insert(thread.clone(), done);
+        }
+    }
     Ok(())
 }
 
@@ -2279,9 +2298,12 @@ pub(crate) async fn compute_home_at(
     let _held = guard.lock().await;
     let mut prior = None;
     let mut head = 0;
+    let mut source = HomeSource::new(human);
     for _ in 0..4 {
         let epochs = (colony.epoch(), colony.restore_epoch());
         if prior.is_none() {
+            #[cfg(test)]
+            colony.home_history_read();
             head = js
                 .get_stream(STREAM)
                 .await
@@ -2291,8 +2313,13 @@ pub(crate) async fn compute_home_at(
                 .map_err(unavailable)?
                 .state
                 .last_sequence;
+            source = HomeSource::new(human);
+            home_history(js, human, head, &mut source).await?;
         }
-        let (mut home, fingerprint, expiry) = home_inputs_once(js, domain, colony, human, head, now()).await?;
+        let (mut home, fingerprint, expiry) =
+            home_inputs_once(js, domain, colony, human, head, now(), &mut source).await?;
+        #[cfg(test)]
+        colony.home_after_pass().await;
         if epochs != (colony.epoch(), colony.restore_epoch()) || expiry.is_some_and(|at| at <= now()) {
             prior = None;
             continue;
@@ -2779,71 +2806,31 @@ async fn home_source(
     Ok((name, notices))
 }
 
-async fn home_decision(
-    js: &jetstream::Context,
-    stream: &jetstream::stream::Stream<jetstream::stream::Info>,
-    subject: &str,
-    head: u64,
-) -> ApiResult<Option<(u64, Vec<u8>)>> {
-    match stream.get_last_raw_message_by_subject(subject).await {
-        Ok(message) if message.sequence <= head => Ok(Some((message.sequence, message.payload.to_vec()))),
-        Ok(_) => {
-            let mut last = None;
-            reading::read_back_until(js, subject, DeliverPolicy::All, head, |seq, _, _, payload| {
-                last = Some((seq, payload.to_vec()));
-                ControlFlow::Continue(())
-            })
-            .await
-            .map_err(unavailable)?;
-            Ok(last)
-        }
-        Err(error) if error.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => Ok(None),
-        Err(error) => Err(unavailable(error)),
-    }
-}
-
-async fn home_inputs_once(
+pub(super) async fn home_inputs_once(
     js: &jetstream::Context,
     domain: Option<&JsDomain>,
     colony: &crate::state::Colony,
     human: &UserId,
     head: u64,
     now: DateTime<Utc>,
+    source: &mut HomeSource,
 ) -> ApiResult<(api::Home, u64, Option<DateTime<Utc>>)> {
-    let mut expiry = None;
     let threads = DirectKv::new(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
     let reads = DirectKv::new(js, domain, READ_BUCKET).await.map_err(unavailable)?;
-    let humans = DirectKv::new(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+    let humans = DirectKv::whole(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
     let (marker, marker_rev) = reads.lookup_last(human.as_str()).await.map_err(unavailable)?;
     let (reminders, reminders_rev) = threads.lookup_last(&reminders_key(human)).await.map_err(unavailable)?;
     let (marks, marks_rev) = threads.lookup_last(&marks_key(human)).await.map_err(unavailable)?;
-    let mut source = HomeSource::new(human, marker, reminders, marks)?;
+    source.reset(marker, reminders, marks)?;
     let mut fingerprint = colony.epoch();
+    add(&mut fingerprint, "history", source.history);
     add(&mut fingerprint, "restore", colony.restore_epoch());
     add(&mut fingerprint, "marker", marker_rev);
     add(&mut fingerprint, "reminders", reminders_rev);
     add(&mut fingerprint, "marks", marks_rev);
-    home_inputs(js, &threads, &humans, human, head, &mut source, &mut fingerprint).await?;
-    for request in &source.requests {
-        let stream = js.get_stream(STREAM).await.map_err(unavailable)?;
-        add(&mut fingerprint, &request.id.to_string(), u64::from(request.is_expired(now)));
-        add(&mut fingerprint, "expires", u64::try_from(request.expires_at.timestamp()).unwrap_or_default());
-        if request.expires_at > now {
-            expiry = Some(expiry.map_or(request.expires_at, |at: DateTime<Utc>| at.min(request.expires_at)));
-        }
-        if let Some(cancelled) = request.cancelled_at {
-            add(&mut fingerprint, "cancelled", u64::try_from(cancelled.timestamp()).unwrap_or_default());
-        }
-        if let Some((seq, payload)) = home_decision(js, &stream, &request.decision_subject(), head).await? {
-            let decision: ApprovalDecision = serde_json::from_slice(&payload).map_err(unavailable)?;
-            if decision.request_id == request.id && decision.ant == request.ant {
-                source.decisions.insert(request.id);
-                add(&mut fingerprint, "decision", seq);
-            }
-        } else {
-            add(&mut fingerprint, "decision", 0);
-        }
-    }
+    home_humans(&humans, source, &mut fingerprint).await?;
+    home_done(js, domain, source, &mut fingerprint).await?;
+    let mut expiry = home_decisions(js, head, now, source, &mut fingerprint).await?;
     let (basis, evidence, authority_expiry) = authority(js, domain, colony, human, now).await?;
     if let Some(at) = authority_expiry {
         expiry = Some(expiry.map_or(at, |prior: DateTime<Utc>| prior.min(at)));
@@ -2857,13 +2844,14 @@ async fn home_inputs_once(
         add(&mut fingerprint, &assisted_marks_key(human, &ant), rev);
         if let Lookup::Value(value) = value {
             let marks: ThreadMarks = serde_json::from_slice(&value).map_err(unavailable)?;
-            source.marks = source.marks.with_assisted(&marks);
+            source.marks = std::mem::take(&mut source.marks).with_assisted(&marks);
         }
         let (value, rev) = threads.lookup_last(&assisted_reminders_key(human, &ant)).await.map_err(unavailable)?;
         add(&mut fingerprint, &assisted_reminders_key(human, &ant), rev);
         if let Lookup::Value(value) = value {
             let reminders: Reminders = serde_json::from_slice(&value).map_err(unavailable)?;
-            source.reminders.snoozed = source.reminders.snoozed.with_assisted(&reminders.snoozed, now);
+            source.reminders.snoozed =
+                std::mem::take(&mut source.reminders.snoozed).with_assisted(&reminders.snoozed, now);
         }
     }
     timed_inputs(&source.reminders, now, &mut fingerprint);
@@ -2877,7 +2865,7 @@ async fn home_inputs_once(
     {
         expiry = Some(expiry.map_or(at, |prior: DateTime<Utc>| prior.min(at)));
     }
-    let items = home::waiting(&source, now);
+    let items = home::waiting(source, now);
     let count = if matches!(basis, api::AssistantBasis::Unavailable) { None } else { Some(items.len() as u64) };
     let items: Vec<_> = items.into_iter().map(home_item).collect();
     for byte in serde_json::to_vec(&(&basis, count, &items)).map_err(unavailable)? {
@@ -2901,8 +2889,69 @@ async fn home_inputs_once(
     ))
 }
 
+async fn home_decisions(
+    js: &jetstream::Context,
+    head: u64,
+    now: DateTime<Utc>,
+    source: &mut HomeSource,
+    fingerprint: &mut u64,
+) -> ApiResult<Option<DateTime<Utc>>> {
+    let mut expiry = None;
+    if !source.decisions_read {
+        let subjects = source
+            .requests
+            .values()
+            .filter(|request| !request.is_expired(now) && request.cancelled_at.is_none())
+            .map(ApprovalRequest::decision_subject)
+            .collect();
+        for message in reading::lasts_until(js, subjects, head).await.map_err(unavailable)? {
+            let decision: ApprovalDecision = serde_json::from_slice(&message.payload).map_err(unavailable)?;
+            if source
+                .requests
+                .get(&decision.request_id)
+                .is_some_and(|request| request.ant == decision.ant && request.decision_subject() == message.subject)
+            {
+                source.decisions.insert(decision.request_id, message.seq);
+            }
+        }
+        source.decisions_read = true;
+    }
+    for request in source.requests.values() {
+        add(fingerprint, &request.id.to_string(), u64::from(request.is_expired(now)));
+        add(fingerprint, "expires", u64::try_from(request.expires_at.timestamp()).unwrap_or_default());
+        if request.expires_at > now {
+            expiry = Some(expiry.map_or(request.expires_at, |at: DateTime<Utc>| at.min(request.expires_at)));
+        }
+        if let Some(cancelled) = request.cancelled_at {
+            add(fingerprint, "cancelled", u64::try_from(cancelled.timestamp()).unwrap_or_default());
+        }
+        if request.is_expired(now) || request.cancelled_at.is_some() {
+            continue;
+        }
+        add(fingerprint, "decision", source.decisions.get(&request.id).copied().unwrap_or_default());
+    }
+    Ok(expiry)
+}
+
 impl HomeSource {
-    fn new(human: &UserId, marker: Lookup, reminders: Lookup, marks: Lookup) -> ApiResult<Self> {
+    pub(super) fn new(human: &UserId) -> Self {
+        Self {
+            human: human.clone(),
+            facts: Facts::default(),
+            threads: Vec::new(),
+            humans: HashSet::new(),
+            history: 0,
+            marker: ReadMarker::default(),
+            reminders: Reminders::default(),
+            marks: ThreadMarks::default(),
+            done: HashMap::new(),
+            requests: BTreeMap::new(),
+            decisions: HashMap::new(),
+            decisions_read: false,
+        }
+    }
+
+    fn reset(&mut self, marker: Lookup, reminders: Lookup, marks: Lookup) -> ApiResult<()> {
         let marker = if let Lookup::Value(bytes) = marker {
             serde_json::from_slice(&bytes).map_err(unavailable)?
         } else {
@@ -2918,18 +2967,10 @@ impl HomeSource {
         } else {
             ThreadMarks::default()
         };
-        Ok(Self {
-            human: human.clone(),
-            facts: Facts::default(),
-            threads: Vec::new(),
-            humans: HashSet::new(),
-            marker,
-            reminders,
-            marks,
-            done: HashMap::new(),
-            requests: Vec::new(),
-            decisions: HashSet::new(),
-        })
+        self.marker = marker;
+        self.reminders = reminders;
+        self.marks = marks;
+        Ok(())
     }
 }
 

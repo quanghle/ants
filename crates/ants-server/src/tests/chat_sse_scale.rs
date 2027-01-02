@@ -1,4 +1,4 @@
-//! Opt-in 200k-message and task-log SSE timing for the main and fix branches.
+//! Opt-in 200k-message and task-log SSE timing.
 
 use super::*;
 use std::time::{Duration, Instant};

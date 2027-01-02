@@ -485,5 +485,7 @@ every data change seen when the read began. Expiry wakes it at the next deadline
 cached evidence is unreadable at that deadline even before recomputation. Unavailable authority is retried without a
 write. An ended input closes the stream for reconnect; no work continues after the last watcher detaches. SSE
 connections send headers and the other scopes' snapshots without waiting for Home; its initial snapshot arrives when
-current evidence is ready, and other scopes continue delivering live changes meanwhile. Home's two reads use the same
-ANTS stream cut; a history commit after that cut schedules a refresh without changing the captured inputs.
+current evidence is ready, and other scopes continue delivering live changes meanwhile. Home reads ANTS once at a
+fixed cut; it repeats only KV and authority reads until two agree. A history commit after that cut schedules a refresh
+without changing the captured inputs. Active approvals look up decisions in batches as of that same cut; done states
+and humans are read in batches, not once per thread or human.

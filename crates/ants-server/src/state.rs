@@ -452,6 +452,10 @@ pub struct Colony {
     home_scans: Mutex<HashMap<UserId, Arc<std::sync::atomic::AtomicUsize>>>,
     #[cfg(test)]
     home_lookup_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    home_history_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    home_pass_hook: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl Colony {
@@ -524,6 +528,10 @@ impl Colony {
             home_scans: Mutex::new(HashMap::new()),
             #[cfg(test)]
             home_lookup_failures: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            home_history_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            home_pass_hook: std::sync::Mutex::new(None),
         };
         Ok(colony)
     }
@@ -651,6 +659,32 @@ impl Colony {
                 count.checked_sub(1)
             })
             .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_history_read(&self) {
+        self.home_history_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_history_reads(&self) -> usize {
+        self.home_history_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_pass_hook(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let hook = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *self.home_pass_hook.lock().unwrap() = Some(hook.clone());
+        hook
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn home_after_pass(&self) {
+        let hook = self.home_pass_hook.lock().unwrap().take();
+        if let Some((ready, resume)) = hook {
+            ready.notify_one();
+            resume.notified().await;
+        }
     }
 
     pub(crate) fn home_watcher(&self, human: &UserId) -> Option<Arc<crate::messaging::HomeWatch>> {

@@ -10,9 +10,11 @@
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
+use ants_client::lasts::{LastGot, Lasts};
 use ants_client::requests::{Position, Stored};
 use ants_proto::{Envelope, Role, STREAM, UserId, Uuid, sent_reader, spare_readers, subject};
 use anyhow::{Context as _, Result};
+use async_nats::StatusCode;
 use async_nats::jetstream::stream::{ConsumerCreateStrictError, ConsumerCreateStrictErrorKind};
 use async_nats::jetstream::{self, consumer};
 use futures::StreamExt as _;
@@ -100,6 +102,63 @@ pub async fn read_back_until(
         false,
     )
     .await
+}
+
+/// The last writer's message on each of `subjects`, as of one ANTS `head`, in batches rather than one get per
+/// subject. A relayed last message is skipped, as in [`read_back_until`], in favor of the last writer's message before it.
+pub async fn lasts_until(js: &jetstream::Context, subjects: Vec<String>, head: u64) -> Result<Vec<Stored>> {
+    if subjects.is_empty() || head == 0 {
+        return Ok(Vec::new());
+    }
+    let client = js.client();
+    let inbox = client.new_inbox();
+    #[expect(clippy::disallowed_methods, reason = "direct gets' answers, which the stream sends")]
+    let mut replies = client.subscribe(inbox.clone()).await.context("reading ANTS last messages")?;
+    let wait = client.timeout().unwrap_or(ants_client::requests::REQUEST_WAIT);
+    let mut read = Lasts::new("");
+    read.listed(subjects, head);
+    let (mut stored, mut relayed) = (Vec::new(), Vec::new());
+    while let Some(request) = read.request() {
+        let payload = serde_json::to_vec(&request)?;
+        let request = async_nats::Request::new().inbox(inbox.clone()).payload(payload.into());
+        js.send_request(format!("DIRECT.GET.{STREAM}"), request).await.context("reading ANTS last messages")?;
+        loop {
+            let Ok(Some(message)) = tokio::time::timeout(wait, replies.next()).await else {
+                anyhow::bail!("no answer reading ANTS last messages");
+            };
+            let status = message.status;
+            match read.take(relayed::message(message)) {
+                Ok(LastGot::Stored(message)) => stored.push(message),
+                Ok(LastGot::Relayed { subject, .. }) => relayed.push(subject),
+                Ok(LastGot::Ended) => break,
+                Ok(LastGot::TooMany) => anyhow::bail!("too many ANTS subjects for a listed direct get"),
+                Err(_) if status == Some(StatusCode::NO_RESPONDERS) => {
+                    if !crate::bus::in_reach(js).await {
+                        return Err(crate::bus::OutOfReach).context("reading ANTS last messages");
+                    }
+                    anyhow::bail!("no ANTS stream answering last messages");
+                }
+                Err(error) => return Err(error).context("reading ANTS last messages"),
+            }
+        }
+    }
+    for subject in relayed {
+        let mut last = None;
+        read_back_until(js, &subject, consumer::DeliverPolicy::All, head, |seq, at, subject, payload| {
+            last = Some(Stored {
+                seq,
+                stored_at: at.into(),
+                subject: subject.to_owned(),
+                headers: Vec::new(),
+                payload: payload.to_vec(),
+            });
+            ControlFlow::Continue(())
+        })
+        .await?;
+        stored.extend(last);
+    }
+    stored.sort_unstable_by_key(|message| message.seq);
+    Ok(stored)
 }
 
 /// [`read_back`], handing `take` each whole message, headers included, as it was published (with no reply subject).

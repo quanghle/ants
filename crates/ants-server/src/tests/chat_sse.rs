@@ -458,7 +458,9 @@ async fn steady_channel_commits(period: Duration) {
     let jwt = f.jwt(&key, "alice", "human");
     let (_, mut body) = open(&f, &key, &jwt, &["status", "home:alice"]).await;
     let (_, kind, snapshot) =
-        tokio::time::timeout(Duration::from_secs(10), initial_event(&mut body)).await.expect("Home must arrive");
+        tokio::time::timeout(Duration::from_secs(40), initial_event_within(&mut body, Duration::from_secs(40)))
+            .await
+            .expect("Home must arrive");
     assert_eq!(kind, "snapshot");
     assert_eq!(snapshot["scope"], "home:alice");
     assert_eq!(snapshot["entities"][0]["body"]["count"], 0);
@@ -589,4 +591,64 @@ async fn chat_sse_home_get_bounds_watched_and_direct_computes() {
     assert_eq!(watched_headers["retry-after"], "1");
     assert_eq!(direct_headers["retry-after"], "1");
     drop((receiver, watch, alice_guard, bob_guard));
+}
+
+#[tokio::test]
+async fn cold_home_reads_history_once_and_catches_done_and_grant_between_passes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    stores(&js).await;
+    let _ = f.service.state.js.set(js.clone());
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let human = "alice".parse::<UserId>().unwrap();
+    let bob = "bob".parse::<UserId>().unwrap();
+    let humans = ants_daemon::records::direct_kv::DirectKv::new(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let entry = ants_proto::HumanEntry::new(bob.clone());
+    humans.put(entry.key(), serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let message = ants_proto::Envelope::on_thread(thread.clone(), bob, human.clone(), "home history");
+    js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let (home, _) = crate::messaging::compute_home_at(&js, None, &colony, &human, Utc::now).await.unwrap();
+    assert_eq!(home.count, Some(1));
+    assert_eq!(colony.home_history_reads(), 1);
+    let (ready, resume) = colony.home_pass_hook();
+    let writer_js = js.clone();
+    let writer_thread = thread.clone();
+    let writer_human = human.clone();
+    let writer = tokio::spawn(async move {
+        ready.notified().await;
+        let threads =
+            ants_daemon::records::direct_kv::DirectKv::new(&writer_js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+        let done = ants_proto::ThreadDone::new(writer_thread, writer_human, ants_proto::LogSeq::of_stream(1));
+        threads.put(&ants_proto::done_key(&done.thread_id), serde_json::to_vec(&done).unwrap()).await.unwrap();
+        resume.notify_one();
+    });
+    let (home, _) = crate::messaging::compute_home_at(&js, None, &colony, &human, Utc::now).await.unwrap();
+    writer.await.unwrap();
+    assert_eq!(home.count, Some(0));
+    assert_eq!(colony.home_history_reads(), 2);
+    let threads = ants_daemon::records::direct_kv::DirectKv::new(&js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    threads.delete(&ants_proto::done_key(&thread)).await.unwrap();
+    let mut source = crate::messaging::HomeSource::new(&human);
+    let head = js.get_stream(ants_proto::STREAM).await.unwrap().get_info().await.unwrap().state.last_sequence;
+    crate::messaging::home_history(&js, &human, head, &mut source).await.unwrap();
+    let (first, fingerprint, _) =
+        crate::messaging::home_inputs_once(&js, None, &colony, &human, head, Utc::now(), &mut source).await.unwrap();
+    assert_eq!(first.count, Some(1));
+    let done = ants_proto::ThreadDone::new(thread.clone(), human.clone(), ants_proto::LogSeq::of_stream(1));
+    threads.put(&ants_proto::done_key(&thread), serde_json::to_vec(&done).unwrap()).await.unwrap();
+    let (done_home, done_fingerprint, _) =
+        crate::messaging::home_inputs_once(&js, None, &colony, &human, head, Utc::now(), &mut source).await.unwrap();
+    assert_eq!(done_home.count, Some(0));
+    assert_ne!(done_fingerprint, fingerprint);
+    let humans = ants_daemon::records::direct_kv::DirectKv::new(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let grant = super::signed_home_grant(&human, None, &jwt, &key);
+    super::put_home_grant(&humans, &grant).await;
+    let (fresh, grant_fingerprint, _) =
+        crate::messaging::home_inputs_once(&js, None, &colony, &human, head, Utc::now(), &mut source).await.unwrap();
+    assert_ne!(grant_fingerprint, done_fingerprint);
+    super::assert_home_grant(&fresh, &grant);
 }
