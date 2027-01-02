@@ -748,6 +748,18 @@ impl DirectKv {
     /// the last its writer put before, from that key's earlier messages alone. Fails when the bucket does not exist or
     /// when the server refuses the get or key listing.
     pub async fn lasts(&self, filter: &str) -> Result<LastPuts> {
+        self.lasts_at(filter, None).await
+    }
+
+    /// [`DirectKv::lasts`] bounded to a stream sequence already read; later writes cannot change the snapshot.
+    pub async fn lasts_through(&self, filter: &str, head: u64) -> Result<LastPuts> {
+        if head == 0 {
+            return Ok(LastPuts::default());
+        }
+        self.lasts_at(filter, Some(head)).await
+    }
+
+    async fn lasts_at(&self, filter: &str, head: Option<u64>) -> Result<LastPuts> {
         let (bucket, stream, prefix) = (&self.bucket, subject::kv_stream(&self.bucket), self.subject(""));
         let client = self.js.client();
         let inbox = client.new_inbox();
@@ -756,6 +768,9 @@ impl DirectKv {
             client.subscribe(inbox.clone()).await.with_context(|| format!("reading {filter} of {bucket}"))?;
         let wait = client.timeout().unwrap_or(REQUEST_WAIT);
         let mut read = Lasts::new(self.subject(filter));
+        if let Some(head) = head {
+            read = read.through(head);
+        }
         let (mut messages, mut relayed) = (Vec::new(), Vec::new());
         let mut asked_again = false;
         while let Some(request) = read.request() {
@@ -806,7 +821,7 @@ impl DirectKv {
         let upto = read.upto().unwrap_or_default();
         for key in relayed {
             let mut last = None;
-            self.each_stored(&key, |got| {
+            self.each_stored_through(&key, Position::all(), Some(upto), &mut |got| {
                 if let Got::Stored(stored) = got
                     && stored.seq <= upto
                 {

@@ -2,7 +2,7 @@
 
 pub(crate) mod presence;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -22,7 +22,11 @@ use async_nats::jetstream::{
     consumer::{AckPolicy, DeliverPolicy, pull},
 };
 use chrono::Utc;
-use futures::{StreamExt as _, stream::BoxStream};
+use futures::{
+    StreamExt as _,
+    future::BoxFuture,
+    stream::{BoxStream, FuturesUnordered},
+};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
@@ -101,6 +105,17 @@ impl Source {
         }
     }
 
+    fn scope_filter(self, scope: &Scope) -> Option<String> {
+        if self == Self::Messages {
+            match scope.as_str().split_once(':') {
+                Some(("inbox", id)) => return id.parse().ok().map(|id| ants_proto::subject::inbox_of(&id)),
+                Some(("channel", id)) => return id.parse().ok().map(|id| ants_proto::subject::chan_room(&id)),
+                _ => {}
+            }
+        }
+        self.filter()
+    }
+
     fn position(self, incarnation: String, pos: u64) -> ants_proto::api::Position {
         ants_proto::api::Position { pos, source: CursorSource { kind: "js".into(), incarnation } }
     }
@@ -167,12 +182,32 @@ struct Rows {
 
 impl Rows {
     async fn open(js: Option<&jetstream::Context>, source: Source, after: u64, head: u64) -> Result<Self> {
+        Self::filtered(js, source, source.filter(), after, head).await
+    }
+
+    async fn scoped(
+        js: Option<&jetstream::Context>,
+        source: Source,
+        scope: &Scope,
+        after: u64,
+        head: u64,
+    ) -> Result<Self> {
+        Self::filtered(js, source, source.scope_filter(scope), after, head).await
+    }
+
+    async fn filtered(
+        js: Option<&jetstream::Context>,
+        source: Source,
+        filter: Option<String>,
+        after: u64,
+        head: u64,
+    ) -> Result<Self> {
         if after >= head {
             return Ok(Self { gets: None, head });
         }
         let Some(js) = js else { return Ok(Self { gets: None, head }) };
         let Some(name) = source.stream() else { return Ok(Self { gets: None, head }) };
-        let filter = source.filter().context("source has no filter")?;
+        let filter = filter.context("source has no filter")?;
         Ok(Self { gets: Some(Gets::open(js, name, filter, Position::from_seq(after + 1)).await?), head })
     }
 
@@ -812,7 +847,7 @@ fn frame(
             cursor.scopes.insert(scope.to_string(), pos);
         }
     }
-    if let Event::ResyncRequired(ResyncRequired { scope, reason: ResyncReason::ScopeRevoked }) = event {
+    if let Event::ResyncRequired(ResyncRequired { scope, .. }) = event {
         cursor.scopes.remove(scope.as_str());
     }
     if event.carries_id() {
@@ -852,6 +887,7 @@ pub struct Live {
     _home: Option<Arc<crate::messaging::HomeWatch>>,
 }
 
+#[derive(Debug)]
 pub(crate) enum Notice {
     Commit,
     Frame(String),
@@ -919,15 +955,32 @@ async fn live(js: Option<&jetstream::Context>, source: Source, head: u64) -> Res
 fn live_home(
     home: Arc<crate::messaging::HomeWatch>,
     receiver: tokio::sync::watch::Receiver<crate::messaging::HomeValue>,
+    js: jetstream::Context,
 ) -> Live {
-    let notices = futures::stream::unfold(receiver, |mut receiver| async move {
+    Live {
+        source: Source::Home,
+        js: Some(js),
+        name: String::new(),
+        head: 0,
+        notices: home_notices(receiver),
+        _home: Some(home),
+    }
+}
+
+fn home_notices(receiver: tokio::sync::watch::Receiver<crate::messaging::HomeValue>) -> BoxStream<'static, Notice> {
+    let prior = receiver.borrow().current().cloned();
+    futures::stream::unfold((receiver, prior), |(mut receiver, mut prior)| async move {
         loop {
             match receiver.changed().await {
                 Ok(()) => {
                     let value = receiver.borrow_and_update().current().cloned();
+                    if prior == value {
+                        continue;
+                    }
+                    prior = value.clone();
                     match value {
-                        Some(Ok(entity)) => return Some((Notice::Home(entity), receiver)),
-                        Some(Err(error)) => return Some((Notice::Failed(error), receiver)),
+                        Some(Ok(entity)) => return Some((Notice::Home(entity), (receiver, prior))),
+                        Some(Err(error)) => return Some((Notice::Failed(error), (receiver, prior))),
                         None => {}
                     }
                 }
@@ -935,8 +988,7 @@ fn live_home(
             }
         }
     })
-    .boxed();
-    Live { source: Source::Home, js: None, name: String::new(), head: 0, notices, _home: Some(home) }
+    .boxed()
 }
 
 async fn open_home(
@@ -952,13 +1004,12 @@ async fn open_home(
         .and_then(|human| human.parse::<UserId>().ok())
         .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
     let home = colony.home_watch(js, domain, &human);
-    let mut receiver = home.subscribe();
-    let entity = crate::messaging::HomeWatch::read(&mut receiver).await?;
+    let receiver = home.subscribe();
     if epoch {
         initial.event(resync(scope, ResyncReason::Epoch), None);
     }
-    initial.snapshot(Source::Home, scope, &Head::local(), vec![entity]);
-    Ok(live_home(home, receiver))
+    initial.frames.push_back(InitialFrame::Home { scope: scope.clone(), receiver: home.subscribe() });
+    Ok(live_home(home, receiver, js.clone()))
 }
 
 pub struct Initial {
@@ -971,6 +1022,7 @@ pub struct Initial {
     metrics: Arc<Metrics>,
     task_milestones: BTreeMap<Scope, BTreeMap<String, Option<Value>>>,
     domain: Option<ants_proto::JsDomain>,
+    reads: Arc<tokio::sync::Semaphore>,
 }
 
 enum InitialFrame {
@@ -978,22 +1030,23 @@ enum InitialFrame {
     Event(Event, Option<ants_proto::api::Position>),
     Advance(String, ants_proto::api::Position),
     Snapshot { source: Source, scope: Scope, info: Head, entities: Vec<Entity> },
+    Read { source: Source, scope: Scope, info: Head, task: Read },
+    Home { scope: Scope, receiver: tokio::sync::watch::Receiver<crate::messaging::HomeValue> },
     Replay { source: Source, scope: Scope, info: Head, pos: u64 },
     Milestones { source: Source, scope: Scope, info: Head, pos: u64 },
+}
+
+struct Read(tokio::task::JoinHandle<Result<(u64, Vec<Entity>)>>);
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Initial {
     fn event(&mut self, event: Event, position: Option<ants_proto::api::Position>) {
         self.frames.push_back(InitialFrame::Event(event, position));
-    }
-
-    fn snapshot(&mut self, source: Source, scope: &Scope, info: &Head, entities: Vec<Entity>) {
-        let info = if source == Source::Home {
-            Head { pos: entities.first().map_or(0, |entity| entity.rev), ..info.clone() }
-        } else {
-            info.clone()
-        };
-        self.frames.push_back(InitialFrame::Snapshot { source, scope: scope.clone(), info, entities });
     }
 }
 
@@ -1036,7 +1089,7 @@ pub(crate) fn validate_cursor(
 pub async fn open(
     colony: &Arc<Colony>,
     js: Option<&jetstream::Context>,
-    keeper: Option<&ants_daemon::tasks::keeper::Keeper>,
+    keeper: Option<&Arc<ants_daemon::tasks::keeper::Keeper>>,
     principal: &Principal,
     token: Option<&str>,
     state: &crate::state::State,
@@ -1075,16 +1128,25 @@ pub async fn open(
         metrics,
         task_milestones: BTreeMap::new(),
         domain: state.bus.as_ref().and_then(|bus| bus.js_domain.clone()),
+        reads: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     if epoch_changed {
         initial.cursor.epoch = colony.stream_epoch();
         initial.cursor.scopes.clear();
     }
     initial.frames.push_back(InitialFrame::Raw("retry: 1000\n\n".into()));
+    if epoch_changed {
+        for scope in scopes.iter().filter(|scope| !scope.ephemeral()) {
+            initial.event(resync(scope, ResyncReason::Epoch), None);
+        }
+    }
     let mut live_sources = HashMap::new();
     let mut home_sources = Vec::new();
+    let mut home_frames = Vec::new();
     let mut current: HashMap<Source, Head> = HashMap::new();
-    for scope in &scopes {
+    let mut ordered = scopes.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|scope| scope.as_str().starts_with("thread:"));
+    for scope in ordered {
         if !allowed(principal, scope) {
             return Err(failure(ErrorCode::Forbidden));
         }
@@ -1098,9 +1160,11 @@ pub async fn open(
         if source == Source::Home {
             if let Some(js) = js {
                 let domain = state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
-                home_sources.push(open_home(colony, js, domain, scope, &mut initial, epoch_changed).await?);
+                let before = initial.frames.len();
+                home_sources.push(open_home(colony, js, domain, scope, &mut initial, false).await?);
+                home_frames.extend(initial.frames.drain(before..));
             } else {
-                initial.snapshot(source, scope, &Head::local(), Vec::new());
+                return Err(failure(ErrorCode::Unavailable));
             }
             continue;
         }
@@ -1114,6 +1178,8 @@ pub async fn open(
             live_sources.insert(source, info.pos);
         }
     }
+    group_message_reads(&mut initial, js, principal);
+    initial.frames.extend(home_frames);
     initial.cursor.epoch = colony.stream_epoch();
     let mut live_sources_open = home_sources;
     for (source, pos) in live_sources {
@@ -1124,11 +1190,93 @@ pub async fn open(
     Ok((initial, live_sources_open))
 }
 
+fn group_message_reads(initial: &mut Initial, js: Option<&jetstream::Context>, principal: &Principal) {
+    let Some(js) = js else { return };
+    if initial
+        .frames
+        .iter()
+        .filter(|frame| {
+            matches!(frame, InitialFrame::Read { source: Source::Messages, scope, .. } if grouped_message_scope(scope))
+        })
+        .count()
+        < 2
+    {
+        return;
+    }
+    let mut senders = BTreeMap::new();
+    let mut head = None;
+    let closed = Arc::new(tokio::sync::Notify::new());
+    for frame in &mut initial.frames {
+        let InitialFrame::Read { source: Source::Messages, scope, info, task } = frame else { continue };
+        if !grouped_message_scope(scope) {
+            continue;
+        }
+        task.0.abort();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let closed = closed.clone();
+        let mut guard = ReadGuard { closed, done: false };
+        task.0 = tokio::spawn(async move {
+            let value = receiver.await;
+            guard.finish();
+            value.map_err(|error| anyhow::anyhow!("{error}"))?
+        });
+        senders.insert(scope.clone(), sender);
+        head = Some(info.clone());
+    }
+    let Some(head) = head else { return };
+    let js = js.clone();
+    let principal = principal.clone();
+    let (metrics, reads) = (initial.metrics.clone(), initial.reads.clone());
+    tokio::spawn(async move {
+        let mut wait = 1;
+        loop {
+            let permit = reads.acquire().await.expect("SSE read semaphore is never closed");
+            let result = tokio::select! {
+                _ = closed.notified() => return,
+                result = message_snapshot_group(&js, &mut senders, &principal, &head) => result,
+            };
+            drop(permit);
+            match result {
+                Ok(()) => return,
+                Err(error) => {
+                    metrics.read_failed();
+                    tracing::warn!(%error, wait, "retrying grouped SSE snapshot");
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    wait = (wait * 2).min(30);
+                }
+            }
+        }
+    });
+}
+
+fn grouped_message_scope(scope: &Scope) -> bool {
+    !matches!(scope.as_str().split_once(':'), Some(("inbox" | "channel", _)))
+}
+
+struct ReadGuard {
+    closed: Arc<tokio::sync::Notify>,
+    done: bool,
+}
+
+impl ReadGuard {
+    fn finish(&mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.closed.notify_one();
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "opening one scope binds its principal, keeper and cursor state")]
 async fn open_scope(
-    colony: &Colony,
+    colony: &Arc<Colony>,
     js: Option<&jetstream::Context>,
-    keeper: Option<&ants_daemon::tasks::keeper::Keeper>,
+    keeper: Option<&Arc<ants_daemon::tasks::keeper::Keeper>>,
     principal: &Principal,
     scope: &Scope,
     cursor: &Cursor,
@@ -1154,47 +1302,91 @@ async fn open_scope(
     } else {
         None
     };
-    let reason = reason(js, source, &info, previous, resumed && cursor.epoch != colony.stream_epoch(), window)
-        .await
-        .map_err(unavailable)?;
+    let reason = reason(js, source, &info, previous, false, window).await.map_err(unavailable)?;
     if let Some(reason) = reason {
         initial.event(resync(scope, reason), None);
     }
     if source == Source::Home || previous.is_none() || reason.is_some() {
-        let (head, entities) = scope_snapshot(colony, js, keeper, principal, scope, &info, initial.domain.as_ref())
-            .await
-            .map_err(unavailable)?;
-        if matches!(scope.as_str().split(':').next(), Some("milestones" | "milestone")) {
-            initial.task_milestones.insert(
+        if js.is_some() {
+            let (colony, js, keeper, principal, scope_owned, info_owned, domain) = (
+                colony.clone(),
+                js.cloned(),
+                keeper.cloned(),
+                principal.clone(),
                 scope.clone(),
-                entities.iter().map(|entity| (entity.key.clone(), entity.body.clone())).collect(),
+                info.clone(),
+                initial.domain.clone(),
             );
+            let metrics = initial.metrics.clone();
+            let reads = initial.reads.clone();
+            let task = tokio::spawn(async move {
+                let mut wait = 1;
+                loop {
+                    let permit = reads.acquire().await.expect("SSE read semaphore is never closed");
+                    let result = scope_snapshot(
+                        &colony,
+                        js.as_ref(),
+                        keeper.as_deref(),
+                        &principal,
+                        &scope_owned,
+                        &info_owned,
+                        domain.as_ref(),
+                    )
+                    .await;
+                    drop(permit);
+                    match result {
+                        Ok(value) => return Ok(value),
+                        Err(error) => {
+                            metrics.read_failed();
+                            tracing::warn!(%scope_owned, %error, wait, "retrying initial SSE snapshot");
+                            tokio::time::sleep(Duration::from_secs(wait)).await;
+                            wait = (wait * 2).min(30);
+                        }
+                    }
+                }
+            });
+            initial.frames.push_back(InitialFrame::Read { source, scope: scope.clone(), info, task: Read(task) });
+        } else {
+            let (head, entities) =
+                scope_snapshot(colony, js, keeper.map(AsRef::as_ref), principal, scope, &info, initial.domain.as_ref())
+                    .await
+                    .map_err(unavailable)?;
+            milestone_cache(initial, scope, &entities);
+            initial.frames.push_back(InitialFrame::Snapshot {
+                source,
+                scope: scope.clone(),
+                info: Head { pos: head, ..info.clone() },
+                entities,
+            });
         }
-        initial.frames.push_back(InitialFrame::Snapshot {
-            source,
-            scope: scope.clone(),
-            info: Head { pos: head, ..info.clone() },
-            entities,
-        });
     } else if let Some(previous) = previous {
         if matches!(scope.as_str().split(':').next(), Some("milestones" | "milestone")) {
-            let (head, _) = crate::tasks::projection_at(keeper, principal, scope).await.map_err(unavailable)?;
-            if head > previous.pos {
+            if info.pos > previous.pos {
                 initial.frames.push_back(InitialFrame::Milestones {
                     source,
                     scope: scope.clone(),
-                    info: Head { pos: head, ..info.clone() },
+                    info: info.clone(),
                     pos: previous.pos,
                 });
+            } else {
+                initial.frames.push_back(InitialFrame::Advance(
+                    scope.to_string(),
+                    source.position(info.incarnation.clone(), info.pos),
+                ));
             }
-            initial
-                .frames
-                .push_back(InitialFrame::Advance(scope.to_string(), source.position(info.incarnation.clone(), head)));
         } else {
             resume(colony, source, scope, &info, previous.pos, initial).map_err(unavailable)?;
         }
     }
     Ok(())
+}
+
+fn milestone_cache(initial: &mut Initial, scope: &Scope, entities: &[Entity]) {
+    if matches!(scope.as_str().split(':').next(), Some("milestones" | "milestone")) {
+        initial
+            .task_milestones
+            .insert(scope.clone(), entities.iter().map(|entity| (entity.key.clone(), entity.body.clone())).collect());
+    }
 }
 
 async fn scope_snapshot(
@@ -1283,25 +1475,140 @@ pub(crate) async fn fresh(
         }
         return Ok(Vec::new());
     }
-    let mut latest = BTreeMap::new();
-    let mut messages = BTreeMap::new();
-    let mut rows = Rows::open(js, source, 0, info.pos).await?;
-    while let Some(row) = rows.next().await? {
-        if let Some(entity) = scoped_entity(js, scope, source, &row, principal, requests, Some(info.pos)).await? {
-            if source == Source::Messages {
-                messages.insert(row.seq, entity);
-                if messages.len() > 100 {
-                    messages.pop_first();
-                }
-            } else {
-                latest.insert(entity.key.clone(), (entity, operation(&row)));
+    if source == Source::Messages {
+        return message_snapshot(js, scope, principal, requests, info).await;
+    }
+    if let Source::Kv(bucket) = source {
+        let Some(js) = js else { return Ok(Vec::new()) };
+        let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, domain, bucket).await?;
+        let latest = kv.lasts_through(">", info.pos).await?;
+        let mut entities = Vec::new();
+        for entry in latest.messages {
+            let row = Stored {
+                seq: entry.seq,
+                stored_at: Utc::now(),
+                subject: ants_proto::subject::kv(bucket, &entry.key),
+                headers: if entry.value.is_none() { vec![("KV-Operation".into(), "DEL".into())] } else { Vec::new() },
+                payload: entry.value.unwrap_or_default(),
+            };
+            if operation(&row) == ChangeOp::Put
+                && let Some(entity) =
+                    scoped_entity(Some(js), scope, source, &row, principal, requests, Some(info.pos)).await?
+            {
+                entities.push(entity);
             }
         }
+        entities.sort_by(|a, b| a.key.cmp(&b.key));
+        return Ok(entities);
     }
-    if source == Source::Messages {
-        return Ok(messages.into_values().collect());
+    let mut latest = BTreeMap::new();
+    let mut rows = Rows::scoped(js, source, scope, 0, info.pos).await?;
+    while let Some(row) = rows.next().await? {
+        if let Some(entity) = scoped_entity(js, scope, source, &row, principal, requests, Some(info.pos)).await? {
+            latest.insert(entity.key.clone(), (entity, operation(&row)));
+        }
     }
     Ok(latest.into_values().filter_map(|(entity, op)| (op == ChangeOp::Put).then_some(entity)).collect())
+}
+
+async fn message_snapshot(
+    js: Option<&jetstream::Context>,
+    scope: &Scope,
+    principal: &Principal,
+    requests: &mut ApprovalRequests,
+    info: &Head,
+) -> Result<Vec<Entity>> {
+    let mut messages = BTreeMap::new();
+    let mut end = info.pos;
+    let mut window = 256;
+    let floor = message_floor(js).await?;
+    while end >= floor {
+        let start = end.saturating_sub(window - 1).max(floor);
+        let mut rows = Rows::scoped(js, Source::Messages, scope, start - 1, end).await?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next().await? {
+            batch.push(row);
+        }
+        for row in batch.into_iter().rev() {
+            if let Some(entity) =
+                scoped_entity(js, scope, Source::Messages, &row, principal, requests, Some(info.pos)).await?
+            {
+                messages.insert(row.seq, entity);
+                if messages.len() == 100 {
+                    return Ok(messages.into_values().collect());
+                }
+            }
+        }
+        if start == floor {
+            break;
+        }
+        end = start - 1;
+        window = window.saturating_mul(2).min(4096);
+    }
+    Ok(messages.into_values().collect())
+}
+
+async fn message_floor(js: Option<&jetstream::Context>) -> Result<u64> {
+    let Some(js) = js else { return Ok(1) };
+    let stream = js.get_stream(ants_proto::STREAM).await?;
+    Ok(stream.get_info().await?.state.first_sequence.max(1))
+}
+
+type SnapshotSender = tokio::sync::oneshot::Sender<Result<(u64, Vec<Entity>)>>;
+type SnapshotRead = (Source, Scope, Head, Result<Result<(u64, Vec<Entity>)>, tokio::task::JoinError>);
+type ReplayRead = (Source, Scope, Head, Result<Vec<(Event, ants_proto::api::Position)>>);
+
+async fn message_snapshot_group(
+    js: &jetstream::Context,
+    senders: &mut BTreeMap<Scope, SnapshotSender>,
+    principal: &Principal,
+    info: &Head,
+) -> Result<()> {
+    let mut messages = senders.keys().map(|scope| (scope.clone(), BTreeMap::new())).collect::<BTreeMap<_, _>>();
+    let mut requests = ApprovalRequests::default();
+    let mut end = info.pos;
+    let mut window = 256;
+    let floor = message_floor(Some(js)).await?;
+    while end >= floor {
+        let start = end.saturating_sub(window - 1).max(floor);
+        let mut rows = Rows::open(Some(js), Source::Messages, start - 1, end).await?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next().await? {
+            batch.push(row);
+        }
+        for row in batch.into_iter().rev() {
+            for (scope, entities) in &mut messages {
+                if entities.len() == 100 {
+                    continue;
+                }
+                if let Some(entity) =
+                    scoped_entity(Some(js), scope, Source::Messages, &row, principal, &mut requests, Some(info.pos))
+                        .await?
+                {
+                    entities.insert(row.seq, entity);
+                    if entities.len() == 100
+                        && let Some(sender) = senders.remove(scope)
+                    {
+                        let _ = sender.send(Ok((info.pos, entities.values().cloned().collect())));
+                    }
+                }
+            }
+            if senders.is_empty() {
+                return Ok(());
+            }
+        }
+        if start == floor {
+            break;
+        }
+        end = start - 1;
+        window = window.saturating_mul(2).min(4096);
+    }
+    for (scope, entities) in messages {
+        if let Some(sender) = senders.remove(&scope) {
+            let _ = sender.send(Ok((info.pos, entities.into_values().collect())));
+        }
+    }
+    Ok(())
 }
 
 fn replay(colony: &Colony, source: Source, scope: &Scope, info: &Head, pos: u64, initial: &mut Initial) -> Result<()> {
@@ -1324,13 +1631,160 @@ fn replay(colony: &Colony, source: Source, scope: &Scope, info: &Head, pos: u64,
 fn resume(colony: &Colony, source: Source, scope: &Scope, info: &Head, pos: u64, initial: &mut Initial) -> Result<()> {
     if source == Source::Revocations {
         replay(colony, source, scope, info, pos, initial)?;
+        initial
+            .frames
+            .push_back(InitialFrame::Advance(scope.to_string(), source.position(info.incarnation.clone(), info.pos)));
     } else {
         initial.frames.push_back(InitialFrame::Replay { source, scope: scope.clone(), info: info.clone(), pos });
     }
-    initial
-        .frames
-        .push_back(InitialFrame::Advance(scope.to_string(), source.position(info.incarnation.clone(), info.pos)));
     Ok(())
+}
+
+async fn replay_events(
+    colony: Arc<Colony>,
+    principal: Principal,
+    js: Option<jetstream::Context>,
+    source: Source,
+    scope: Scope,
+    info: Head,
+    pos: u64,
+) -> Result<Vec<(Event, ants_proto::api::Position)>> {
+    let mut rows = Rows::scoped(js.as_ref(), source, &scope, pos, info.pos).await?;
+    let mut requests = ApprovalRequests::default();
+    let mut events = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if colony.check(&principal).is_err() {
+            break;
+        }
+        let Some(entity) =
+            scoped_entity(js.as_ref(), &scope, source, &row, &principal, &mut requests, Some(info.pos)).await?
+        else {
+            continue;
+        };
+        let op = operation(&row);
+        let event = Event::Change(Change {
+            scope: scope.clone(),
+            kind: entity.kind,
+            key: entity.key,
+            rev: entity.rev,
+            op,
+            body: (op == ChangeOp::Put).then_some(entity.body).flatten(),
+        });
+        events.push((event, source.position(info.incarnation.clone(), row.seq)));
+        tokio::task::yield_now().await;
+    }
+    Ok(events)
+}
+
+async fn milestone_events(
+    js: Option<jetstream::Context>,
+    keeper: Option<Arc<ants_daemon::tasks::keeper::Keeper>>,
+    principal: Principal,
+    source: Source,
+    scope: Scope,
+    info: Head,
+    previous: u64,
+) -> Result<Vec<(Event, ants_proto::api::Position)>> {
+    let mut rows = Rows::open(js.as_ref(), source, previous, info.pos).await?;
+    let mut replay = crate::tasks::milestone_replay(keeper.as_deref(), &principal, &scope, previous).await?;
+    let mut old = crate::tasks::milestone_snapshot(previous, &replay)?
+        .into_iter()
+        .map(|entity| (entity.key, entity.body))
+        .collect::<BTreeMap<_, _>>();
+    let mut last = previous;
+    let mut output = Vec::new();
+    while let Some(row) = rows.next().await? {
+        replay.take(&row);
+        let key = ants_proto::subject::kv_key(ants_proto::TASKS_BUCKET, &row.subject);
+        let milestone = key
+            .and_then(|key| key.strip_prefix(ants_proto::MILESTONE_KEYS))
+            .and_then(|id| id.parse::<ants_proto::MilestoneId>().ok());
+        if key.is_none()
+            || (milestone.is_none()
+                && key != Some(ants_proto::FOCUS_KEY)
+                && !ants_proto::TaskId::from_key(key.unwrap_or_default()).is_ok())
+        {
+            last = row.seq;
+            continue;
+        }
+        let entities = crate::tasks::milestone_snapshot(row.seq, &replay)?;
+        let seen = entities.iter().map(|entity| (entity.key.clone(), entity.body.clone())).collect::<BTreeMap<_, _>>();
+        let mut events = Vec::new();
+        if milestone
+            .as_ref()
+            .is_some_and(|id| scope.as_str().strip_prefix("milestone:").is_none_or(|only| only == id.as_str()))
+        {
+            for entity in entities {
+                events.push(Event::Change(Change {
+                    scope: scope.clone(),
+                    kind: entity.kind,
+                    key: entity.key,
+                    rev: row.seq,
+                    op: ChangeOp::Put,
+                    body: entity.body,
+                }));
+            }
+        } else if milestone.is_none() {
+            for entity in entities {
+                if old.get(&entity.key) != Some(&entity.body) {
+                    events.push(Event::Change(Change {
+                        scope: scope.clone(),
+                        kind: entity.kind,
+                        key: entity.key,
+                        rev: row.seq,
+                        op: ChangeOp::Put,
+                        body: entity.body,
+                    }));
+                }
+            }
+        }
+        for key in old.keys().filter(|key| !seen.contains_key(*key)) {
+            events.push(Event::Change(Change {
+                scope: scope.clone(),
+                kind: EntityKind::Milestone,
+                key: key.clone(),
+                rev: row.seq,
+                op: ChangeOp::Delete,
+                body: None,
+            }));
+        }
+        let count = events.len();
+        for (index, event) in events.into_iter().enumerate() {
+            let pos = if index + 1 == count { row.seq } else { last };
+            output.push((event, source.position(info.incarnation.clone(), pos)));
+        }
+        old = seen;
+        last = row.seq;
+        tokio::task::yield_now().await;
+    }
+    Ok(output)
+}
+
+async fn retry_replay<F, Fut>(
+    scope: &Scope,
+    metrics: &Metrics,
+    reads: &Arc<tokio::sync::Semaphore>,
+    mut read: F,
+) -> Result<Vec<(Event, ants_proto::api::Position)>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<(Event, ants_proto::api::Position)>>>,
+{
+    let mut wait = 1;
+    loop {
+        let permit = reads.acquire().await.expect("SSE read semaphore is never closed");
+        let result = read().await;
+        drop(permit);
+        match result {
+            Ok(events) => return Ok(events),
+            Err(error) => {
+                metrics.read_failed();
+                tracing::warn!(%scope, %error, wait, "retrying initial SSE replay");
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                wait = (wait * 2).min(30);
+            }
+        }
+    }
 }
 
 fn unavailable(error: impl std::fmt::Display) -> Box<ants_proto::api::Problem> {
@@ -1351,6 +1805,12 @@ pub struct Engine {
     closed: bool,
     keeper: Option<Arc<ants_daemon::tasks::keeper::Keeper>>,
     homes: HashMap<String, Entity>,
+    pending_homes: HashSet<String>,
+    home_initials: FuturesUnordered<BoxFuture<'static, (Scope, ApiResult<Entity>)>>,
+    home_notices: Option<BoxStream<'static, Notice>>,
+    reads: FuturesUnordered<BoxFuture<'static, SnapshotRead>>,
+    replays: FuturesUnordered<BoxFuture<'static, ReplayRead>>,
+    ready: HashSet<String>,
     approvals: ApprovalRequests,
     _presence: Vec<presence::Lease>,
 }
@@ -1382,6 +1842,12 @@ impl Engine {
             closed: false,
             keeper,
             homes: HashMap::new(),
+            pending_homes: HashSet::new(),
+            home_initials: FuturesUnordered::new(),
+            home_notices: None,
+            reads: FuturesUnordered::new(),
+            replays: FuturesUnordered::new(),
+            ready: HashSet::new(),
             approvals: ApprovalRequests::default(),
             _presence: presence,
         }
@@ -1394,6 +1860,10 @@ impl Engine {
             let source = live.source;
             cleanup.push((live.js.clone(), live.source, live.name.clone()));
             let stream = std::mem::replace(&mut live.notices, futures::stream::empty().boxed());
+            if source == Source::Home {
+                self.home_notices = Some(stream.chain(futures::stream::once(async { Notice::Ended })).boxed());
+                continue;
+            }
             notices.push(
                 stream
                     .map(move |notice| (source, notice))
@@ -1416,6 +1886,14 @@ impl Engine {
                 _ = self.output.closed() => break,
                 _ = tokio::time::sleep_until(self.initial.deadline) => break,
                 _ = ticks.tick() => { if !self.send(": keepalive\n\n".into()).await { break; } }
+                Some(read) = self.reads.next() => if !self.initial_read(read).await { break; },
+                Some(read) = self.replays.next() => if !self.initial_replay(read).await { break; },
+                Some((scope, entity)) = self.home_initials.next() => {
+                    if !self.initial_home(scope, entity).await { break; }
+                }
+                Some(notice) = async { match self.home_notices.as_mut() { Some(stream) => stream.next().await, None => std::future::pending().await } } => {
+                    if !self.home_notice(notice).await { break; }
+                }
                 notice = self.revoked.recv() => match notice {
                     Ok(Some(frame)) => { if !self.notice(frame).await { break; } }
                     Ok(None) | Err(broadcast::error::RecvError::Closed) => break,
@@ -1430,7 +1908,7 @@ impl Engine {
                             tracing::error!(%error, "delivering Home SSE");
                             break;
                         },
-                        Notice::Commit => if let Err(error) = self.deliver(source).await {
+                        Notice::Commit => if let Err(error) = self.deliver(source, false).await {
                             tracing::error!(%error, "delivering SSE");
                             break;
                         },
@@ -1458,6 +1936,104 @@ impl Engine {
         self.initial.metrics.close();
     }
 
+    async fn initial_read(&mut self, (source, scope, info, result): SnapshotRead) -> bool {
+        let (head, entities) = match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                tracing::error!(%error, "reading initial SSE");
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "joining initial SSE");
+                return false;
+            }
+        };
+        milestone_cache(&mut self.initial, &scope, &entities);
+        if !self.snapshot(source, &scope, &Head { pos: head, ..info }, entities).await {
+            return false;
+        }
+        self.ready.insert(scope.to_string());
+        if source.stream().is_some()
+            && let Err(error) = self.deliver(source, true).await
+        {
+            tracing::error!(%error, "catching up initial SSE");
+            return false;
+        }
+        true
+    }
+
+    async fn initial_replay(&mut self, (source, scope, info, result): ReplayRead) -> bool {
+        let events = match result {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::error!(%error, "replaying initial SSE");
+                return false;
+            }
+        };
+        for (event, pos) in events {
+            match frame(&event, &mut self.initial.cursor, &self.initial.codec, Some(pos)) {
+                Ok(frame) => {
+                    if !self.send(frame).await {
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "framing replay SSE");
+                    return false;
+                }
+            }
+        }
+        self.initial.cursor.scopes.insert(scope.to_string(), source.position(info.incarnation.clone(), info.pos));
+        self.ready.insert(scope.to_string());
+        if let Err(error) = self.deliver(source, true).await {
+            tracing::error!(%error, "catching up replay SSE");
+            return false;
+        }
+        true
+    }
+
+    async fn initial_home(&mut self, scope: Scope, entity: ApiResult<Entity>) -> bool {
+        self.pending_homes.remove(scope.as_str());
+        match entity {
+            Ok(entity) => {
+                if !self.snapshot(Source::Home, &scope, &Head::local(), vec![entity]).await {
+                    return false;
+                }
+                self.ready.insert(scope.to_string());
+            }
+            Err(error) => {
+                tracing::error!(?error, "reading initial Home SSE");
+                self.initial.metrics.read_failed();
+                self.pending_homes.insert(scope.to_string());
+                self.retry_home(&scope);
+            }
+        }
+        true
+    }
+
+    async fn home_notice(&mut self, notice: Notice) -> bool {
+        match notice {
+            Notice::Home(entity) => {
+                if let Err(error) = self.home(entity).await {
+                    tracing::error!(%error, "delivering Home SSE");
+                    return false;
+                }
+            }
+            Notice::Ended | Notice::Failed(_) if !self.pending_homes.is_empty() => {
+                if let Some(scope) = self.pending_homes.iter().next().cloned().and_then(|scope| Scope::new(&scope).ok())
+                {
+                    self.retry_home(&scope);
+                }
+            }
+            Notice::Ended | Notice::Failed(_) => {
+                tracing::warn!(?notice, "SSE Home source ended");
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
     async fn initial_frames(&mut self) {
         for part in std::mem::take(&mut self.initial.frames) {
             if tokio::time::Instant::now() >= self.initial.deadline {
@@ -1467,50 +2043,68 @@ impl Engine {
             let frame = match part {
                 InitialFrame::Raw(frame) => frame,
                 InitialFrame::Snapshot { source, scope, info, entities } => {
-                    if source == Source::Home {
-                        for entity in &entities {
-                            self.homes.insert(scope.to_string(), entity.clone());
-                        }
+                    if !self.snapshot(source, &scope, &info, entities).await {
+                        return;
                     }
-                    for event in snapshot(&self.colony.key, &scope, entities, info.pos) {
-                        let pos = event.carries_id().then(|| source.position(info.incarnation.clone(), info.pos));
-                        match frame(&event, &mut self.initial.cursor, &self.initial.codec, pos) {
-                            Ok(frame) => {
-                                if !self.send(frame).await {
-                                    self.closed = true;
-                                    return;
-                                }
-                                tokio::task::yield_now().await;
-                            }
-                            Err(error) => {
-                                tracing::error!(%error, "framing initial SSE");
-                                self.closed = true;
-                                return;
-                            }
-                        }
-                    }
+                    continue;
+                }
+                InitialFrame::Read { source, scope, info, mut task } => {
+                    self.reads.push(Box::pin(async move {
+                        let result = (&mut task.0).await;
+                        (source, scope, info, result)
+                    }));
+                    continue;
+                }
+                InitialFrame::Home { scope, mut receiver } => {
+                    self.pending_homes.insert(scope.to_string());
+                    self.home_initials.push(Box::pin(async move {
+                        let entity = crate::messaging::HomeWatch::read(&mut receiver).await;
+                        (scope, entity)
+                    }));
                     continue;
                 }
                 InitialFrame::Replay { source, scope, info, pos } => {
-                    if let Err(error) = self.replay(source, &scope, &info, pos).await {
-                        tracing::error!(%error, "replaying initial SSE");
-                        self.closed = true;
-                        return;
-                    }
-                    if self.closed {
-                        return;
-                    }
+                    let js = self.live.iter().find(|live| live.source == source).and_then(|live| live.js.clone());
+                    let colony = self.colony.clone();
+                    let principal = self.principal.clone();
+                    let (metrics, reads) = (self.initial.metrics.clone(), self.initial.reads.clone());
+                    self.replays.push(Box::pin(async move {
+                        let result = retry_replay(&scope, &metrics, &reads, || {
+                            replay_events(
+                                colony.clone(),
+                                principal.clone(),
+                                js.clone(),
+                                source,
+                                scope.clone(),
+                                info.clone(),
+                                pos,
+                            )
+                        })
+                        .await;
+                        (source, scope, info, result)
+                    }));
                     continue;
                 }
                 InitialFrame::Milestones { source, scope, info, pos } => {
-                    if let Err(error) = self.task_milestones(&scope, source, &info, pos).await {
-                        tracing::error!(%error, "replaying milestone SSE");
-                        self.closed = true;
-                        return;
-                    }
-                    if self.closed {
-                        return;
-                    }
+                    let js = self.live.iter().find(|live| live.source == source).and_then(|live| live.js.clone());
+                    let keeper = self.keeper.clone();
+                    let principal = self.principal.clone();
+                    let (metrics, reads) = (self.initial.metrics.clone(), self.initial.reads.clone());
+                    self.replays.push(Box::pin(async move {
+                        let result = retry_replay(&scope, &metrics, &reads, || {
+                            milestone_events(
+                                js.clone(),
+                                keeper.clone(),
+                                principal.clone(),
+                                source,
+                                scope.clone(),
+                                info.clone(),
+                                pos,
+                            )
+                        })
+                        .await;
+                        (source, scope, info, result)
+                    }));
                     continue;
                 }
                 InitialFrame::Event(event, pos) => {
@@ -1524,6 +2118,7 @@ impl Engine {
                     }
                 }
                 InitialFrame::Advance(scope, pos) => {
+                    self.ready.insert(scope.clone());
                     if self.initial.scopes.iter().any(|requested| requested.as_str() == scope && requested.ephemeral())
                     {
                         self.initial.ephemeral_positions.insert(scope, pos);
@@ -1540,40 +2135,69 @@ impl Engine {
         }
     }
 
-    async fn replay(&mut self, source: Source, scope: &Scope, info: &Head, pos: u64) -> Result<()> {
-        let js = self.live.iter().find(|live| live.source == source).and_then(|live| live.js.clone());
-        let mut rows = Rows::open(js.as_ref(), source, pos, info.pos).await?;
-        while let Some(row) = rows.next().await? {
-            if self.colony.check(&self.principal).is_err() {
-                return Ok(());
+    fn retry_home(&mut self, scope: &Scope) {
+        let Some(live) = self.live.iter_mut().find(|live| live.source == Source::Home) else { return };
+        let Some(js) = &live.js else { return };
+        let Some(human) = scope.home_human().and_then(|human| human.parse::<ants_proto::UserId>().ok()) else {
+            return;
+        };
+        let home = if live._home.as_ref().is_some_and(|home| !home.ended()) {
+            live._home.as_ref().expect("home checked").clone()
+        } else {
+            let home = self.colony.home_watch(js, self.initial.domain.as_ref(), &human);
+            live._home = Some(home.clone());
+            self.home_notices = Some(home_notices(home.subscribe()));
+            home
+        };
+        let mut receiver = home.subscribe();
+        let scope = scope.clone();
+        self.home_initials.push(Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let entity = crate::messaging::HomeWatch::read(&mut receiver).await;
+            (scope, entity)
+        }));
+    }
+
+    async fn snapshot(&mut self, source: Source, scope: &Scope, info: &Head, entities: Vec<Entity>) -> bool {
+        if source == Source::Home {
+            for entity in &entities {
+                self.homes.insert(scope.to_string(), entity.clone());
             }
-            let Some(entity) =
-                scoped_entity(js.as_ref(), scope, source, &row, &self.principal, &mut self.approvals, Some(info.pos))
-                    .await?
-            else {
-                continue;
-            };
-            let op = operation(&row);
-            let event = Event::Change(Change {
-                scope: scope.clone(),
-                kind: entity.kind,
-                key: entity.key,
-                rev: entity.rev,
-                op,
-                body: (op == ChangeOp::Put).then_some(entity.body).flatten(),
-            });
-            let frame = frame(
-                &event,
-                &mut self.initial.cursor,
-                &self.initial.codec,
-                Some(source.position(info.incarnation.clone(), row.seq)),
-            )?;
-            if !self.send(frame).await {
-                return Ok(());
-            }
-            tokio::task::yield_now().await;
         }
-        Ok(())
+        let info = if source == Source::Home {
+            Head { pos: entities.first().map_or(0, |entity| entity.rev), ..info.clone() }
+        } else {
+            info.clone()
+        };
+        for event in snapshot(&self.colony.key, scope, entities, info.pos) {
+            let pos = event.carries_id().then(|| source.position(info.incarnation.clone(), info.pos));
+            match frame(&event, &mut self.initial.cursor, &self.initial.codec, pos) {
+                Ok(frame) => {
+                    if !self.send(frame).await {
+                        self.closed = true;
+                        return false;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "framing initial SSE");
+                    self.closed = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn row(&mut self, rows: &mut Rows) -> Result<Option<Stored>> {
+        if self.output.is_closed() {
+            self.closed = true;
+            return Ok(None);
+        }
+        tokio::select! {
+            _ = self.output.closed() => { self.closed = true; Ok(None) }
+            result = rows.next() => result,
+        }
     }
 
     async fn notice(&mut self, frame: String) -> bool {
@@ -1715,6 +2339,9 @@ impl Engine {
             if scope.home_human() != Some(entity.key.as_str()) {
                 continue;
             }
+            if self.pending_homes.contains(scope.as_str()) {
+                continue;
+            }
             if self.homes.get(scope.as_str()).is_some_and(|old| old.rev == entity.rev && old.body == entity.body) {
                 continue;
             }
@@ -1746,18 +2373,18 @@ impl Engine {
         }
     }
 
-    async fn deliver(&mut self, source: Source) -> Result<()> {
+    async fn deliver(&mut self, source: Source, force: bool) -> Result<()> {
         let Some(live) = self.live.iter().find(|live| live.source == source) else {
             return Ok(());
         };
         let js = live.js.clone();
         let old = live.head;
         let current = head(js.as_ref(), source).await?;
-        if current.pos <= old && !self.source_changed(source, &current) {
+        if current.pos <= old && !force && !self.source_changed(source, &current) {
             return Ok(());
         }
         for scope in self.initial.scopes.clone() {
-            if Source::of(&scope) != source {
+            if Source::of(&scope) != source || !self.ready.contains(scope.as_str()) {
                 continue;
             }
             if !allowed(&self.principal, &scope) {
@@ -1791,8 +2418,8 @@ impl Engine {
                 self.task_milestones(&scope, source, &current, previous).await?;
                 continue;
             }
-            let mut rows = Rows::open(js.as_ref(), source, previous, current.pos).await?;
-            while let Some(row) = rows.next().await? {
+            let mut rows = Rows::scoped(js.as_ref(), source, &scope, previous, current.pos).await?;
+            while let Some(row) = self.row(&mut rows).await? {
                 if self.colony.check(&self.principal).is_err() {
                     return Ok(());
                 }
@@ -1930,7 +2557,7 @@ impl Engine {
                 .collect()
         };
         let mut last = previous;
-        while let Some(row) = rows.next().await? {
+        while let Some(row) = self.row(&mut rows).await? {
             replay.take(&row);
             let key = ants_proto::subject::kv_key(ants_proto::TASKS_BUCKET, &row.subject);
             let milestone = key
@@ -2014,6 +2641,7 @@ pub struct Metrics {
     active: AtomicU64,
     replays: AtomicU64,
     slow: AtomicU64,
+    read_failures: AtomicU64,
     #[cfg(test)]
     frames: AtomicU64,
 }
@@ -2031,6 +2659,9 @@ impl Metrics {
     }
     pub fn slow(&self) {
         self.slow.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn read_failed(&self) {
+        self.read_failures.fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(test)]
     pub fn active(&self) -> u64 {
@@ -2060,6 +2691,12 @@ impl Metrics {
                 "SSE streams shed for backpressure",
                 self.slow.load(Ordering::Relaxed),
             ),
+            (
+                "ants_sse_snapshot_read_failures_total",
+                Kind::Counter,
+                "SSE snapshot reads that failed and were retried",
+                self.read_failures.load(Ordering::Relaxed),
+            ),
         ] {
             out.single(name, kind, help, value as f64);
         }
@@ -2072,5 +2709,57 @@ impl ants_daemon::monitoring::metrics::Source for Metrics {
     }
     fn render(&self, out: &mut ants_daemon::monitoring::metrics::Exposition) {
         Metrics::render(self, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_replay_retries_without_ending_its_scope() {
+        let scope = Scope::new("messages").unwrap();
+        let metrics = Metrics::default();
+        let reads = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = reads.acquire().await.unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (started, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let replay_reads = reads.clone();
+        let replay_attempts = attempts.clone();
+        let replay = tokio::spawn(async move {
+            retry_replay(&scope, &metrics, &replay_reads, || {
+                let attempt = replay_attempts.fetch_add(1, Ordering::Relaxed);
+                let _ = started.send(());
+                std::future::ready(if attempt == 0 { Err(anyhow::anyhow!("retry")) } else { Ok(Vec::new()) })
+            })
+            .await
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(100), received.recv()).await.is_err());
+        drop(held);
+        assert!(tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().is_some());
+        assert!(tokio::time::timeout(Duration::from_secs(3), replay).await.unwrap().unwrap().is_ok());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_snapshot_read_aborts_its_pending_work() {
+        let (started, received) = tokio::sync::oneshot::channel();
+        let (ended, finished) = tokio::sync::oneshot::channel();
+        let mut started = Some(started);
+        let mut ended = Some(ended);
+        let read = Read(tokio::spawn(async move {
+            struct End(Option<tokio::sync::oneshot::Sender<()>>);
+            impl Drop for End {
+                fn drop(&mut self) {
+                    let _ = self.0.take().unwrap().send(());
+                }
+            }
+            let _end = End(ended.take());
+            started.take().unwrap().send(()).unwrap();
+            std::future::pending::<Result<(u64, Vec<Entity>)>>().await
+        }));
+        received.await.unwrap();
+        drop(read);
+        tokio::time::timeout(Duration::from_secs(1), finished).await.unwrap().unwrap();
     }
 }

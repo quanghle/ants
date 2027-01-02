@@ -1706,8 +1706,8 @@ async fn stored_phase(js: &async_nats::jetstream::Context, key: &str) -> Option<
 }
 
 async fn next_frame(body: &mut hyper::body::Incoming) -> String {
-    let frame = tokio::time::timeout(Duration::from_secs(3), body.frame()).await.unwrap().unwrap().unwrap();
-    String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap()
+    let frame = tokio::time::timeout(Duration::from_secs(3), wire_frame(body)).await.unwrap().unwrap();
+    String::from_utf8(frame.to_vec()).unwrap()
 }
 
 #[tokio::test]

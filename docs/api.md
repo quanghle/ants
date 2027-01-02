@@ -421,6 +421,13 @@ All mutations are idempotent; map and tip selectors distinguish path and writer 
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
 `revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot for a
 non-ephemeral scope carry an `id`: a cursor authenticated by the service. The `reactions` scope is also ephemeral.
+**Open.** The service answers 200 once the request, rights and cursor are checked and its sources are open.
+Each scope's snapshot or replay follows when ready, in any order. Until its last part arrives a scope is loading:
+clients show it as such, or as stale if cached, never as empty. Home stays unavailable until its fresh snapshot.
+A snapshot read that fails is retried on the open stream. An `id` covers only scopes already delivered.
+The checks and source setup are bounded at 3 s, then return 503 with `Retry-After`; Home never holds headers.
+A stream with trail scopes and no task scope still reads its snapshots before it answers.
+Snapshot retries back off from 1 s to 30 s. GET Home bounds its wait at 4 s, then returns 503 with `Retry-After`.
 Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
 its revision memory. The replacement snapshot is sent intact, even if empty or at lower revisions; it replaces the
 scope cache. `scope_revoked` has no replacement snapshot. Message filters share a stream cut, and thread-state keys
@@ -472,7 +479,11 @@ Decisions, dead letters and timelines, which have no unique record ID of their o
 history keys; their bodies retain the original request or message IDs.
 Humans and web devices can read colony traffic; restricted ants receive only their own inbox traffic and other
 records their role can read. An inbox scope narrows to messages addressed to that inbox.
-Home streams share one live computation per colony and watched human. JetStream commits and authority changes
-invalidate it immediately; GET and reopen wait for current evidence. Expiry wakes it at the next deadline, and
+Home streams share one live computation per colony and watched human. Data commits preserve the published Home and
+schedule a refresh; authority changes invalidate it immediately. GET and reopen wait for a computation started after
+every data change seen when the read began. Expiry wakes it at the next deadline, and
 cached evidence is unreadable at that deadline even before recomputation. Unavailable authority is retried without a
-write. An ended input closes the stream for reconnect; no work continues after the last watcher detaches.
+write. An ended input closes the stream for reconnect; no work continues after the last watcher detaches. SSE
+connections send headers and the other scopes' snapshots without waiting for Home; its initial snapshot arrives when
+current evidence is ready, and other scopes continue delivering live changes meanwhile. Home's two reads use the same
+ANTS stream cut; a history commit after that cut schedules a refresh without changing the captured inputs.

@@ -43,6 +43,7 @@ pub use config::Config;
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ants_daemon::bus::relayed::GuardedKv as _;
 use ants_proto::api::{self, Auth, ErrorCode, Problem, Route};
@@ -811,6 +812,19 @@ impl Service {
         principal: &Principal,
         colony: &Arc<Colony>,
     ) -> ApiResult<Response<Body>> {
+        tokio::time::timeout(Duration::from_secs(3), self.events_inner(route, path, headers, principal, colony))
+            .await
+            .map_err(|_| failure(ErrorCode::Unavailable))?
+    }
+
+    async fn events_inner(
+        &self,
+        route: &Route,
+        path: &str,
+        headers: &HeaderMap,
+        principal: &Principal,
+        colony: &Arc<Colony>,
+    ) -> ApiResult<Response<Body>> {
         let values = query(path, "scope");
         let scopes = values.iter().map(|v| decode(v)).collect::<Vec<_>>();
         let scopes = api::scopes(&scopes.iter().map(String::as_str).collect::<Vec<_>>()).map_err(failure)?;
@@ -853,17 +867,8 @@ impl Service {
         if cursor.is_some() {
             self.state.metrics.replay();
         }
-        let result = events::open(
-            colony,
-            js,
-            self.state.keeper.get().map(AsRef::as_ref),
-            principal,
-            cursor,
-            &self.state,
-            scopes,
-            opened,
-        )
-        .await;
+        let result =
+            events::open(colony, js, self.state.keeper.get(), principal, cursor, &self.state, scopes, opened).await;
         let (initial, live) = match result {
             Ok(value) => value,
             Err(error) => {

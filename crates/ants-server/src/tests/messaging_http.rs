@@ -186,15 +186,20 @@ async fn chat_reactions(c: &ChatFixture) {
     assert!(reaction_cursor.is_none());
     assert!(snapshot["entities"].as_array().unwrap().is_empty());
     let mut mixed = sse(f, alice, jwt, "&scope=reactions&scope=read-marks:alice", Uuid::new_v4(), None).await;
-    assert!(initial_event(mixed.body_mut()).await.0.is_none());
-    let (mixed_cursor, _, _) = initial_event(mixed.body_mut()).await;
-    let mixed_cursor = mixed_cursor.unwrap();
+    let mut snapshots = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let (token, name, snapshot) = initial_event(mixed.body_mut()).await;
+        assert_eq!(name, "snapshot");
+        assert!(snapshots.insert(snapshot["scope"].as_str().unwrap().to_owned(), token).is_none());
+    }
+    assert!(snapshots["reactions"].is_none());
+    let mixed_cursor = snapshots["read-marks:alice"].as_deref().unwrap();
     let decoded = f
         .service
         .state
         .cursor
         .decode_colony(
-            &mixed_cursor,
+            mixed_cursor,
             &f.service.state.server,
             &f.account.public_key(),
             &principal(f, alice, jwt).cursor(),
@@ -231,7 +236,7 @@ async fn chat_reactions(c: &ChatFixture) {
     assert_eq!((name.as_str(), value["body"]["message"].as_str()), ("change", Some(message.id.to_string().as_str())));
     let (_, name, value) = event(reactions.body_mut()).await;
     assert_eq!((name.as_str(), value["body"]["message"].as_str()), ("change", Some(message.id.to_string().as_str())));
-    let mut reopened = sse(f, alice, jwt, "&scope=reactions", Uuid::new_v4(), Some(&mixed_cursor)).await;
+    let mut reopened = sse(f, alice, jwt, "&scope=reactions", Uuid::new_v4(), Some(mixed_cursor)).await;
     let (cursor, name, value) = initial_event(reopened.body_mut()).await;
     assert!(cursor.is_none());
     assert_eq!(name, "snapshot");
@@ -357,20 +362,32 @@ async fn messaging_marker_and_thread_state_scopes_resync_gaps_and_epoch() {
     }
     let selector = "&scope=read-marks:alice&scope=thread-states:alice";
     let mut first = sse(f, alice, jwt, selector, Uuid::new_v4(), None).await;
-    initial_event(first.body_mut()).await;
-    let token = event(first.body_mut()).await.0.unwrap();
+    let mut token = None;
+    for _ in 0..2 {
+        let (cursor, name, _) = initial_event(first.body_mut()).await;
+        assert_eq!(name, "snapshot");
+        token = Some(cursor.unwrap());
+    }
+    let token = token.unwrap();
     f.service.restore(&f.account.public_key()).unwrap();
     let mut response = sse(f, alice, jwt, selector, Uuid::new_v4(), Some(&token)).await;
-    for scope in ["read-marks:alice", "thread-states:alice"] {
+    let mut scopes = std::collections::BTreeSet::new();
+    for _ in 0..2 {
         let (id, name, value) = initial_event(response.body_mut()).await;
         assert_eq!(
             (id, name.as_str(), value["scope"].as_str(), value["reason"].as_str()),
-            (None, "resync_required", Some(scope), Some("epoch"))
+            (None, "resync_required", value["scope"].as_str(), Some("epoch"))
         );
+        assert!(scopes.insert(value["scope"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(scopes, ["read-marks:alice".to_owned(), "thread-states:alice".to_owned()].into());
+    for _ in 0..2 {
         let (id, name, value) = event(response.body_mut()).await;
         assert!(id.is_some());
-        assert_eq!((name.as_str(), value["scope"].as_str()), ("snapshot", Some(scope)));
+        assert_eq!(name, "snapshot");
+        assert!(scopes.remove(value["scope"].as_str().unwrap()));
     }
+    assert!(scopes.is_empty());
 }
 
 #[tokio::test]

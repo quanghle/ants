@@ -691,8 +691,11 @@ T6 assigns computation to ants-server and leaves independent verification with e
   Match the key status to its subject and require it unrevoked. A withdrawal, confirmed absence, invalid claim
   or revoked key excludes the marks. Accept the server's count only when the independently derived basis agrees.
   A missing required proof, uncertain read or disagreement makes the count unavailable. Never infer zero.
-- **Freshness.** Read inputs at one consistent revision or retry if they change during computation. Invalidate
-  on thread, state or task changes and independently on designation, record, expiry, key status or verification
+- **Freshness.** Home reads ANTS at one fixed cut and its other inputs at one consistent revision. A data commit
+  during the computation does not discard the result: publish it and refresh within the coalescing limit. A change
+  of authority during the computation discards the result and clears the published value at once. GET and reopen
+  accept only a Home whose computation began after every data change the server had seen when the read began. Refresh
+  on thread, state or task changes and invalidate on designation, record, expiry, key status or verification
   availability changes, including recovery. Watch `ants_humans` and `ants_devices` for grant-only and
   assistant-record or revocation writes. Advance the Home revision even for evidence-only changes. Fence
   pending replies immediately. Coalesce recomputation to once per second per watched human. Do no background
@@ -780,6 +783,13 @@ event: presence      data: {human, device, following, since} (ephemeral, no id)
 
 ### Connection behaviour
 
+- **Open.** The service answers 200 once the request, rights and cursor are checked and its sources are open.
+  Each scope's snapshot or replay follows when ready, in any order. Until its last part arrives a scope is loading:
+  clients show it as such, or as stale if cached, never as empty. Home stays unavailable until its fresh snapshot.
+  A snapshot read that fails is retried on the open stream. An `id` covers only scopes already delivered.
+  The checks and source setup are bounded at 3 s, then return 503 with `Retry-After`; Home never holds headers.
+  A stream with trail scopes and no task scope still reads its snapshots before it answers.
+  Snapshot retries back off from 1 s to 30 s. GET Home bounds its wait at 4 s, then returns 503 with `Retry-After`.
 - **Reopens.** The page adds `task:<id>` or `thread:<id>` as it navigates and drops detail scopes on hidden tabs, and
   each change reopens the stream. `/events` allows each principal and colony a burst of 10 opens, refilled at one per
   second, before `429 rate_limited` with `Retry-After`. Each open is its own signed request with its own nonce, within

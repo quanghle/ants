@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 mod assistant;
 mod boards;
+mod chat_sse;
+mod chat_sse_scale;
 mod colony_moves;
 mod events_permissions;
 mod messaging_http;
@@ -1870,23 +1872,36 @@ async fn sse_jetstream_replays_changes_and_resyncs_gaps_and_restore_epochs() {
     f.service.restore(&f.account.public_key()).unwrap();
     let mut response = sse(&f, &key, &jwt, "&scope=boards&scope=task:a-a", id, Some(&cursor)).await;
     response.body_mut().frame().await.unwrap().unwrap();
-    let (_, name, value) = event(response.body_mut()).await;
-    assert_eq!((name.as_str(), value["reason"].as_str()), ("resync_required", Some("epoch")));
-    let (replacement, name, _) = event(response.body_mut()).await;
-    assert_eq!(name, "snapshot");
-    let replacement = replacement.unwrap();
-    let decoded = f
+    let mut scopes = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let (token, name, value) = event(response.body_mut()).await;
+        assert!(token.is_none());
+        assert_eq!((name.as_str(), value["reason"].as_str()), ("resync_required", Some("epoch")));
+        assert!(scopes.insert(value["scope"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(scopes, ["boards".to_owned(), "task:a-a".to_owned()].into());
+    let mut replacement = None;
+    for _ in 0..2 {
+        let (token, name, value) = event(response.body_mut()).await;
+        assert_eq!(name, "snapshot");
+        assert!(scopes.remove(value["scope"].as_str().unwrap()));
+        replacement = Some(token.unwrap());
+    }
+    assert!(scopes.is_empty());
+    let mut decoded = f
         .service
         .state
         .cursor
         .decode_colony(
-            &replacement,
+            replacement.as_deref().unwrap(),
             &f.service.state.server,
             &f.account.public_key(),
             &principal(&f, &key, &jwt).cursor(),
         )
         .unwrap();
     assert_eq!(decoded.epoch, 1);
+    decoded.scopes.remove("task:a-a");
+    let replacement = f.service.state.cursor.colony(&decoded).unwrap();
     let mut response = sse(&f, &key, &jwt, "&scope=boards&scope=task:a-a", id, Some(&replacement)).await;
     response.body_mut().frame().await.unwrap().unwrap();
     let (replacement, name, value) = event(response.body_mut()).await;
@@ -2033,11 +2048,13 @@ async fn task_sse_discards_queued_frames_on_revocation_and_refuses_malformed_sco
         sse(&f, &key, &jwt, "&scope=boards&scope=board:demo&scope=queue:alice", Uuid::new_v4(), None).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(task_event(response.body_mut()).await.0, "retry");
-    for scope in ["boards", "board:demo", "queue:alice"] {
+    let mut scopes = std::collections::BTreeSet::new();
+    for _ in 0..3 {
         let (frame, event) = task_frame(response.body_mut()).await;
         assert!(frame.starts_with("event: snapshot\n"), "{frame}");
-        assert_eq!(event["scope"], scope);
+        assert!(scopes.insert(event["scope"].as_str().unwrap().to_owned()));
     }
+    assert_eq!(scopes, ["boards".to_owned(), "board:demo".to_owned(), "queue:alice".to_owned()].into());
     let colony = f.service.colony(&f.account.public_key()).unwrap();
     let principal = principal(&f, &key, &jwt);
     let stream = Uuid::new_v4();
@@ -3336,7 +3353,7 @@ async fn role_change_terminal_supersedes_queued_frames_after_the_producer_consum
     let current = principal(&f, &renewed, &web);
     let colony = f.service.colony(&f.account.public_key()).unwrap();
     let stream = Uuid::new_v4();
-    let path = f.path(&format!("/events?stream={stream}&scope=home%3Aalice"));
+    let path = f.path(&format!("/events?stream={stream}&scope=boards"));
     let route = api::route("GET", &path).unwrap();
     let request = signed("GET", &path, &human, &key, b"");
     let mut body = f.service.events(route, &path, request.headers(), &old, &colony).await.unwrap().into_body();
@@ -4791,6 +4808,134 @@ async fn home_http_stream_sends_fresh_snapshots_and_live_changes() {
 }
 
 #[tokio::test]
+async fn aggregate_sse_opens_and_delivers_inbox_while_shared_home_is_stalled() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let human = "alice".parse::<UserId>().unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let unrelated = "bob".parse::<UserId>().unwrap();
+    let carol = "carol".parse::<UserId>().unwrap();
+    let humans = DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let bob = ants_proto::HumanEntry::new(unrelated.clone());
+    humans.put(bob.key(), serde_json::to_vec(&bob).unwrap()).await.unwrap();
+    for n in 0..3000 {
+        let message = ants_proto::Envelope::new(unrelated.clone(), carol.clone(), format!("history {n}"));
+        js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
+    }
+    let own = ants_proto::Envelope::new(unrelated.clone(), human.clone(), "first");
+    js.publish(own.subject(), serde_json::to_vec(&own).unwrap().into()).await.unwrap().await.unwrap();
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let held = colony.home_guard(&human).lock_owned().await;
+    let scopes = "&scope=home%3Aalice&scope=inbox%3Aalice";
+    let key = &key;
+    let open = |id, cursor: Option<String>| {
+        let path = f.path(&format!("/events?stream={id}{scopes}"));
+        let jwt = jwt.clone();
+        async move { home_http(address, &path, &jwt, key, cursor.as_deref()).await }
+    };
+    let start = tokio::time::Instant::now();
+    let (response, connection) = tokio::time::timeout(Duration::from_secs(3), open(Uuid::new_v4(), None))
+        .await
+        .expect("aggregate headers must not wait for Home");
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = start.elapsed();
+    let mut body = response.into_body();
+    let (_, kind, snapshot) = initial_event(&mut body).await;
+    assert_eq!((kind.as_str(), snapshot["scope"].as_str()), ("snapshot", Some("inbox:alice")));
+    assert_eq!(snapshot["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["entities"][0]["key"], own.id.to_string());
+    let inbox = start.elapsed();
+    let second = ants_proto::Envelope::new(unrelated.clone(), human.clone(), "second");
+    js.publish(second.subject(), serde_json::to_vec(&second).unwrap().into()).await.unwrap().await.unwrap();
+    let (cursor, kind, change) = tokio::time::timeout(Duration::from_secs(3), event(&mut body)).await.unwrap();
+    assert_eq!((kind.as_str(), change["key"].as_str()), ("change", Some(second.id.to_string().as_str())));
+    assert!(cursor.is_some());
+    assert!(tokio::time::timeout(Duration::from_millis(100), event(&mut body)).await.is_err());
+    let cursor = cursor.unwrap();
+    drop(held);
+    let (_, kind, snapshot) = initial_event(&mut body).await;
+    assert_eq!((kind.as_str(), snapshot["scope"].as_str()), ("snapshot", Some("home:alice")));
+    let home = home_value(&snapshot["entities"][0]["body"]);
+    assert_eq!(home.count, Some(2));
+    let home = start.elapsed();
+    drop(body);
+    connection.abort();
+    let _ = connection.await;
+    let third = ants_proto::Envelope::new(unrelated.clone(), human.clone(), "third");
+    js.publish(third.subject(), serde_json::to_vec(&third).unwrap().into()).await.unwrap().await.unwrap();
+    let (response, connection) = open(Uuid::new_v4(), Some(cursor)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let (_, kind, change) = initial_event(&mut body).await;
+    assert_eq!((kind.as_str(), change["key"].as_str()), ("change", Some(third.id.to_string().as_str())));
+    let (_, kind, snapshot) = initial_event(&mut body).await;
+    assert_eq!((kind.as_str(), snapshot["scope"].as_str()), ("snapshot", Some("home:alice")));
+    assert_eq!(home_value(&snapshot["entities"][0]["body"]).count, Some(3));
+    eprintln!("aggregate SSE: headers={headers:?}, inbox={inbox:?}, Home={home:?}");
+    drop(body);
+    connection.abort();
+    let _ = connection.await;
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn shared_home_completes_a_stable_cut_under_steady_history_commits() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let human = "alice".parse::<UserId>().unwrap();
+    let ant = "dev-a".parse::<UserId>().unwrap();
+    let thread = ThreadId::generate();
+    for n in 0..2000 {
+        let post = ants_proto::NotesPost::new(thread.clone(), ant.clone(), format!("history {n}"));
+        js.publish(post.subject(), serde_json::to_vec(&post).unwrap().into()).await.unwrap().await.unwrap();
+    }
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let writer_js = js.clone();
+    let writer = tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                    let post = ants_proto::NotesPost::new(thread.clone(), ant.clone(), format!("live {n}"));
+                    writer_js.publish(post.subject(), serde_json::to_vec(&post).unwrap().into()).await.unwrap().await.unwrap();
+                    n += 1;
+                }
+            }
+        }
+    });
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let watch = colony.home_watch(js, None, &human);
+    let mut receiver = watch.subscribe();
+    let started = tokio::time::Instant::now();
+    let home = tokio::time::timeout(Duration::from_secs(10), messaging::HomeWatch::read(&mut receiver))
+        .await
+        .expect("a stable Home cut must publish under steady commits")
+        .unwrap();
+    assert_eq!(home_value(&home.body.unwrap()).count, Some(0));
+    let elapsed = started.elapsed();
+    stop.send(()).unwrap();
+    writer.await.unwrap();
+    eprintln!("steady Home snapshot: {elapsed:?}");
+    drop(receiver);
+    drop(watch);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn shared_home_coalesces_changes_and_wakes_for_expiry_and_authority() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let f = Fixture::new().await;
@@ -4806,9 +4951,13 @@ async fn shared_home_coalesces_changes_and_wakes_for_expiry_and_authority() {
     let mut second = watch.subscribe();
     let home = |value: &api::Entity| serde_json::from_value::<api::Home>(value.body.clone().unwrap()).unwrap();
     async fn read_change(receiver: &mut tokio::sync::watch::Receiver<messaging::HomeValue>) -> api::Home {
+        let prior =
+            receiver.borrow_and_update().current().and_then(|value| value.as_ref().ok()).map(|entity| entity.rev);
         loop {
             receiver.changed().await.unwrap();
-            if let Some(value) = receiver.borrow_and_update().current().cloned() {
+            if let Some(value) = receiver.borrow_and_update().current().cloned()
+                && (value.as_ref().is_err() || value.as_ref().is_ok_and(|entity| Some(entity.rev) != prior))
+            {
                 return serde_json::from_value(value.unwrap().body.unwrap()).unwrap();
             }
         }
@@ -4908,21 +5057,21 @@ async fn home_get_and_reopen_wait_for_current_restore_and_authority() {
         async move { home_http(address, &path, &jwt, key, cursor.as_deref()).await }
     };
     let (mut get, mut reopen) = (Box::pin(get), Box::pin(reopen));
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(1200), async {
-        tokio::select! { _ = &mut get => panic!("GET served a stale Home"), _ = &mut reopen => panic!("reopen served a stale Home") }
-    }).await.is_err());
-    ants_test_support::eventually("current Home scan waits for guard", async || colony.home_scans(&human) == 2).await;
-    drop(held);
-    let ((get, get_connection), (reopen, reopen_connection)) =
-        tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(get, reopen) }).await.unwrap();
-    assert_eq!(get.status(), StatusCode::OK);
-    let get: api::Home = serde_json::from_slice(&get.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(get.epoch, 1);
+    assert!(tokio::time::timeout(Duration::from_millis(150), &mut get).await.is_err(), "GET served a stale Home");
+    let (reopen, reopen_connection) =
+        tokio::time::timeout(Duration::from_secs(2), &mut reopen).await.expect("reopen must send headers");
     assert_eq!(reopen.status(), StatusCode::OK);
     let mut body = reopen.into_body();
     let (_, kind, resync) = initial_event(&mut body).await;
     assert_eq!(kind, "resync_required");
     assert_eq!(resync["reason"], "epoch");
+    assert!(tokio::time::timeout(Duration::from_millis(150), initial_event(&mut body)).await.is_err());
+    ants_test_support::eventually("current Home scan waits for guard", async || colony.home_scans(&human) == 2).await;
+    drop(held);
+    let (get, get_connection) = tokio::time::timeout(Duration::from_secs(10), get).await.unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    let get: api::Home = serde_json::from_slice(&get.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(get.epoch, 1);
     let (_, kind, snapshot) = initial_event(&mut body).await;
     assert_eq!(kind, "snapshot");
     assert_eq!(home_value(&snapshot["entities"][0]["body"]).epoch, 1);
@@ -4996,18 +5145,18 @@ async fn home_get_and_reopen_never_serve_expired_cached_count() {
         async move { home_http(address, &path, &jwt, key, cursor.as_deref()).await }
     };
     let (mut get, mut reopen) = (Box::pin(get), Box::pin(reopen));
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(1200), async {
-        tokio::select! { _ = &mut get => panic!("GET served expired count"), _ = &mut reopen => panic!("reopen served expired count") }
-    }).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(150), &mut get).await.is_err(), "GET served expired count");
+    let (reopen, reopen_connection) =
+        tokio::time::timeout(Duration::from_secs(2), &mut reopen).await.expect("reopen must send headers");
+    assert_eq!(reopen.status(), StatusCode::OK);
+    let mut body = reopen.into_body();
+    assert!(tokio::time::timeout(Duration::from_millis(150), initial_event(&mut body)).await.is_err());
     drop(held);
-    let ((get, get_connection), (reopen, reopen_connection)) =
-        tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(get, reopen) }).await.unwrap();
+    let (get, get_connection) = tokio::time::timeout(Duration::from_secs(10), get).await.unwrap();
     assert_eq!(get.status(), StatusCode::OK);
     let get: api::Home = serde_json::from_slice(&get.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(get.count, Some(0));
     assert!(get.revision > pending.revision);
-    assert_eq!(reopen.status(), StatusCode::OK);
-    let mut body = reopen.into_body();
     let (_, kind, snapshot) = initial_event(&mut body).await;
     assert_eq!(kind, "snapshot");
     let reopened = home_value(&snapshot["entities"][0]["body"]);
@@ -6993,14 +7142,16 @@ async fn mixed_task_and_trail_sse_snapshots_and_replays_both_scopes() {
     let scopes = format!("board%3Ademo&scope=trail-run%3A{run}");
     let (mut live, connection) = f.open(None, &scopes).await;
     let cursor = |frame: &str| frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
-    let (frame, board) = task_frame(live.body_mut()).await;
-    assert_eq!(board["scope"], "board:demo");
+    let (mut snapshots, mut initial) = (std::collections::BTreeMap::new(), String::new());
+    for _ in 0..2 {
+        let (frame, snapshot) = task_frame(live.body_mut()).await;
+        initial = cursor(&frame);
+        assert!(snapshots.insert(snapshot["scope"].as_str().unwrap().to_owned(), snapshot).is_none());
+    }
+    let board = &snapshots["board:demo"];
     assert_eq!(board["entities"][0]["key"], task.to_string());
-    let _board_cursor = cursor(&frame);
-    let (frame, trail) = task_frame(live.body_mut()).await;
-    assert_eq!(trail["scope"], format!("trail-run:{run}"));
+    let trail = &snapshots[&format!("trail-run:{run}")];
     assert_eq!(trail["entities"][0]["body"]["phase"], "initial");
-    let initial = cursor(&frame);
     let decoded = f.decoded(&initial);
     assert!(decoded.scopes.contains_key("board:demo"));
     assert!(decoded.scopes.contains_key(&format!("trail-run:{run}")));
@@ -7042,15 +7193,18 @@ async fn mixed_task_and_trail_sse_snapshots_and_replays_both_scopes() {
     ));
     kv.put(&key, serde_json::to_vec(&progress("offline")).unwrap().into()).await.unwrap();
     let (mut replay, connection) = f.open(Some(&latest), &scopes).await;
-    let (frame, changed) = task_frame(replay.body_mut()).await;
-    assert_eq!(changed["scope"], "board:demo");
+    let mut replayed = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let (frame, changed) = task_frame(replay.body_mut()).await;
+        assert!(replayed.insert(changed["scope"].as_str().unwrap().to_owned(), (frame, changed)).is_none());
+    }
+    let (frame, changed) = &replayed["board:demo"];
     assert_eq!(changed["key"], task.to_string());
-    let board_pos = f.decoded(&cursor(&frame)).scopes["board:demo"].pos;
+    let board_pos = f.decoded(&cursor(frame)).scopes["board:demo"].pos;
     assert!(board_pos > decoded.scopes["board:demo"].pos);
-    let (frame, changed) = task_frame(replay.body_mut()).await;
-    assert_eq!(changed["scope"], format!("trail-run:{run}"));
+    let (frame, changed) = &replayed[&format!("trail-run:{run}")];
     assert_eq!(changed["body"]["phase"], "offline");
-    let trail_pos = f.decoded(&cursor(&frame)).scopes[&format!("trail-run:{run}")].pos;
+    let trail_pos = f.decoded(&cursor(frame)).scopes[&format!("trail-run:{run}")].pos;
     assert!(trail_pos > decoded.scopes[&format!("trail-run:{run}")].pos);
     connection.abort();
     f.running.abort();
@@ -7072,7 +7226,7 @@ async fn milestone_source_reset_replaces_focus_cache_before_later_changes() {
     let (initial, live) = crate::events::open(
         &colony,
         Some(&js),
-        f.service.state.keeper.get().map(AsRef::as_ref),
+        f.service.state.keeper.get(),
         &auth,
         None,
         &f.service.state,
@@ -7387,8 +7541,8 @@ async fn task_event(body: &mut hyper::body::Incoming) -> (String, Value) {
 }
 
 async fn task_frame(body: &mut hyper::body::Incoming) -> (String, Value) {
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), body.frame()).await.unwrap().unwrap().unwrap();
-    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), wire_frame(body)).await.unwrap().unwrap();
+    let text = String::from_utf8(frame.to_vec()).unwrap();
     if text.starts_with("retry: ") {
         return (text, Value::Null);
     }

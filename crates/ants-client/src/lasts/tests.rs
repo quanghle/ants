@@ -60,6 +60,18 @@ fn nothing_stored_ends_the_read_with_no_sequence() {
 }
 
 #[test]
+fn a_pinned_snapshot_keeps_its_head_when_subjects_are_listed_later() {
+    let mut read = Lasts::new("$KV.ants_tasks.>").through(30);
+    assert_eq!(request(&read)["up_to_seq"], 30);
+    let many = Message { status: Some(413), ..Message::default() };
+    assert_eq!(read.take(many).unwrap(), LastGot::TooMany);
+    read.listed(vec!["$KV.ants_tasks.sq.a".into()], 60);
+    assert_eq!(request(&read)["up_to_seq"], 30);
+    assert_eq!(read.take(end(0, 30)).unwrap(), LastGot::Ended);
+    assert_eq!(read.upto(), Some(30));
+}
+
+#[test]
 fn too_many_subjects_are_listed_then_asked_for_by_name_a_share_at_a_time() {
     let mut read = Lasts::new("$KV.ants_tasks.>");
     let many = Message { status: Some(413), description: Some("Too Many Results".into()), ..Message::default() };

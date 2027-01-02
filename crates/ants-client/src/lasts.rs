@@ -77,6 +77,13 @@ impl Lasts {
         Self { asked: vec![filter.into()], left: Vec::new(), listed: false, seq: 0, upto: None, got: 0, done: false }
     }
 
+    /// Read only messages stored up to `head`, including when the filter needs a subject listing.
+    #[must_use]
+    pub fn through(mut self, head: u64) -> Self {
+        self.upto = Some(head);
+        self
+    }
+
     /// The request of the next batch; None once the read is done.
     pub fn request(&self) -> Option<MultiLast<'_>> {
         (!self.done).then(|| MultiLast {
@@ -152,7 +159,8 @@ impl Lasts {
     pub fn listed(&mut self, mut subjects: Vec<String>, upto: u64) {
         subjects.sort_unstable();
         subjects.dedup();
-        (self.left, self.listed, self.upto, self.asked) = (subjects, true, Some(upto), Vec::new());
+        self.upto = self.upto.or(Some(upto));
+        (self.left, self.listed, self.asked) = (subjects, true, Vec::new());
         self.next_share();
     }
 
