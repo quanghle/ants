@@ -174,9 +174,30 @@ pub(super) struct Engine {
     kv: DirectKv,
     state: State,
     session: String,
+    view: crate::tasks::view::View,
     /// What each pull request a wait followed stood at when last judged, held while the wait is armed.
     seen: BTreeMap<Round, Seen>,
     redactor: Redactor,
+}
+
+#[cfg(test)]
+struct Stage {
+    on: bool,
+    at: std::time::Instant,
+}
+
+#[cfg(test)]
+impl Stage {
+    fn new() -> Self {
+        Self { on: std::env::var_os("ANTS_KEEPER_LOAD_TIMING").is_some(), at: std::time::Instant::now() }
+    }
+
+    fn mark(&mut self, name: &str) {
+        if self.on {
+            eprintln!("keeper-stage {name}={:?}", self.at.elapsed());
+            self.at = std::time::Instant::now();
+        }
+    }
 }
 
 /// The server's clock, asked once and at need in a judgment.
@@ -218,6 +239,7 @@ async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDoma
         kv: DirectKv::whole(js, domain, FORGE_STATE_BUCKET).await?,
         state: State::default(),
         session: uuid::Uuid::now_v7().to_string(),
+        view: crate::tasks::view::View::default(),
         seen: BTreeMap::new(),
         redactor: Redactor::off().with_process_env(),
     };
@@ -253,13 +275,32 @@ impl Engine {
     /// Read what changed, and judge every armed wait on the forge and every open review: whether a change was lost to
     /// another keeper's, and so the judgment is to be made again.
     async fn pass(&mut self, keeper: &Keeper, js: &jetstream::Context) -> Result<bool> {
+        let mut view = std::mem::take(&mut self.view);
+        let result = self.pass_view(keeper, js, &mut view).await;
+        self.view = view;
+        result
+    }
+
+    async fn pass_view(
+        &mut self,
+        keeper: &Keeper,
+        js: &jetstream::Context,
+        view: &mut crate::tasks::view::View,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        let mut stage = Stage::new();
         self.state.refresh(&self.kv).await?;
         keeper.set_forge(self.state.active().map(|(_, meta)| meta.base_url.clone()));
-        let mut guard = keeper.state.lock().await;
-        let view = &mut guard.view;
+        #[cfg(test)]
+        stage.mark("refresh");
         keeper.catch_up(view).await?.map_err(anyhow::Error::from)?;
+        view.set.set_forge(self.state.active().map(|(_, meta)| meta.base_url.as_str()));
+        #[cfg(test)]
+        stage.mark("catch");
         let mut clock = Clock { js, now: None };
         let mut again = self.reconcile(keeper, view).await?;
+        #[cfg(test)]
+        stage.mark("links");
         // A raced repair left the view stale: the waits are judged at the next pass, what was seen of them kept.
         if !again {
             let mut armed = BTreeSet::new();
@@ -278,6 +319,8 @@ impl Engine {
             self.seen.retain(|round, _| armed.contains(round));
         }
         again |= self.reviews(keeper, view).await?;
+        #[cfg(test)]
+        stage.mark("waits_reviews");
         let review_waits = view
             .set
             .tasks()
@@ -293,14 +336,22 @@ impl Engine {
             let ids = review_waits.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
             keeper.review_boards(view, &ids).await?;
         }
+        #[cfg(test)]
+        stage.mark("review_boards");
         if !again {
             let now = clock.now().await?;
             again |= super::first_review::store::reconcile(keeper, view, &self.state, now, &self.session).await?;
-            super::first_review::store::unasked_pass(keeper, view, &self.state).await?;
+            #[cfg(test)]
+            stage.mark("first_reconcile");
+            again |= super::first_review::store::unasked_pass(keeper, view, &self.state).await?;
+            #[cfg(test)]
+            stage.mark("unasked");
             if !again {
                 again |= super::first_review::store::dispatch(keeper, view, &self.state, now).await?;
             }
         }
+        #[cfg(test)]
+        stage.mark("dispatch");
         // The removals' watched pull requests, in every phase of their milestones (docs/design/milestones.md §6.4).
         let forge = super::evidence::ForgeView::new(Some(&self.state), clock.now().await?);
         if let Err(e) = keeper.reconcile_watches(view, &forge).await {
@@ -309,13 +360,14 @@ impl Engine {
         if let Err(e) = keeper.notify_removals(view).await {
             tracing::warn!(error = format!("{e:#}"), "telling the leads of removals' watched pull requests");
         }
+        #[cfg(test)]
+        stage.mark("watches");
         // Evidence tracing is opt-in until the keeper can route it through durable receipts.
         let linked = if tracing::enabled!(target: "ants::blockers", tracing::Level::TRACE) {
             blockers::linked_pulls(&self.state, view.set.tasks())
         } else {
             Vec::new()
         };
-        drop(guard);
         if !linked.is_empty()
             && let Ok(now) = clock.now().await
         {
@@ -334,7 +386,12 @@ impl Engine {
     async fn reconcile(&self, keeper: &Keeper, view: &mut crate::tasks::view::View) -> Result<bool> {
         let Some((_, meta)) = self.state.active() else { return Ok(false) };
         let base = meta.base_url.clone();
-        let ids: Vec<TaskId> = view.set.tasks().map(|task| task.id.clone()).collect();
+        let ids: Vec<TaskId> = view
+            .set
+            .tasks()
+            .filter(|task| task.links.iter().any(|link| matches!(link, Link::PullRequest { .. })))
+            .map(|task| task.id.clone())
+            .collect();
         for id in ids {
             // Each repair leaves a link fewer or one more in its stored form: a bound against a change that never takes.
             let bound = view.set.get(&id).map_or(0, |task| 2 * task.links.len() + 1);
@@ -863,5 +920,9 @@ fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
     Rendered { text, actionable, hash: digest.finish().as_ref().to_vec() }
 }
 
+#[cfg(test)]
+mod overload;
+#[cfg(test)]
+mod overload_regression;
 #[cfg(test)]
 mod tests;

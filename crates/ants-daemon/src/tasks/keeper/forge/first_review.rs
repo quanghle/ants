@@ -150,7 +150,9 @@ pub(super) fn assess(inputs: &Inputs<'_>) -> Assessment {
         return assessment(None, Disposition::Unknown, "forge_missing");
     };
     let Some(key) = key(task, state, meta, url) else {
-        return assessment(None, Disposition::Unknown, "wrong_origin_or_alias");
+        let mut out = assessment(None, Disposition::Unknown, "wrong_origin_or_alias");
+        out.source = Some(source.to_owned());
+        return out;
     };
     let mut out = assessment(Some(key.clone()), Disposition::Unknown, "evidence_unknown");
     out.source = Some(source.to_owned());

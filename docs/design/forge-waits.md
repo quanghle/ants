@@ -433,8 +433,14 @@ inside `ants signer`, alongside the existing `ANTS_FORGE` notice consumer (`forg
 
 ### Inputs and event loop
 
-The keeper's forge subsystem runs inside `keeper::serve` with access to `Keeper` (`state`/`view` + `stores`) and drives
-reconciliation from three triggers:
+The keeper's forge subsystem runs inside `keeper::serve` with access to `Keeper`'s stores and drives
+reconciliation from three triggers. The forge pass and periodic repair keep their own incremental task-log views;
+neither holds the keeper's decision lock while reading stores or judging waits. Task writes still expect the whole
+log and their key's last sequence, and queue writers serialize after catching up. The periodic repair yields to task
+requests and reads while it waits for stores. A raced judgment is retried from the log rather than blocking task answers.
+The lock order is `state` or `repair` before `queue`; never await a lock while a future that can hold `queue` is not
+being polled. The bus service polls its request/read loop and its periodic repair loop independently. The repair loop
+recomputes its wake after each repair and observes stored deferrals separately from forge notifications.
 
 1. **`KV_ants_forge_state` watch (`watch_all`):** ordered KV watch delivering every put, delete, and purge on
    `meta.*`, `rename.*`, `pull.*`, and `run.*` (ignoring `clock.*`). On watch drop/reconnect, re-open the watch and run a full

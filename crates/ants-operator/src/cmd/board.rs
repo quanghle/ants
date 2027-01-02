@@ -27,7 +27,7 @@ pub(crate) async fn run(nats: &Nats<'_>, command: BoardCommand) -> Result<()> {
     if let BoardCommand::Show { prefix, json, follow: true } = command {
         return follow(nats, &prefix, json).await;
     }
-    for line in exec(nats, command).await? {
+    for line in Box::pin(exec(nats, command)).await? {
         println!("{line}");
     }
     Ok(())

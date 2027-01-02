@@ -1825,10 +1825,20 @@ async fn first_review_replays_nonoverlapping_and_overlapping_children_live_and_a
             if overlap {
                 assert_ne!(after["episode"], before["episode"]);
                 assert_eq!(after["duration"], 0);
-                assert_eq!(after["ended_episodes"][0]["reason"], "all_aspects_covered");
+                assert_eq!(
+                    after["ended_episodes"].as_array().unwrap().last().unwrap()["reason"],
+                    "all_aspects_covered"
+                );
+                assert!(
+                    after["ended_episodes"].as_array().unwrap().len()
+                        > before["ended_episodes"].as_array().unwrap().len()
+                );
             } else {
                 assert_eq!(after["episode"], before["episode"]);
-                assert_eq!(after["ended_episodes"], json!([]));
+                assert_eq!(
+                    after["ended_episodes"], before["ended_episodes"],
+                    "restart={restart}, overlap={overlap}, before={before}, after={after}"
+                );
             }
         }
     }

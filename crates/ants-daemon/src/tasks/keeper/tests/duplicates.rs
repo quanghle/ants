@@ -71,6 +71,199 @@ async fn rival(stores: &Stores, task: &TaskId, change: TaskChange) -> Put {
 }
 
 #[tokio::test]
+async fn a_late_stored_request_repeats_once_but_a_new_id_can_create_a_duplicate() {
+    use std::time::Duration;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Arc::new(Keeper::open(&js, None).await.unwrap());
+    let service_keeper = keeper.clone();
+    let (service_client, _) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "service").await.unwrap();
+    let subscribed = service_client.clone();
+    let repaired = keeper.repair_finished.notified();
+    let service = tokio::spawn(async move { serve_requests(&service_client, &service_keeper).await.unwrap() });
+    // The first request is sent once: the service subscribes before its startup repair, and the flush of its own
+    // connection puts those subscriptions on the server.
+    tokio::time::timeout(Duration::from_secs(5), repaired).await.expect("startup repair finished");
+    subscribed.flush().await.unwrap();
+    keeper.late_answer.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stored = keeper.late_answer_stored.notified();
+    let request = create(&human(), "stored after the requester timed out", |_| {});
+    let (first, stored) = tokio::join!(
+        request_within(&client, &request, Duration::from_millis(250)),
+        tokio::time::timeout(Duration::from_secs(5), stored)
+    );
+    assert!(first.unwrap().is_none(), "the reply was held after the task was stored");
+    assert!(stored.is_ok(), "the keeper did not store the task");
+    let first_task = history_by_request(keeper.stores(), request.id).await;
+    keeper.late_answer_continue.notify_one();
+    let repeat = request_within(&client, &request, Duration::from_secs(8)).await.unwrap();
+    assert!(repeat.is_some(), "the same request id did not return its stored answer");
+    assert_eq!(applied(repeat).0, first_task);
+    assert_eq!(history(keeper.stores(), &first_task).await.events.len(), 1);
+
+    let resent = create(&human(), "stored after the requester timed out", |_| {});
+    let (resent_client, _) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "resent").await.unwrap();
+    let new = request_within(&resent_client, &resent, Duration::from_secs(8)).await.unwrap();
+    assert!(new.is_some(), "a distinct request id was not answered");
+    let second_task = applied(new).0;
+    assert_ne!(first_task, second_task, "a distinct request id is a distinct create");
+    assert_eq!(history(keeper.stores(), &first_task).await.events.len(), 1);
+    assert_eq!(history(keeper.stores(), &second_task).await.events[0].1.request, Some(resent.id));
+    service.abort();
+    let _ = service.await;
+}
+
+async fn history_by_request(stores: &Stores, request: uuid::Uuid) -> TaskId {
+    let records = stores.tasks.entries_after("sq.>", 0).await.unwrap();
+    records
+        .into_iter()
+        .filter_map(|entry| match entry {
+            crate::records::direct_kv::Entry::Put { value: Some(value), .. } => {
+                let record: TaskRecord = serde_json::from_slice(&value).unwrap();
+                (record.event.request == Some(request)).then_some(record.task.id)
+            }
+            _ => None,
+        })
+        .next()
+        .expect("the timed-out request was stored")
+}
+
+#[tokio::test]
+async fn a_task_answer_does_not_wait_for_the_periodic_repair() {
+    use std::time::Duration;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Arc::new(Keeper::open(&js, None).await.unwrap());
+    keeper.repair_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gated = keeper.repair_before_queue.notified();
+    let service_keeper = keeper.clone();
+    let (service_client, _) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "service").await.unwrap();
+    let service = tokio::spawn(async move { serve_requests(&service_client, &service_keeper).await.unwrap() });
+    client.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gated).await.expect("periodic repair reached the queue");
+    let request = create(&human(), "answer during periodic repair", |_| {});
+    let answer = request_within(&client, &request, Duration::from_secs(2)).await.unwrap();
+    keeper.repair_continue.notify_one();
+    assert!(answer.is_some(), "the task answer waited for periodic repair");
+    let id = applied(answer).0;
+    assert_eq!(history(keeper.stores(), &id).await.events[0].1.request, Some(request.id));
+    service.abort();
+    let _ = service.await;
+}
+
+#[tokio::test]
+async fn a_task_waiting_for_the_queue_does_not_stop_the_periodic_repair() {
+    use std::time::Duration;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Arc::new(Keeper::open(&js, None).await.unwrap());
+    keeper.repair_queue_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gated = keeper.repair_in_queue.notified();
+    let service_keeper = keeper.clone();
+    let (service_client, _) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "service").await.unwrap();
+    let service = tokio::spawn(async move { serve_requests(&service_client, &service_keeper).await.unwrap() });
+    client.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gated).await.expect("periodic repair reached the queue lock");
+    keeper.queue_wait_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let queued = keeper.queue_waiting.notified();
+    let request = create(&human(), "answer while repair holds the queue", |_| {});
+    let request_client = client.clone();
+    let answer =
+        tokio::spawn(async move { request_within(&request_client, &request, Duration::from_secs(5)).await.unwrap() });
+    let queued = tokio::time::timeout(Duration::from_secs(5), queued).await;
+    keeper.repair_queue_continue.notify_one();
+    queued.expect("the task reached the held queue lock");
+    let answer = tokio::time::timeout(Duration::from_secs(3), answer)
+        .await
+        .expect("repair did not resume while the answer waited");
+    assert!(answer.unwrap().is_some(), "the task answer did not complete after repair released the queue");
+    service.abort();
+    let _ = service.await;
+}
+
+#[tokio::test]
+async fn a_direct_answer_and_the_bus_loop_continue_when_repair_holds_the_queue() {
+    use std::time::Duration;
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Arc::new(Keeper::open(&js, None).await.unwrap());
+    keeper.repair_queue_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gated = keeper.repair_in_queue.notified();
+    let service_keeper = keeper.clone();
+    let (service_client, _) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "service").await.unwrap();
+    let service = tokio::spawn(async move { serve_requests(&service_client, &service_keeper).await.unwrap() });
+    client.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gated).await.expect("repair reached the queue");
+    keeper.queue_wait_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let queued = keeper.queue_waiting.notified();
+    let direct_keeper = keeper.clone();
+    let direct = tokio::spawn(async move {
+        direct_keeper.answer(&create(&human(), "direct while repair holds queue", |_| {})).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued).await.expect("direct request reached the queue");
+    let invalid = keeper.invalid_request.notified();
+    client.publish(subject::taskadm_human(&ants_test_support::human()), b"not JSON".to_vec().into()).await.unwrap();
+    client.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), invalid).await.expect("bus handled an invalid request");
+    keeper.repair_queue_continue.notify_one();
+    let answer = tokio::time::timeout(Duration::from_secs(3), direct).await.expect("direct answer stayed blocked");
+    applied(Some(answer.unwrap()));
+    let bus = create(&human(), "bus after direct answer", |_| {});
+    assert!(request_within(&client, &bus, Duration::from_secs(3)).await.unwrap().is_some());
+    service.abort();
+    let _ = service.await;
+}
+
+#[tokio::test]
+async fn a_slow_answer_does_not_repeat_the_periodic_repair() {
+    use std::time::Duration;
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Arc::new(Keeper::open(&js, None).await.unwrap());
+    let startup = keeper.repair_finished.notified();
+    let service_keeper = keeper.clone();
+    let (service_client, _) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "service").await.unwrap();
+    let service = tokio::spawn(async move { serve_requests(&service_client, &service_keeper).await.unwrap() });
+    client.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), startup).await.expect("startup repair finished");
+    keeper.late_answer.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stored = keeper.late_answer_stored.notified();
+    let request = create(&human(), "held answer behind repair", |_| {});
+    let bus_client = client.clone();
+    let bus = tokio::spawn(async move { request_within(&bus_client, &request, REPAIR * 3).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), stored).await.expect("answer stored and held state");
+
+    tokio::time::pause();
+    keeper.repair_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gated = keeper.repair_before_queue.notified();
+    tokio::time::advance(REPAIR + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), gated).await.expect("the next periodic repair reached its gate");
+    // A third entry can reach the gate again if the old loop reused the stale wake.
+    keeper.repair_race.store(true, std::sync::atomic::Ordering::SeqCst);
+    let repeated = keeper.repair_before_queue.notified();
+    let finished = keeper.repair_finished.notified();
+    keeper.repair_continue.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), finished).await.expect("the next repair completed behind answer");
+    let repeated = tokio::time::timeout(Duration::from_millis(300), repeated).await;
+    keeper.repair_continue.notify_one();
+    keeper.late_answer_continue.notify_one();
+    assert!(repeated.is_err(), "the due repair repeated behind the held answer");
+    assert!(bus.await.unwrap().is_some());
+    service.abort();
+    let _ = service.await;
+}
+
+#[tokio::test]
 async fn a_duplicate_s_dependents_and_parents_follow_the_original_once_past_a_chain() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;

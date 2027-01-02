@@ -1015,7 +1015,7 @@ async fn slow_task_wakes_recover_without_duplicate_work_or_fresh_dead_letters() 
     use crate::tasks::tests::ReadKind;
 
     let Some((mut bus, _)) = Bus::start().await else { return };
-    let SlowWake { keeping, stores, task, fence, wake, last } = slow_wake_fixture(&mut bus).await;
+    let SlowWake { keeping, stores, task, fence, wake, last } = Box::pin(slow_wake_fixture(&mut bus)).await;
     let (launch, log, _) = fake::launch();
     let pool = Pool::new(gated_fake(launch), SessionStore::memory(), 2, IDLE);
     let ctrl_c = Arc::new(Semaphore::new(0));

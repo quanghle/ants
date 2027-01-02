@@ -467,7 +467,7 @@ impl Tools {
         cx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let thread = self.thread(&cx)?;
-        Ok(text(self.hub.task_done(&thread, args).await))
+        Ok(text(Box::pin(self.hub.task_done(&thread, args)).await))
     }
 
     #[tool(description = "Release the task in hand on this thread with the reason, when this ant cannot or should \

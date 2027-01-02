@@ -53,6 +53,7 @@ pub(super) struct Meta {
 #[derive(Debug, Default)]
 pub(super) struct State {
     upto: u64,
+    aliases: u64,
     metas: BTreeMap<String, Meta>,
     renames: BTreeMap<String, ForgeRename>,
     pulls: BTreeMap<(String, String, u64), (ForgePull, u64)>,
@@ -148,7 +149,11 @@ impl State {
                     Some(ForgeValue::Rename(rename)) => Some(rename),
                     _ => None,
                 };
-                replace(&mut self.renames, old, rename)
+                let changed = replace(&mut self.renames, old, rename);
+                if changed {
+                    self.alias_changed(seq);
+                }
+                changed
             }
             (ForgeKey::Clock { .. } | ForgeKey::CiRecurrence { .. }, _) => false,
         }
@@ -198,11 +203,19 @@ impl State {
     fn replace_renames(&mut self, entries: Vec<Entry>) -> bool {
         let previous = std::mem::take(&mut self.renames);
         for entry in entries {
-            if let Entry::Put { key, value, at, .. } = entry {
-                self.take(&key, value.as_deref(), at.into());
+            if let Entry::Put { seq, key, value, at } = entry {
+                self.take_at(&key, value.as_deref(), at.into(), seq);
             }
         }
-        previous != self.renames
+        let changed = previous != self.renames;
+        if changed {
+            self.alias_changed(self.upto);
+        }
+        changed
+    }
+
+    fn alias_changed(&mut self, seq: u64) {
+        self.aliases = if seq == 0 { self.aliases + 1 } else { self.aliases.max(seq) };
     }
 
     pub fn bus_account(&self, source: &str) -> Option<&str> {
@@ -230,7 +243,7 @@ impl State {
     }
 
     pub(super) fn alias_revision(&self) -> u64 {
-        self.upto
+        self.aliases
     }
 
     pub(super) fn revision(&self) -> u64 {

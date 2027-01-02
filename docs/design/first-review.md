@@ -138,6 +138,11 @@ cannot give an atomic forge and task transaction. Bind work to the checked head,
 observed change and never carry coverage to another head. Reserve durable effect IDs by episode and kind
 before delivery and retry the same ID through a deduplicating receiver after a crash.
 
+Skip an unchanged task's store read and conditional write when its own revision, board, policy, review children,
+forge evidence and verified watermark still agree; a new keeper session still resets its sampling baseline.
+An unrelated task or forge key does not invalidate that record. Dispatch likewise reuses a known obstacle only
+when its board, task, head and reviewer inputs still match; a changed eligibility input is reconsidered.
+
 - **ants-d4i.3** owns assessment and live reconciliation. Test the projection through real wire fixtures.
   No assignment, wait change or notification here.
 - **ants-lls** immediately plans verified omissions, even during CI. Route automatic and explicit review

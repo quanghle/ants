@@ -853,7 +853,7 @@ async fn handle(
         && let Some((ant, thread)) = event.thread(&task)
     {
         let reviewing = match event.change {
-            Change::Reviewed { .. } => keeper.reviewers(&task.id).await,
+            Change::Reviewed { .. } => keeper.reviewers(&task.id).await?,
             _ => Vec::new(),
         };
         let quiet = event.quiet(&aliases, &task, &thread, &reviewing);

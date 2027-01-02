@@ -73,6 +73,14 @@ const SHORTEST_BASE: usize = 3;
 pub struct Keeper {
     stores: Stores,
     state: Mutex<State>,
+    /// The periodic repair's own view, so it does not hold up decisions while it rebuilds the queue.
+    repair: Mutex<View>,
+    /// The wake of a stored change that can shorten a periodic repair's sleep.
+    repair_wake: Notify,
+    /// Queue writers catch up under this lock, then write outside the decisions' lock.
+    queue: Mutex<()>,
+    /// A repair's failed whole write is owed by the next ordinary writer, whose view is separate.
+    queue_dirty: std::sync::atomic::AtomicBool,
     /// Signalled as a change is stored, for the judgment of the waits on the forge to look at the log again.
     forge_wake: Notify,
     #[cfg(test)]
@@ -106,6 +114,32 @@ pub struct Keeper {
     first_review_before_commit: Notify,
     #[cfg(test)]
     first_review_continue: Notify,
+    #[cfg(test)]
+    late_answer: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    late_answer_stored: Notify,
+    #[cfg(test)]
+    late_answer_continue: Notify,
+    #[cfg(test)]
+    repair_race: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    repair_before_queue: Notify,
+    #[cfg(test)]
+    repair_continue: Notify,
+    #[cfg(test)]
+    repair_queue_race: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    repair_in_queue: Notify,
+    #[cfg(test)]
+    repair_queue_continue: Notify,
+    #[cfg(test)]
+    queue_wait_race: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    queue_waiting: Notify,
+    #[cfg(test)]
+    invalid_request: Notify,
+    #[cfg(test)]
+    repair_finished: Notify,
 }
 
 #[derive(Default)]
@@ -144,6 +178,10 @@ impl Keeper {
         Self {
             stores,
             state: Mutex::default(),
+            repair: Mutex::default(),
+            repair_wake: Notify::new(),
+            queue: Mutex::default(),
+            queue_dirty: std::sync::atomic::AtomicBool::new(false),
             forge_wake: Notify::new(),
             #[cfg(test)]
             forge_judged: Notify::new(),
@@ -168,6 +206,32 @@ impl Keeper {
             first_review_before_commit: Notify::new(),
             #[cfg(test)]
             first_review_continue: Notify::new(),
+            #[cfg(test)]
+            late_answer: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            late_answer_stored: Notify::new(),
+            #[cfg(test)]
+            late_answer_continue: Notify::new(),
+            #[cfg(test)]
+            repair_race: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            repair_before_queue: Notify::new(),
+            #[cfg(test)]
+            repair_continue: Notify::new(),
+            #[cfg(test)]
+            repair_queue_race: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            repair_in_queue: Notify::new(),
+            #[cfg(test)]
+            repair_queue_continue: Notify::new(),
+            #[cfg(test)]
+            queue_wait_race: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            queue_waiting: Notify::new(),
+            #[cfg(test)]
+            invalid_request: Notify::new(),
+            #[cfg(test)]
+            repair_finished: Notify::new(),
         }
     }
 
@@ -272,18 +336,19 @@ impl Keeper {
         bail!("task {id} moved repeatedly while linking the pull request")
     }
 
-    /// The assignees of the review tasks of task `id`, as the view last read the log.
-    async fn reviewers(&self, id: &TaskId) -> Vec<UserId> {
-        let state = self.state.lock().await;
+    /// The assignees of the review tasks of task `id`, including changes another view of the keeper stored.
+    async fn reviewers(&self, id: &TaskId) -> Result<Vec<UserId>> {
+        let mut state = self.state.lock().await;
+        self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
         let reviews = state.view.set.tasks().filter(|t| t.kind == ants_proto::TaskKind::Review);
         let of_id = reviews.filter(|t| t.id.parent().as_ref() == Some(id));
-        of_id
+        Ok(of_id
             .filter_map(|t| match t.assignee.as_ref()? {
                 Assignee::Ant { ant } => Some(ant.clone()),
                 Assignee::Human { human } => Some(human.clone()),
                 Assignee::Team { .. } => None,
             })
-            .collect()
+            .collect())
     }
 
     /// The team directory, empty when the bus keeps none.
@@ -363,25 +428,38 @@ impl Keeper {
 
     /// Read what the log stored since and write the whole queue from it: how many entries were put or deleted.
     pub async fn repair(&self) -> Result<usize> {
-        let mut state = self.state.lock().await;
-        self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
-        self.reconcile_pending(&mut state.view).await?;
-        if let Err(e) = self.reconcile_watches_now(&mut state.view).await {
+        let mut view = self.repair.lock().await;
+        self.catch_up(&mut view).await?.map_err(anyhow::Error::from)?;
+        self.reconcile_pending(&mut view).await?;
+        if let Err(e) = self.reconcile_watches_now(&mut view).await {
             tracing::warn!(error = format!("{e:#}"), "reconciling the watched pull requests of removals");
         }
-        if let Err(e) = self.notify_removals(&state.view).await {
+        if let Err(e) = self.notify_removals(&view).await {
             tracing::warn!(error = format!("{e:#}"), "telling the leads of removals' watched pull requests");
         }
-        self.review_all(&mut state.view).await?;
-        state.view.set.set_forge(self.forge().as_deref());
-        if let Err(error) = self.report_cycles(&mut state.view).await {
+        self.review_all(&mut view).await?;
+        view.set.set_forge(self.forge().as_deref());
+        if let Err(error) = self.report_cycles(&mut view).await {
             tracing::warn!(%error, "reporting circular waits");
         }
-        state.view.take_policy_moved();
-        state.view.prereqs_moved();
-        let written = queue::rebuild(&self.stores, &state.view.set, &state.view.policy(), Utc::now()).await;
+        #[cfg(test)]
+        if self.repair_race.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.repair_before_queue.notify_one();
+            self.repair_continue.notified().await;
+        }
+        let _queue = self.queue.lock().await;
+        #[cfg(test)]
+        if self.repair_queue_race.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.repair_in_queue.notify_one();
+            self.repair_queue_continue.notified().await;
+        }
+        self.catch_up(&mut view).await?.map_err(anyhow::Error::from)?;
+        view.take_policy_moved();
+        view.prereqs_moved();
+        let written = queue::rebuild(&self.stores, &view.set, &view.policy(), Utc::now()).await;
         if written.is_err() {
-            state.view.rewrite_whole();
+            view.rewrite_whole();
+            self.queue_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         written
     }
@@ -422,13 +500,27 @@ impl Keeper {
         Ok(())
     }
 
-    /// The next time, after now, a task deferred to a time becomes ready, as the view last read the log: the queue is
+    /// The next time after `since` a task deferred to a time becomes ready, as the view last read the log: the queue is
     /// written again then, so the task is due at its time rather than at the next [`REPAIR`].
     pub async fn next_undeferred(&self) -> Option<DateTime<Utc>> {
-        let state = self.state.lock().await;
-        let now = Utc::now();
-        let deferred = state.view.set.tasks().filter(|t| t.state == ants_proto::TaskState::Deferred);
-        deferred.filter_map(|t| t.defer_until).filter(|until| *until > now).min()
+        self.next_undeferred_since(Utc::now()).await
+    }
+
+    async fn next_undeferred_since(&self, since: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let mut view = self.repair.lock().await;
+        match self.catch_up(&mut view).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(refusal)) => {
+                tracing::warn!(%refusal, "reading deferred tasks before the next queue repair");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "reading deferred tasks before the next queue repair");
+                return None;
+            }
+        }
+        let deferred = view.set.tasks().filter(|t| t.state == ants_proto::TaskState::Deferred);
+        deferred.filter_map(|t| t.defer_until).filter(|until| *until > since).min()
     }
 
     /// The answer to `request`, whose subject was checked ([`TaskRequest::check_subject`]): its first answer when it
@@ -448,6 +540,11 @@ impl Keeper {
             state.answered.pop_front();
         }
         state.answered.push_back((request.id, request.by.clone(), outcome.clone()));
+        #[cfg(test)]
+        if self.late_answer.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.late_answer_stored.notify_one();
+            self.late_answer_continue.notified().await;
+        }
         Ok(outcome)
     }
 
@@ -513,6 +610,9 @@ impl Keeper {
             let payload = serde_json::to_vec(&write.record)?;
             if self.stores.tasks.append(&write.key, payload, upto, write.key_last).await? {
                 self.forge_wake.notify_one();
+                if matches!(write.record.task.state, ants_proto::TaskState::Deferred) {
+                    self.repair_wake.notify_one();
+                }
                 if let Ok(moved) = self.catch_up(view).await? {
                     self.write_queue(view, moved).await;
                 }
@@ -1292,7 +1392,8 @@ impl Keeper {
                     asks.push((member.member.clone(), Some(member.sha.clone())));
                 }
             }
-            forge::first_review::store::note_unasked(&self.stores, &task.id, url, head, gaps).await?;
+            forge::first_review::store::note_unasked_from(&self.stores, &task.id, url, head, gaps, Some(view.upto))
+                .await?;
         }
         let next = reviews::standing_follow_up(
             &view.set,
@@ -1487,6 +1588,20 @@ impl Keeper {
             self.write_queue(view, Vec::new()).await;
             return;
         }
+        let _queue = self.queue.lock().await;
+        match self.catch_up(view).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(refusal)) => {
+                tracing::warn!(%task, %refusal, "reading the log before resyncing a queue entry");
+                view.rewrite_whole();
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(%task, error = format!("{e:#}"), "reading the log before resyncing a queue entry");
+                view.rewrite_whole();
+                return;
+            }
+        }
         let (policy, now) = (view.policy(), Utc::now());
         let touched = BTreeSet::from([task.clone()]);
         if let Err(e) = queue::sync(&self.stores, &view.set, &policy, &touched, now).await {
@@ -1499,6 +1614,27 @@ impl Keeper {
     /// moved, or the queue whole when a milestone or the focus moved, again while other changes are stored meanwhile,
     /// which their keepers write too: best effort, as [`Keeper::repair`] writes it whole again.
     async fn write_queue(&self, view: &mut View, mut moved: Vec<Moved>) {
+        #[cfg(test)]
+        if self.queue_wait_race.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.queue_waiting.notify_one();
+        }
+        let _queue = self.queue.lock().await;
+        if self.queue_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            view.rewrite_whole();
+        }
+        match self.catch_up(view).await {
+            Ok(Ok(new)) => moved.extend(new),
+            Ok(Err(refusal)) => {
+                tracing::warn!(%refusal, "reading the log before writing what is due");
+                view.rewrite_whole();
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "reading the log before writing what is due");
+                view.rewrite_whole();
+                return;
+            }
+        }
         let mut touched = BTreeSet::new();
         for _ in 0..QUEUE_TRIES {
             let whole = view.take_policy_moved();
@@ -1959,35 +2095,50 @@ async fn serve_requests(client: &async_nats::Client, keeper: &Keeper) -> Result<
         human_reads.await.context("subscribing to task reads")?,
         web_reads.await.context("subscribing to task reads")?,
     ]);
-    let mut next_repair = tokio::time::Instant::now();
-    loop {
-        let wake = repair_at(keeper, next_repair).await;
-        tokio::select! {
-            msg = requests.next() => {
-                let Some(msg) = msg else { break };
-                respond(client, keeper, msg).await;
-            }
-            msg = reads.next() => {
-                let Some(msg) = msg else { break };
-                read::respond(client, keeper, msg).await;
-            }
-            () = tokio::time::sleep_until(wake) => {
-                repair(keeper).await;
-                let now = tokio::time::Instant::now();
-                if now >= next_repair {
-                    next_repair = now + REPAIR;
+    let answers = async {
+        loop {
+            tokio::select! {
+                msg = requests.next() => {
+                    let Some(msg) = msg else { break };
+                    Box::pin(respond(client, keeper, msg)).await;
+                }
+                msg = reads.next() => {
+                    let Some(msg) = msg else { break };
+                    Box::pin(read::respond(client, keeper, msg)).await;
                 }
             }
         }
+        anyhow::bail!("the subscriptions to task changes and reads ended")
+    };
+    tokio::select! {
+        result = answers => result,
+        () = Box::pin(repairs(keeper, REPAIR)) => unreachable!("repairs end only when the keeper stops"),
     }
-    bail!("the subscriptions to task changes and reads ended")
 }
 
 /// When `keeper` writes the queue again: at `next_repair`, or earlier as a task deferred to a time becomes ready.
-async fn repair_at(keeper: &Keeper, next_repair: tokio::time::Instant) -> tokio::time::Instant {
-    let Some(until) = keeper.next_undeferred().await else { return next_repair };
+async fn repair_at(keeper: &Keeper, next_repair: tokio::time::Instant, since: DateTime<Utc>) -> tokio::time::Instant {
+    let Some(until) = keeper.next_undeferred_since(since).await else { return next_repair };
     let wait = (until - Utc::now()).to_std().unwrap_or_default();
     next_repair.min(tokio::time::Instant::now() + wait)
+}
+
+async fn repairs(keeper: &Keeper, every: Duration) {
+    let mut next_repair = tokio::time::Instant::now();
+    let mut since = Utc::now();
+    loop {
+        let wake = repair_at(keeper, next_repair, since).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(wake) => {}
+            () = keeper.repair_wake.notified() => { continue; }
+        }
+        since = Utc::now();
+        repair(keeper).await;
+        let now = tokio::time::Instant::now();
+        if now >= next_repair {
+            next_repair = now + every;
+        }
+    }
 }
 
 /// Write the whole queue of `keeper` from the log, telling what it wrote or why it could not.
@@ -1997,6 +2148,8 @@ async fn repair(keeper: &Keeper) {
         Ok(written) => tracing::info!(written, "wrote what is due from the task log"),
         Err(e) => tracing::warn!(error = format!("{e:#}"), "writing what is due from the task log"),
     }
+    #[cfg(test)]
+    keeper.repair_finished.notify_waiters();
 }
 
 async fn respond(client: &async_nats::Client, keeper: &Keeper, msg: async_nats::Message) {
@@ -2011,6 +2164,8 @@ async fn respond(client: &async_nats::Client, keeper: &Keeper, msg: async_nats::
         Ok(request) => request,
         Err(error) => {
             tracing::warn!(subject = %msg.subject, error, "dropping a task change");
+            #[cfg(test)]
+            keeper.invalid_request.notify_waiters();
             return;
         }
     };
@@ -2105,13 +2260,19 @@ impl Asker {
         let kept = Arc::downgrade(&keeper);
         tokio::spawn(async move {
             let mut next_repair = tokio::time::Instant::now() + every;
+            let mut since = Utc::now();
             loop {
                 let wake = match kept.upgrade() {
-                    Some(keeper) => repair_at(&keeper, next_repair).await,
+                    Some(keeper) => repair_at(&keeper, next_repair, since).await,
                     None => break,
                 };
-                tokio::time::sleep_until(wake).await;
                 let Some(keeper) = kept.upgrade() else { break };
+                tokio::select! {
+                    () = tokio::time::sleep_until(wake) => {}
+                    () = keeper.repair_wake.notified() => { continue; }
+                }
+                let Some(keeper) = kept.upgrade() else { break };
+                since = Utc::now();
                 repair(&keeper).await;
                 let now = tokio::time::Instant::now();
                 if now >= next_repair {

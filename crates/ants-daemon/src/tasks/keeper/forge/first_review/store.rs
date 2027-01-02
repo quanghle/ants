@@ -12,14 +12,18 @@ use ants_proto::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 
-use super::super::state::State;
+use super::super::state::{FRESH, State};
 use super::{Assessment, Disposition, Inputs, Key, aspects, assess, assessment, latest};
 use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 use crate::tasks::keeper::Keeper;
 use crate::tasks::reviews::{self, ReviewHead};
 use crate::tasks::view::View;
+
+/// Cold records are independent; bound their concurrent store reads without serializing the whole pass.
+const INITIAL_RECONCILES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -37,6 +41,8 @@ pub(super) struct Record {
     pub child_revisions: BTreeMap<TaskId, u64>,
     pub forge_revision: u64,
     pub aliases_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default)]
     pub policy_revision: u64,
     pub watermark: Option<DateTime<Utc>>,
@@ -168,6 +174,7 @@ impl Record {
             child_revisions: BTreeMap::new(),
             forge_revision: 0,
             aliases_revision: 0,
+            origin: None,
             policy_revision: 0,
             watermark: None,
             linked_at: None,
@@ -189,6 +196,17 @@ pub(in crate::tasks::keeper) async fn note_unasked(
     head: &str,
     gaps: Vec<ants_proto::ReviewGap>,
 ) -> Result<()> {
+    note_unasked_from(stores, task, url, head, gaps, None).await
+}
+
+pub(in crate::tasks::keeper) async fn note_unasked_from(
+    stores: &crate::tasks::Stores,
+    task: &TaskId,
+    url: &str,
+    head: &str,
+    gaps: Vec<ants_proto::ReviewGap>,
+    since: Option<u64>,
+) -> Result<()> {
     let kv = stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
     let key = record_key(task);
     for _ in 0..crate::tasks::keeper::TRIES {
@@ -201,6 +219,11 @@ pub(in crate::tasks::keeper) async fn note_unasked(
         } else {
             read(&kv, &key).await?
         };
+        if let Some(since) = since
+            && relevant_task_change(&stores.tasks, since, task).await?
+        {
+            return Ok(());
+        }
         let episode = format!("unasked:{task}:{url}:{head}");
         if gaps.is_empty() {
             let Some(mut record) = stored else { return Ok(()) };
@@ -244,9 +267,10 @@ pub(in crate::tasks::keeper) async fn note_unasked(
     anyhow::bail!("unasked reviewer report kept changing")
 }
 
-pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view: &View, state: &State) -> Result<()> {
+pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view: &View, state: &State) -> Result<bool> {
     let kv = keeper.stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
     let mut entries = Vec::new();
+    let mut raced = false;
     kv.scan("first_review.>", |key, value| {
         if let (Some(id), Ok(record)) =
             (key.strip_prefix("first_review.").and_then(|key| TaskId::from_key(key).ok()), decode(value))
@@ -260,6 +284,10 @@ pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view:
         let key = record_key(&id);
         for _ in 0..crate::tasks::keeper::TRIES {
             let (Some(mut record), rev) = read(&kv, &key).await? else { break };
+            if relevant_task_change(&keeper.stores.tasks, view.upto, &id).await? {
+                raced = true;
+                break;
+            }
             let Some(old) = record.unasked.as_ref() else { break };
             let Some(task) = view.set.get(&id) else {
                 record.unasked = None;
@@ -275,48 +303,7 @@ pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view:
             } else if let Some((account, members)) =
                 super::super::standing(&keeper.stores.tasks, &old.url, &old.head).await?
             {
-                let mut gaps = Vec::new();
-                let reported = old
-                    .gaps
-                    .iter()
-                    .chain(task.wait.as_ref().filter(|w| w.is_armed()).into_iter().flat_map(|w| &w.gaps));
-                for gap in reported {
-                    match gap {
-                        ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
-                            if reason.starts_with("unknown:") {
-                                continue;
-                            }
-                            if members.iter().any(|m| m.member == *reviewer && m.known)
-                                && !task.wait.as_ref().is_some_and(|w| w.is_armed() && w.standing.contains(reviewer))
-                                && !reviews::standing_open(&view.set, task, reviewer, &old.url, &old.head)
-                            {
-                                let local = reviews::standing_local(reviewer, Some(&account));
-                                let disabled = if let Some(local) = &local {
-                                    keeper.disabled_members(std::slice::from_ref(local)).await?
-                                } else {
-                                    BTreeSet::new()
-                                };
-                                if let Some(reason) = keeper
-                                    .standing_gap(task, reviewer, local.as_ref(), &disabled, Some(&old.url))
-                                    .await?
-                                    && !gaps.iter().any(|g| matches!(g, ants_proto::ReviewGap::Reviewer { reviewer: r, .. } if r == reviewer))
-                                {
-                                    gaps.push(ants_proto::ReviewGap::Reviewer { reviewer: reviewer.clone(), reason });
-                                }
-                            }
-                        }
-                        ants_proto::ReviewGap::Aspect { aspect, reason } => {
-                            if let Some(gap) =
-                                unasked_aspect(keeper, view, task, &old.url, &old.head, aspect, reason).await?
-                                && !gaps.iter().any(
-                                    |g| matches!(g, ants_proto::ReviewGap::Aspect { aspect: a, .. } if a == aspect),
-                                )
-                            {
-                                gaps.push(gap);
-                            }
-                        }
-                    }
-                }
+                let gaps = unasked_gaps(keeper, view, task, old, &account, &members).await?;
                 if gaps.is_empty() {
                     record.unasked = None;
                 } else if let Some(unasked) = &mut record.unasked {
@@ -339,9 +326,58 @@ pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view:
             if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
                 break;
             }
+            raced = true;
         }
     }
-    Ok(())
+    Ok(raced)
+}
+
+async fn unasked_gaps(
+    keeper: &Keeper,
+    view: &View,
+    task: &Task,
+    old: &Unasked,
+    account: &str,
+    members: &[reviews::Standing],
+) -> Result<Vec<ants_proto::ReviewGap>> {
+    let mut gaps = Vec::new();
+    let reported = old.gaps.iter().chain(task.wait.as_ref().filter(|w| w.is_armed()).into_iter().flat_map(|w| &w.gaps));
+    for gap in reported {
+        match gap {
+            ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
+                if reason.starts_with("unknown:") {
+                    continue;
+                }
+                if members.iter().any(|m| m.member == *reviewer && m.known)
+                    && !task.wait.as_ref().is_some_and(|w| w.is_armed() && w.standing.contains(reviewer))
+                    && !reviews::standing_open(&view.set, task, reviewer, &old.url, &old.head)
+                {
+                    let local = reviews::standing_local(reviewer, Some(account));
+                    let disabled = if let Some(local) = &local {
+                        keeper.disabled_members(std::slice::from_ref(local)).await?
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if let Some(reason) =
+                        keeper.standing_gap(task, reviewer, local.as_ref(), &disabled, Some(&old.url)).await?
+                        && !gaps
+                            .iter()
+                            .any(|g| matches!(g, ants_proto::ReviewGap::Reviewer { reviewer: r, .. } if r == reviewer))
+                    {
+                        gaps.push(ants_proto::ReviewGap::Reviewer { reviewer: reviewer.clone(), reason });
+                    }
+                }
+            }
+            ants_proto::ReviewGap::Aspect { aspect, reason } => {
+                if let Some(gap) = unasked_aspect(keeper, view, task, &old.url, &old.head, aspect, reason).await?
+                    && !gaps.iter().any(|g| matches!(g, ants_proto::ReviewGap::Aspect { aspect: a, .. } if a == aspect))
+                {
+                    gaps.push(gap);
+                }
+            }
+        }
+    }
+    Ok(gaps)
 }
 
 pub(in crate::tasks::keeper) async fn unasked_aspect(
@@ -1184,7 +1220,7 @@ pub(in crate::tasks::keeper::forge) async fn reconcile(
     let task_bound = view.upto;
     let board_bound = stores.boards.lasts(">").await?.upto;
     let mut boards: BTreeMap<BoardPrefix, BoardHistory> = BTreeMap::new();
-    let mut children = children(view);
+    let children = children(view);
     let mut ids = BTreeSet::new();
     for task in view.set.tasks().filter(|t| !t.state.is_closed() && t.unlanded_result().is_some()) {
         ids.insert(task.id.clone());
@@ -1231,24 +1267,112 @@ pub(in crate::tasks::keeper::forge) async fn reconcile(
         stores.tasks.entries_after(">", task_from).await?.into_iter().filter(|e| e.seq() <= task_bound).collect()
     };
     let mut raced = false;
+    let mut initial = Vec::new();
+    let tracked_changed = records.iter().any(|(id, record)| !record.ended && record.task_revision != view.last(id));
     for id in ids {
         if let Some(record) = records.get(&id)
-            && finalized(record, &id, view, state, &board_latest, &children)
+            && (finalized(record, &id, view, state, &board_latest, &children)
+                || (unchanged(record, &id, view, state, (now, session), &board_latest, &children)
+                    && !race_requested(keeper)))
         {
+            if tracked_changed && !record.ended && record.task_cursor < task_bound {
+                raced |= advance_cursor(&kv, &id, record, task_bound).await?;
+            }
             continue;
         }
         let board_cursor = board_from.get(&id.board()).copied().unwrap_or(board_bound);
+        let board_last = board_latest.get(&id.board()).copied().unwrap_or_default();
+        if !records.contains_key(&id) {
+            initial.push((id, board_cursor, board_last));
+            continue;
+        }
         let bounds = Bounds {
             task: task_bound,
             board: board_bound,
             board_from: board_cursor,
-            board_last: board_latest.get(&id.board()).copied().unwrap_or_default(),
+            board_last,
             boards: &mut boards,
-            children: &mut children,
+            children: &children,
             history: &history,
             stored: records.remove(&id),
         };
         raced |= reconcile_task(keeper, &kv, view, state, (now, session), &id, bounds).await?;
+    }
+    raced |= reconcile_initial(
+        keeper,
+        &kv,
+        view,
+        state,
+        (now, session),
+        initial,
+        Initial { task: task_bound, board: board_bound, boards: &boards, children: &children, history: &history },
+    )
+    .await?;
+    Ok(raced)
+}
+
+/// The shared log advanced for another tracked task; keep this cursor current without redoing its assessment.
+async fn advance_cursor(kv: &DirectKv, id: &TaskId, record: &Record, bound: u64) -> Result<bool> {
+    let key = record_key(id);
+    let (latest, revision) = read(kv, &key).await?;
+    let Some(mut latest) = latest else { return Ok(true) };
+    if latest.task_cursor >= bound {
+        return Ok(false);
+    }
+    if latest.task_revision != record.task_revision || latest.child_revisions != record.child_revisions {
+        return Ok(true);
+    }
+    latest.task_cursor = bound;
+    Ok(!kv.update(&key, serde_json::to_vec(&latest)?, revision).await?)
+}
+
+fn race_requested(_keeper: &Keeper) -> bool {
+    #[cfg(test)]
+    return _keeper.first_review_race.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    false
+}
+
+#[derive(Clone, Copy)]
+struct Initial<'a> {
+    task: u64,
+    board: u64,
+    boards: &'a BTreeMap<BoardPrefix, BoardHistory>,
+    children: &'a BTreeMap<TaskId, Vec<ants_proto::Task>>,
+    history: &'a [Entry],
+}
+
+async fn reconcile_initial(
+    keeper: &Keeper,
+    kv: &DirectKv,
+    view: &View,
+    state: &State,
+    pass: (DateTime<Utc>, &str),
+    initial: Vec<(TaskId, u64, u64)>,
+    common: Initial<'_>,
+) -> Result<bool> {
+    let mut raced = false;
+    let mut initial = futures::stream::iter(initial)
+        .map(|(id, board_from, board_last)| {
+            let initial_boards = common.boards.clone();
+            async move {
+                let mut boards = initial_boards;
+                let bounds = Bounds {
+                    task: common.task,
+                    board: common.board,
+                    board_from,
+                    board_last,
+                    boards: &mut boards,
+                    children: common.children,
+                    history: common.history,
+                    stored: None,
+                };
+                reconcile_task(keeper, kv, view, state, pass, &id, bounds).await
+            }
+        })
+        .buffer_unordered(INITIAL_RECONCILES);
+    while let Some(result) = initial.next().await {
+        raced |= result?;
     }
     Ok(raced)
 }
@@ -1273,8 +1397,70 @@ pub(in crate::tasks::keeper::forge) async fn dispatch(
         }
     })
     .await?;
-    for (id, _) in records {
-        if dispatch_task(keeper, view, state, now, &kv, &id).await? {
+    let mut boards = BTreeMap::new();
+    let mut disabled = BTreeMap::new();
+    let mut directory = None;
+    for (id, record) in records {
+        let Some(task) = view.set.get(&id).cloned() else { continue };
+        let prefix = id.board();
+        if !boards.contains_key(&prefix) {
+            let board = keeper.stores.board(&prefix).await?;
+            let revision = keeper.stores.boards.lookup_last(prefix.as_str()).await?.1;
+            boards.insert(prefix.clone(), (board, revision));
+        }
+        let (Some(board), revision) = &boards[&prefix] else { continue };
+        if board.paused.is_some() || view.policy().review_hold(&prefix, Some(&task)).is_some() {
+            continue;
+        }
+        if directory.is_none() {
+            directory = Some(keeper.directory().await?);
+        }
+        let directory = directory.as_ref().expect("dispatch directory");
+        let extra = view
+            .set
+            .children(&id)
+            .filter_map(|id| view.set.get(id))
+            .filter(|child| child.review.is_some())
+            .filter_map(|child| match &child.assignee {
+                Some(ants_proto::Assignee::Ant { ant }) => Some(ant.clone()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let key = (prefix.clone(), extra);
+        if !disabled.contains_key(&key) {
+            disabled.insert(key.clone(), keeper.disabled_reviewers(view, board, directory, &task).await?);
+        }
+        let disabled = &disabled[&key];
+        let Some(result) = latest(&task) else { continue };
+        let Some(assessed) = &record.assessment.key else { continue };
+        let Some(head) = assessed.head.as_deref() else { continue };
+        let Some(pull) = state.pull(&assessed.account, &assessed.repo, assessed.number) else { continue };
+        let data = ObstacleInputs { board, directory, disabled, task: &task, pull, head };
+        let mut obstacles_unchanged = !record.assessment.missing.is_empty();
+        for missing in &record.assessment.missing {
+            let Some(old) = record.dispatch_obstacles.get(&missing.aspect) else {
+                obstacles_unchanged = false;
+                break;
+            };
+            if missing.reason != "failed_review" && dispatch_inputs(&data, view, &missing.aspect)? != old.inputs {
+                obstacles_unchanged = false;
+                break;
+            }
+        }
+        if record.task_revision == view.last(&id)
+            && record.board_revision == *revision
+            && record.result.as_deref() == Some(result)
+            && record.forge_revision == state.pull_revision(&assessed.account, &assessed.repo, assessed.number)
+            && pull.head.eq_ignore_ascii_case(head)
+            && (if record.assessment.reason == "no_policy" {
+                board.reviews.is_empty() && record.dispatch_obstacles.contains_key("policy")
+            } else {
+                obstacles_unchanged
+            })
+        {
+            continue;
+        }
+        if dispatch_task(keeper, view, state, now, &kv, &id, &data).await? {
             return Ok(true);
         }
     }
@@ -1288,6 +1474,7 @@ async fn dispatch_task(
     now: DateTime<Utc>,
     kv: &DirectKv,
     id: &TaskId,
+    data: &ObstacleInputs<'_>,
 ) -> Result<bool> {
     let mut again = false;
     let key = record_key(id);
@@ -1302,7 +1489,7 @@ async fn dispatch_task(
     if record.task_revision != view.last(id) || record.result.as_deref() != Some(result) {
         return Ok(false);
     }
-    let Some(board) = keeper.stores.board(&id.board()).await? else { return Ok(false) };
+    let board = data.board;
     if board.paused.is_some() || view.policy().review_hold(&id.board(), Some(&task)).is_some() {
         return Ok(false);
     }
@@ -1312,17 +1499,10 @@ async fn dispatch_task(
     {
         return Ok(false);
     }
-    let directory = keeper.directory().await?;
-    let disabled = keeper.disabled_reviewers(view, &board, &directory, &task).await?;
     let mut inputs = BTreeMap::new();
-    let data = ObstacleInputs { board: &board, directory: &directory, disabled: &disabled, task: &task, pull, head };
-    let (requested, mut obstacles) = requested_obstacles(&record, &data, view)?;
+    let (requested, mut obstacles) = requested_obstacles(&record, data, view)?;
     if board.reviews.is_empty() {
-        let reason = format!(
-            "board {} has no review policy, so nothing reviews {}: a human sets one with `ants board set {} --review ASPECT=WHO`",
-            board.prefix, id, board.prefix
-        );
-        obstacles.insert("policy".to_owned(), reason);
+        obstacles.insert("policy".to_owned(), no_policy(id));
     } else if id.depth() >= ants_proto::MAX_TASK_DEPTH {
         for aspect in &requested {
             obstacles
@@ -1336,7 +1516,7 @@ async fn dispatch_task(
                 let plan = DispatchPlan {
                     obstacles: &mut obstacles,
                     requested: &requested,
-                    data: &data,
+                    data,
                     forge: &forge,
                     result,
                     round,
@@ -1346,7 +1526,7 @@ async fn dispatch_task(
                     if changed_since(keeper, state, view.upto, record.board_cursor, id, Some(assessed)).await? {
                         return Ok(true);
                     }
-                    persist_obstacles(&mut inputs, &obstacles, &record, &data, view)?;
+                    persist_obstacles(&mut inputs, &obstacles, &record, data, view)?;
                     if record.dispatch_obstacles != inputs {
                         record.dispatch_obstacles = inputs;
                         remedies(&mut record);
@@ -1362,7 +1542,7 @@ async fn dispatch_task(
             }
         }
     }
-    persist_obstacles(&mut inputs, &obstacles, &record, &data, view)?;
+    persist_obstacles(&mut inputs, &obstacles, &record, data, view)?;
     if record.dispatch_obstacles != inputs {
         if changed_since(keeper, state, view.upto, record.board_cursor, id, Some(assessed)).await? {
             return Ok(true);
@@ -1374,6 +1554,13 @@ async fn dispatch_task(
         }
     }
     Ok(again)
+}
+
+fn no_policy(id: &TaskId) -> String {
+    let board = id.board();
+    format!(
+        "board {board} has no review policy, so nothing reviews {id}: a human sets one with `ants board set {board} --review ASPECT=WHO`"
+    )
 }
 
 struct DispatchPlan<'a> {
@@ -1491,8 +1678,9 @@ fn dispatch_inputs(data: &ObstacleInputs<'_>, view: &View, aspect: &str) -> Resu
     let ObstacleInputs { board, directory, disabled, task, pull, head } = data;
     let children = view
         .set
-        .tasks()
-        .filter(|child| child.id.parent().as_ref() == Some(&task.id) && child.kind == TaskKind::Review)
+        .children(&task.id)
+        .filter_map(|id| view.set.get(id))
+        .filter(|child| child.kind == TaskKind::Review)
         .map(|child| (&child.id, child.state, &child.assignee, &child.review))
         .collect::<Vec<_>>();
     let input = serde_json::to_vec(&(
@@ -1553,6 +1741,64 @@ fn finalized(
         && record.child_revisions.len() == children.get(id).map_or(0, Vec::len)
 }
 
+fn unchanged(
+    record: &Record,
+    id: &TaskId,
+    view: &View,
+    state: &State,
+    pass: (DateTime<Utc>, &str),
+    boards: &BTreeMap<BoardPrefix, u64>,
+    children: &BTreeMap<TaskId, Vec<Task>>,
+) -> bool {
+    let (now, session) = pass;
+    let Some(task) = view.set.get(id) else { return false };
+    if record.session.as_deref() != Some(session)
+        || record.ended
+        || task.state.is_closed()
+        || task.unlanded_result().is_none()
+        || record.task_revision != view.last(id)
+        || boards.get(&id.board()) != Some(&record.board_revision)
+        || record.result.as_deref() != super::latest(task)
+        || record.policy_revision != view.policy().policy_seq(task)
+        || !children
+            .get(id)
+            .map_or_default(Vec::as_slice)
+            .iter()
+            .all(|child| record.child_revisions.get(&child.id) == Some(&view.last(&child.id)))
+        || record.child_revisions.len() != children.get(id).map_or(0, Vec::len)
+    {
+        return false;
+    }
+    if record.assessment.reason == "forge_missing" && state.active().is_none() {
+        return true;
+    }
+    let Some((source, meta)) = state.active() else { return false };
+    if record.assessment.source.as_deref() != Some(source) {
+        return false;
+    }
+    let Some(key) = &record.assessment.key else {
+        return record.assessment.reason == "wrong_origin_or_alias"
+            && record.origin.as_deref().is_some_and(|origin| origin.eq_ignore_ascii_case(&meta.base_url))
+            && record.aliases_revision == state.alias_revision();
+    };
+    if record.forge_revision != state.pull_revision(&key.account, &key.repo, key.number) {
+        return false;
+    }
+    if record.assessment.reason == "forge_stale" {
+        return now - meta.put_at >= FRESH || now < meta.put_at;
+    }
+    let coverage = if key.account == meta.account {
+        meta.covered
+    } else {
+        let Some(boards) = meta.boards_covered else { return false };
+        meta.covered.min(boards)
+    };
+    if now - meta.put_at >= FRESH || now < meta.put_at || now - coverage >= FRESH || now < coverage {
+        return false;
+    }
+    record.watermark == Some(coverage)
+}
+
 fn children(view: &View) -> BTreeMap<TaskId, Vec<ants_proto::Task>> {
     let mut children: BTreeMap<TaskId, Vec<ants_proto::Task>> = BTreeMap::new();
     for child in view.set.tasks().filter(|t| t.kind == TaskKind::Review) {
@@ -1569,7 +1815,7 @@ struct Bounds<'a> {
     board_from: u64,
     board_last: u64,
     boards: &'a mut BTreeMap<BoardPrefix, BoardHistory>,
-    children: &'a mut BTreeMap<TaskId, Vec<ants_proto::Task>>,
+    children: &'a BTreeMap<TaskId, Vec<ants_proto::Task>>,
     history: &'a [Entry],
     stored: Option<Record>,
 }
@@ -1589,7 +1835,8 @@ async fn reconcile_task(
     let (boards, children) = (bounds.boards, bounds.children);
     let id = id.clone();
     let key = record_key(&id);
-    let (latest_record, rev) = read(kv, &key).await?;
+    let (latest_record, rev, linked) =
+        read_task_record(kv, &stores.tasks, view, state, &id, bounds.stored.is_none()).await?;
     #[cfg(test)]
     if bounds.stored.is_some()
         && keeper.first_review_rival.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1597,6 +1844,7 @@ async fn reconcile_task(
     {
         assert!(kv.update(&key, value, rev).await?);
     }
+    let new = latest_record.is_none() && bounds.stored.is_none();
     let mut record = latest_record.or(bounds.stored);
     if record.is_none() {
         let Some(initial) =
@@ -1607,6 +1855,7 @@ async fn reconcile_task(
         record = Some(initial);
     }
     let Some(mut record) = record else { return Ok(false) };
+    record.linked_at = if new { linked } else { record.linked_at };
     normalize_key(&mut record, state);
     if record.session.as_deref() != Some(session) {
         record.last_sample = None;
@@ -1657,6 +1906,7 @@ async fn reconcile_task(
             record.last_server = None;
         }
         apply(&mut record, next, now, state.active().map(|(s, _)| s));
+        no_policy_obstacle(&mut record, &id, history.as_ref());
         remedies(&mut record);
         record.task_revision = view.last(&id);
         record.child_revisions = children.iter().map(|c| (c.id.clone(), view.last(&c.id))).collect();
@@ -1669,14 +1919,44 @@ async fn reconcile_task(
     }
     finish_record(&mut record, task_bound, board_bound, state);
     #[cfg(test)]
-    if keeper.first_review_race.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        keeper.first_review_before_commit.notify_one();
-        keeper.first_review_continue.notified().await;
-    }
+    race_before_commit(keeper).await;
     if changed_since(keeper, state, task_bound, board_bound, &id, record.assessment.key.as_ref()).await? {
         return Ok(true);
     }
     Ok(!kv.update(&key, serde_json::to_vec(&record)?, rev).await?)
+}
+
+#[cfg(test)]
+async fn race_before_commit(keeper: &Keeper) {
+    if keeper.first_review_race.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        keeper.first_review_before_commit.notify_one();
+        keeper.first_review_continue.notified().await;
+    }
+}
+
+async fn read_task_record(
+    kv: &DirectKv,
+    tasks: &DirectKv,
+    view: &View,
+    state: &State,
+    id: &TaskId,
+    new: bool,
+) -> Result<(Option<Record>, u64, Option<DateTime<Utc>>)> {
+    let url = view.set.get(id).and_then(super::latest);
+    let key = record_key(id);
+    let ((record, revision), linked) = tokio::try_join!(read(kv, &key), async {
+        if new && let Some(url) = url { linked_at(tasks, id, Some(url), state).await } else { Ok(None) }
+    })?;
+    Ok((record, revision, linked))
+}
+
+fn no_policy_obstacle(record: &mut Record, id: &TaskId, board: Option<&Board>) {
+    if record.assessment.reason == "no_policy" && board.is_some_and(|board| board.reviews.is_empty()) {
+        record.dispatch_obstacles.clear();
+        record
+            .dispatch_obstacles
+            .insert("policy".to_owned(), DispatchObstacle { reason: no_policy(id), inputs: String::new() });
+    }
 }
 
 async fn initial(
@@ -1747,6 +2027,7 @@ fn finish_record(record: &mut Record, task_bound: u64, board_bound: u64, state: 
         record.forge_revision = state.pull_revision(&key.account, &key.repo, key.number);
     }
     record.aliases_revision = state.alias_revision();
+    record.origin = state.active().map(|(_, meta)| meta.base_url.clone());
     record.watermark = record.assessment.covered_at;
 }
 
@@ -1759,22 +2040,23 @@ async fn changed_since(
     key: Option<&Key>,
 ) -> Result<bool> {
     let stores = &keeper.stores;
-    if stores.boards.lookup_last(id.board().as_str()).await?.1 > boards
-        || relevant_task_change(&stores.tasks, tasks, id).await?
-    {
-        return Ok(true);
-    }
     let forge = stores.tasks.exact_bucket(FORGE_STATE_BUCKET).await?;
-    if !forge.entries_after("meta.*", state.revision()).await?.is_empty()
-        || !forge.entries_after("rename.*", state.revision()).await?.is_empty()
-    {
-        return Ok(true);
-    }
-    if let Some(key) = key {
-        let pull = format!("pull.{}.{}.{}", key.account, key.repo, key.number);
-        return Ok(forge.lookup_last(&pull).await?.1 > state.pull_revision(&key.account, &key.repo, key.number));
-    }
-    Ok(false)
+    let board_id = id.board();
+    let (board, task, metas, renames, pull) = tokio::try_join!(
+        Box::pin(stores.boards.lookup_last(board_id.as_str())),
+        Box::pin(relevant_task_change(&stores.tasks, tasks, id)),
+        Box::pin(forge.entries_after("meta.*", state.revision())),
+        Box::pin(forge.entries_after("rename.*", state.revision())),
+        Box::pin(async {
+            if let Some(key) = key {
+                let pull = format!("pull.{}.{}.{}", key.account, key.repo, key.number);
+                Ok(forge.lookup_last(&pull).await?.1 > state.pull_revision(&key.account, &key.repo, key.number))
+            } else {
+                Ok(false)
+            }
+        }),
+    )?;
+    Ok(board.1 > boards || task || !metas.is_empty() || !renames.is_empty() || pull)
 }
 
 pub(in crate::tasks::keeper) async fn relevant_task_change(kv: &DirectKv, tasks: u64, id: &TaskId) -> Result<bool> {
